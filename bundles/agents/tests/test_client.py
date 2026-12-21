@@ -1587,7 +1587,7 @@ def notify(inst, session, command):
         out.write("answer\\n")
 """, note_seconds=2)
         with mock.patch.object(supervision, "LINGER_SECONDS", .2):
-            result = self.invoke()
+            result = self.invoke(timeout=None)
         self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
         events = [e["event"] for e in self.events]
         self.assertIn("lingered_after_answer", events)
@@ -1658,7 +1658,7 @@ def final_event(inst, log):
     return False
 """, note_seconds=2)
         with mock.patch.object(supervision, "LINGER_SECONDS", 5):
-            result = self.invoke()
+            result = self.invoke(timeout=None)
         self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
         note_start = [e for e in self.events if e["event"] == "start" and e["instance"] == "x"][-1]
         timeout = next(e for e in self.events if e["event"] == "note_timeout")
@@ -1730,6 +1730,80 @@ print("answer", flush=True)
         while client.process.birth(pid) is not None and time.monotonic() < end:
             time.sleep(.025)
         self.assertIsNone(client.process.birth(pid))
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_failing_wrapper_with_lingering_child_keeps_failure_status(self):
+        self.configure({"x": {}}, extra="""
+import subprocess, sys
+def start(inst, model, call):
+    with open(call["log"], "w") as out:
+        proc = subprocess.Popen([sys.executable, "orphan.py"], cwd=call["cwd"], stdout=out,
+                                start_new_session=True)
+    return proc, "orphan-id"
+
+
+def resume(inst, model, session, message):
+    return start(inst, model, inst["_call"])
+
+
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+""")
+        self.p.write("orphan.py", """
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+Path("child.pid").write_text(str(child.pid))
+time.sleep(.1)
+print("answer", flush=True)
+sys.exit(1)
+""")
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["code"]), ("failed", 1))
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+        pid = int((self.p.root / "child.pid").read_text())
+        end = time.monotonic() + 3
+        while client.process.birth(pid) is not None and time.monotonic() < end:
+            time.sleep(.025)
+        self.assertIsNone(client.process.birth(pid))
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_dead_leader_tool_after_note_timeout_is_not_forced_before_it_finishes(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return False
+
+
+def safe_point(inst, session):
+    return not Path(inst["home"]).with_name("tool_writing").exists()
+""", note_seconds=1)
+        self.p.write("worker.py", """
+import json, subprocess, sys, time
+from pathlib import Path
+name, mode = sys.argv[1:]
+config = json.loads(Path(name + ".json").read_text())
+if mode == "note":
+    Path("tool_writing").touch()
+    subprocess.Popen([sys.executable, "tool.py"])
+    time.sleep(.1)
+    sys.exit(0)
+print(mode, flush=True)
+if mode == "start" and name == "x" and config.get("live"):
+    while not Path("stop").exists():
+        time.sleep(.025)
+""")
+        self.p.write("tool.py", """
+import time
+from pathlib import Path
+time.sleep(2)
+Path("tracked").write_text("tool finished")
+Path("tool_writing").unlink()
+""")
+        result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertEqual((self.p.root / "tracked").read_text(), "tool finished")
+        self.assertIn("note_timeout", [e["event"] for e in self.events])
 
     def test_slow_resume_refusal_then_failed_clean_start_preserves_source_for_z(self):
         self.configure({"x": {"live": True}, "y": {"slow_refusal": True, "start_failure": True}, "z": {}})

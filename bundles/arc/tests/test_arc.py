@@ -887,6 +887,9 @@ class ArcTests(TestCase):
         self.assertFalse((root / "v3" / f"{gone}.json").exists())
         self.assertEqual(list((root / arc_.KEYS).iterdir()), [])
         self.assertFalse((st.locks_dir / f"req-{gone}.lock").exists())
+        self.assertIsNone(arc_.by_key(self.api, "k1"))  # its key answers as one never used
+        self.assertEqual(self.echo("arc", "show", "--key", "k1", ok=False),
+                         self.echo("arc", "show", "--key", "never-used", ok=False))
         self.assertIn("no such request", self.echo("arc", "show", str(gone), ok=False))
         self.assertIn("no such request", self.echo("arc", "hold", str(gone), "x", ok=False))
         self.assertEqual(json.loads(self.echo("arc", "release", str(kept), "sweep.b1")), {"id": kept, "released": True})

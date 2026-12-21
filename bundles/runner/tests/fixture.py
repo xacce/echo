@@ -2,6 +2,7 @@
 the project's own unit, each a script run by the local command `step`."""
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -145,8 +146,12 @@ tid = str(data["task"]["id"])
 if step == data["task"]["fields"].get("hold", "finish"):
     with open(os.environ["FINISH_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps({{"task": int(tid), "step": step, "pid": os.getpid()}}) + "\\n")
-    while not os.path.exists(os.environ["FINISH_GATE"]):
+    deadline = time.monotonic() + 60
+    while not os.path.exists(os.environ["FINISH_GATE"]) and time.monotonic() < deadline:
         time.sleep(0.1)
+    if not os.path.exists(os.environ["FINISH_GATE"]):
+        print("slow fake: FINISH_GATE did not open in 60s", file=sys.stderr)
+        sys.exit(4)
 if step == "finish":
     a = ("field", tid, "finished", str(data["task"]["fields"].get("finished", 0) + 1))
     subprocess.run({TASKS}, check=True, capture_output=True)
@@ -239,9 +244,27 @@ class RunnerProject:
 
     def bg(self, *args) -> subprocess.Popen:
         p = subprocess.Popen([sys.executable, CLIENT, "runner", "start", *args], cwd=self.p.root,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env())
-        self.addCleanup(lambda: p.poll() is None and (p.kill(), p.wait()))
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env(),
+                             start_new_session=os.name != "nt")
+        self.addCleanup(self.kill_tree, p)
         return p
+
+    @staticmethod
+    def kill_tree(p: subprocess.Popen) -> None:
+        """Stop the runner and every process it started."""
+        if os.name == "nt":
+            if p.poll() is None:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+        else:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                if p.poll() is None:
+                    p.kill()
+        if p.poll() is None:
+            p.wait()
 
     def stop(self, p: subprocess.Popen) -> None:
         self.echo("runner", "stop")

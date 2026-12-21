@@ -2033,15 +2033,19 @@ def lost_changes(task: dict, cwd: Path) -> list[str]:
     info = tests_info()
     catalog = info.get("base") if info else None
     if catalog:  # generated: exempt only when the committed base still holds both parents' ids
-        want = set(base_blob(cwd, f"{before}:{catalog}", f"{catalog} (the chain)") or [])
-        want |= set(base_blob(cwd, f"{at}:{catalog}", f"{catalog} (the dev branch)") or [])
-        have = set(base_blob(cwd, f"HEAD:{catalog}", f"{catalog} (HEAD)") or [])
-        missing = sorted(want - have)
-        if missing:
-            extra.append(f"{catalog}: tests both sides had are gone: " + ", ".join(missing[:10])
-                         + (f" (and {len(missing) - 10} more)" if len(missing) > 10 else ""))
+        try:
+            want = set(base_blob(cwd, f"{before}:{catalog}", f"{catalog} (the chain)") or [])
+            want |= set(base_blob(cwd, f"{at}:{catalog}", f"{catalog} (the dev branch)") or [])
+            have = set(base_blob(cwd, f"HEAD:{catalog}", f"{catalog} (HEAD)") or [])
+        except FlowError as e:
+            extra.append(str(e))
         else:
-            spared.add(catalog)
+            missing = sorted(want - have)
+            if missing:
+                extra.append(f"{catalog}: tests both sides had are gone: " + ", ".join(missing[:10])
+                             + (f" (and {len(missing) - 10} more)" if len(missing) > 10 else ""))
+            else:
+                spared.add(catalog)
     return (extra + lost_side(cwd, base, before, "the chain", old, mine, "the dev branch", dev, now, spared)
             + lost_side(cwd, base, at, "the dev branch", old, dev, "the chain", mine, now, spared))
 

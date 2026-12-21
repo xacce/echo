@@ -5,7 +5,9 @@ In ECHO_HOME/settings.json, set agents.instances to a map of names to entries su
 the default map in unit.json; a model's tags are a list or {tag: priority}: for the call's
 model_tag the model with the smaller priority goes first, the next while it is limited or
 busy (a listed tag ranks 100). Instance home is the CLI configuration directory for Claude
-and Codex, the XDG data root for OpenCode. A script uses command="<unit> <command> [args]".
+and Codex, the XDG data root for OpenCode. A script uses command="<unit> <command> [args]";
+without max_parallel a script instance has no parallel limit, while model instances default to
+max_parallel 1 and an explicit max_parallel holds for either.
 
 agents call --config FILE takes e.g. {"agent_tags":["work"], "model_tag":"high",
 "prompt_file":"job.md", "tools":false}. Omit model_tag for a modelless adapter.

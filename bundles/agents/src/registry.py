@@ -89,7 +89,8 @@ class Registry:
         kinds = set(adapters.BUILTINS)
         for name, entry in config["instances"].items():
             at = f"agents.instances.{name}"
-            inst = {"priority": 100, "host": "local", "handoff_at": 0.1, "max_parallel": 1,
+            parallel = None if entry.get("type") == "script" else 1
+            inst = {"priority": 100, "host": "local", "handoff_at": 0.1, "max_parallel": parallel,
                     "tags": [], **entry, "name": name}
             home = Path(inst["home"]).expanduser()
             if not home.is_absolute():

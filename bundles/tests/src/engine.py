@@ -591,12 +591,13 @@ def task_round_owned(cat: dict[str, dict]) -> set[str]:
 
 
 def left_out_marked(picked: list[Test], new: set[str]) -> tuple[list[Test], list[Test]]:
-    """Under --task, a marked test runs only in its owner task's round: its catalog file's task, or a new unrecorded
-    test of this branch. -> (picked without the marked tests of another task, those left out)."""
+    """Under --task, a marked test runs only in its owner task's round: on a task branch (`task/N`) its catalog file's
+    task, or a new unrecorded test of that branch. Other tasks' rounds and branches with no task round (a chain branch
+    during sync) leave every marked test out. -> (picked without them, those left out)."""
     marks = marked_red()
     if not marks:
         return picked, []
-    allowed = new | task_round_owned(catalog())
+    allowed = new | task_round_owned(catalog()) if current_task() is not None else set()
     left = [t for t in picked if t.id in marks and t.id not in allowed]
     if not left:
         return picked, []
@@ -2310,7 +2311,7 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
         if left:
             line = (f"{len(left)} marked test(s) left out of this task's round: another task owns them, they run in "
                     "their own round (the marks come off at the chain end)")
-            print(line, file=sys.stderr if cmd == "list" else sys.stdout)
+            print(line, file=sys.stderr if cmd in ("list", "groups") else sys.stdout)
     if hidden:
         print(hidden, file=sys.stderr if cmd == "list" else sys.stdout)
     return Chosen(picked, everything, runs, perma, missing)

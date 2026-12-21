@@ -163,6 +163,11 @@ class RedMarkTaskRoundTests(TestsProject, TestCase):
         self.assertEqual([t["id"] for t in json.loads(listed.stdout)], ["fake:y1"])
         self.assertIn("1 marked test(s) left out", listed.stderr)
 
+        groups = self.run_tests("groups", "--task", "--base", "chain/c")
+        self.assertEqual(groups.returncode, 0, groups.stdout + groups.stderr)
+        self.assertEqual(groups.stdout.strip(), "")  # the notice is not group timing data for the flow to keep
+        self.assertIn("1 marked test(s) left out", groups.stderr)
+
         r = self.run_tests("owners", "record", "--task", "2", "--chain", "chain/c", "--base", "chain/c")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         before = len(self.ran())
@@ -194,6 +199,20 @@ class RedMarkTaskRoundTests(TestsProject, TestCase):
         """During sync, --task on chain/c leaves every merged task's mark out (even one now passing would fail the
         chain's run); only the chain end, with the marks off, runs them all."""
         self.task_one_chain()
+        git(self.repo, "switch", "-q", "chain/c")
+        git(self.repo, "merge", "-q", "task/1")
+        before = len(self.ran())
+        r = self.run_tests("run", "--task", "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran()[before:], [])
+        self.assertIn("1 marked test(s) left out", r.stdout)
+
+    def test_sync_leaves_out_a_marked_new_test_whose_owner_record_failed(self):
+        """An uncatalogued marked test from a merged task is 'new' to the chain branch: it must not run in sync."""
+        git(self.repo, "switch", "-q", "-c", "chain/c", "main")
+        git(self.repo, "switch", "-q", "-c", "task/1")
+        self.commit("one.fake", "x1\n")
+        self.mark("fake:x1")  # no owner record: the record failed, the work handed in anyway
         git(self.repo, "switch", "-q", "chain/c")
         git(self.repo, "merge", "-q", "task/1")
         before = len(self.ran())

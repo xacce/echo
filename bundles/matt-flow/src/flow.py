@@ -408,6 +408,9 @@ def plan(path: Path) -> dict:
                 raise FlowError(f"task {t['key']!r}: unknown `after` key {k!r}")
     default = plan_priority(p, "plan")
     chain_keys = plan_keys(p, "plan")
+    if chain_keys and os.environ.get(SCOPE_ENV):
+        raise FlowError("plan: a chain's exclusion keys are the user's call, not set from a task run; "
+                        "remove `exclusive` from the plan (a task's own is allowed)")
     for t in items:
         plan_priority(t, f"task {t['key']!r}")  # refused before anything is made
         plan_keys(t, f"task {t['key']!r}")
@@ -497,7 +500,8 @@ def plan(path: Path) -> dict:
     tasks("field", str(merge), "post_merge", str(tested))  # the new shape: its tests and its landing are tasks of their
     tasks("field", str(merge), "land", str(land))  # own; `land` last, the mark of that shape (split)
     if chain_keys:  # the chain's root is the land task: its keys hold until it is done or dropped
-        tasks("chain", str(land), "exclusive", *chain_keys)
+        # -- before the keys: one may start with `-`; --json goes before it (tasks' helper would put it after `--`)
+        echo("tasks", "chain", "--json", str(land), "exclusive", "--", *chain_keys)
     return {"chain": chain, "end": end, "merge": merge, "post_merge": tested, "land": land, "tasks": made,
             "release": f"{CLIENT} tasks release {land}"}
 

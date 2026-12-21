@@ -3082,14 +3082,14 @@ class PlanExclusiveTests(TestCase):
     def setUp(self):
         self.p = self.project(units=["matt-flow"])
 
-    def echo(self, *args) -> subprocess.CompletedProcess:
-        return self.p.run(*args)
+    def echo(self, *args, env=None) -> subprocess.CompletedProcess:
+        return self.p.run(*args, env=env)
 
-    def plan(self, **over) -> subprocess.CompletedProcess:
+    def plan(self, env=None, **over) -> subprocess.CompletedProcess:
         body = {"name": "p", "unit": "u", "tasks": [{"key": "a", "title": "A", "model_tag": "low"}]}
         body.update(over)
         self.p.write("plan.json", json.dumps(body))
-        return self.echo("matt-flow", "plan", "plan.json")
+        return self.echo("matt-flow", "plan", "plan.json", env=env)
 
     def tasks(self) -> list[dict]:
         return json.loads(self.echo("tasks", "list", "--json").stdout)
@@ -3141,6 +3141,33 @@ class PlanExclusiveTests(TestCase):
             self.assertIn("exclusive", r.stderr)
             self.assertIn("no spaces or commas", r.stderr)
             self.assertEqual(self.tasks(), [])  # nothing half made
+
+    @tags("cpu-low", "disk-low")
+    def test_keys_starting_with_a_dash_are_keys_not_options(self):
+        r = self.plan(exclusive=["db", "--remove", "-device"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        made = json.loads(r.stdout)
+        chain = json.loads(self.echo("tasks", "chain", str(made["land"]), "exclusive", "--json").stdout)
+        self.assertEqual(chain["keys"], ["--remove", "-device", "db"])
+        r = self.echo("tasks", "release", str(made["land"]))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.show(made["land"])["exclusive"]["keys"], ["--remove", "-device", "db", "dev"])
+
+    @tags("cpu-low", "disk-low")
+    def test_plan_keys_are_refused_from_a_task_run_while_task_keys_are_allowed(self):
+        scoped = {"ECHO_TASK_SCOPE": "1"}
+        r = self.plan(env=scoped, exclusive="db")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("exclusion keys", r.stderr)
+        self.assertIn("task run", r.stderr)
+        self.assertEqual(self.tasks(), [])  # refused before any draft
+        r = self.plan(env=scoped, tasks=[
+            {"key": "a", "title": "A", "model_tag": "low", "exclusive": ["schema"]}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        made = json.loads(r.stdout)
+        drafts = {t["id"]: t for t in self.tasks()}
+        for part in ("work", "check", "tests"):
+            self.assertEqual(drafts[made["tasks"]["a"][part]]["fields"].get("exclusive"), ["schema"])
 
 
 class OwnerCheckTests(TestCase):

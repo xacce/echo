@@ -99,6 +99,10 @@ from the code before escalating. Do not assign high merely because the scope is 
   a task, or on the plan for every task without its own; the chain-end, merge-dev, post-merge-tests and land tasks get the highest of them all.
   Only when the user asks for it. Priority does not follow dependencies: a task waits for its dependencies at their
   priority, so raise a chain as a whole (plan `priority`).
+- Optional **exclusive** (a key or a list of keys, no spaces or commas): on a task, its work, tests and owner check hold
+  the keys in a row (each hands them over to the next, and on to a later task with the same key that comes `after` it)
+  and nothing else holding them runs meanwhile; on the plan, the whole chain holds them until its root is done or
+  dropped. Only when the work truly cannot run beside something (one shared database, one device, one deploy target).
 
 ## 6. Show the user
 

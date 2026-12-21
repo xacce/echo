@@ -38,6 +38,12 @@ Priority (optional, an integer from -10 to 10, default 0; the runner takes a hig
 the plan (`{..., "priority": 1}`) is for every task without its own; a task's own (`"priority": 3`) is for its work,
 tests and owner-check tasks; the chain-end, merge-dev, post-merge-tests and land tasks take the highest of them all,
 so an urgent chain does not wait at the finish.
+Exclusion keys (optional, the tasks unit's: never run together): "exclusive" of the plan (`{..., "exclusive": ["db"]}`)
+is a key or a list of keys the chain holds from the first start of one of its tasks until the land task is done or
+dropped; a task's own (`"exclusive": ["schema"]`) goes into the field `exclusive` of its work, tests and owner-check
+tasks, which hand the keys over to each other with no gap (and on to the next plan task with the same key that comes
+`after` it). Nothing else holding one of those keys runs at the same time. A key with spaces, commas or a NUL
+character is refused before any task is made.
 
 Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -102,7 +108,14 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   resolve, keeping both sides. finish: the merge concluded (no merge under way, nothing uncommitted, dev's commit
   inside, no conflict marker in the files that were in conflict) and no change lost, the chain's or dev's (a file one
   side changed may not end as the other's version, every line either side added must still be there; a file the agent
-  names in `changed_on_purpose` is spared), or back to the agent. The slot stays for the two tasks after it.
+  names in `changed_on_purpose` is spared), or back to the agent; then, when the project has a tests unit,
+  `tests owners base` runs on the chain's branch and base.json (with its store stamp) is committed there with the
+  merge, so every test in no catalog file on either side is base and no later hand-in names it unowned; nothing
+  without a tests unit. A base.json conflict unions both sides' records, never taking one side (no discovery there;
+  merge-dev refreshes it from the merged tree at its finish and after every clean dev advance before the tests). The
+  refresh keeps the tests it takes out of the chain's task selection in `owners_required`, so its required run still
+  runs them, and advances `merge_head` only over its own commit (an agent's commits past the merge stay the agent's).
+  The slot stays for the two tasks after it.
   On the merge rail first (see the rail's functions, sync rides it too): after the merge, rules from the setting `merge` resolve what they
   can (`union`: both sides' lines; `version`: a lone `"version": "N"` conflict takes the higher plus one;
   `regenerate`: files made again by commands once nothing else is open). Nothing left: the merge is committed, the
@@ -187,6 +200,7 @@ does not; without a load sample the wall time counts in full); one budget over s
 reruns alone, the release's three runs) spends what each run's `budget:` line says.
 """
 import fnmatch
+import io
 import json
 import math
 import os
@@ -201,6 +215,7 @@ from typing import NamedTuple
 
 from echo_ext.pr import branches, gh as prgh, pr
 from echo_ext.slots import slots, state
+from echo_ext.tasks.exclusion import keys_of, keys_problem
 from echo_ext.tasks.runs import Runs
 from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_problem, selection
 from echo_ext.tests import engine as tests_engine
@@ -258,14 +273,17 @@ def settings() -> dict:
 
 def tests_info() -> dict | None:
     """The tests unit for the flow: {unit (whose commands run the project's tests), perma (the file `tests perma add`
-    writes, from the project's root), marks (the folder of `tests red add`'s marks, from the root)}; None: no test
-    adapter in the set (nothing to run), the flow is the check and the PR."""
+    writes, from the project's root), marks (the folder of `tests red add`'s marks, from the root), base (base.json of
+    the owner catalog, from the root)}; None: no test adapter in the set (nothing to run), the flow is the check and
+    the PR."""
     if not API.point("tests:adapters").values():
         return None
     unit = API.of("tests")
     perma = unit.store("perma").path / tests_engine.PERMA
+    base = unit.store("owners").path / f"{tests_engine.BASE}.json"
     return {"unit": "tests", "perma": perma.relative_to(API.project.root).as_posix(),
-            "marks": unit.store("marks").path.relative_to(API.project.root).as_posix()}
+            "marks": unit.store("marks").path.relative_to(API.project.root).as_posix(),
+            "base": base.relative_to(API.project.root).as_posix()}
 
 
 def deep() -> bool:
@@ -295,14 +313,109 @@ def ignored() -> tuple[str, ...]:
         return ()
 
 
+def _in_process(args: tuple[str, ...], where: Path, env: dict):
+    """A unit command of the flow's own set in this process, in the worktree at `where`; None: the client starts it
+    (a unit or command not in the set, no runtime, or a folder that is not a worktree). Returns what a client call
+    does: stdout, stderr and the exit code, with core's dispatch and error mapping."""
+    global API
+    rt = getattr(API, "_rt", None)
+    if rt is None or len(args) < 2:
+        return None
+    u = rt.by.get(args[0])
+    if u is None or args[1] not in u.commands:  # the client gives its own message for a name it does not know
+        return None
+    try:
+        scope = API.scope(where)
+    except (API.EchoError, OSError):
+        return None
+    try:
+        out_file, err_file = tempfile.TemporaryFile(buffering=0), tempfile.TemporaryFile(buffering=0)
+    except OSError:
+        scope.close()
+        return None
+    out_wrap = err_wrap = None
+    saved_fds = []
+    saved_api = API
+    saved_env, saved_cwd = os.environ.copy(), os.getcwd()
+    saved_out, saved_err, saved_argv = sys.stdout, sys.stderr, sys.argv
+    rc, out, err = 1, "", ""
+    try:
+        for stream in (saved_out, saved_err):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        out_wrap = io.TextIOWrapper(out_file, encoding="utf-8", errors="replace", newline="\n",
+                                    line_buffering=bool(getattr(saved_out, "line_buffering", False)))
+        err_wrap = io.TextIOWrapper(err_file, encoding="utf-8", errors="replace", newline="\n",
+                                    line_buffering=bool(getattr(saved_err, "line_buffering", False)))
+        for fd, target in ((1, out_file), (2, err_file)):  # children inherit the capture too
+            try:
+                saved = os.dup(fd)
+            except OSError:
+                continue
+            saved_fds.append((fd, saved))
+            try:
+                os.dup2(target.fileno(), fd)
+            except OSError:
+                pass
+        sys.stdout, sys.stderr = out_wrap, err_wrap
+        os.chdir(where)
+        os.environ.clear()
+        os.environ.update(env)
+        sys.argv = [str(Path(where) / "_echo" / "client" / "echo.py"), *args]
+        try:
+            rc = API.dispatch(args, scope)
+        finally:
+            for stream in (out_wrap, err_wrap):
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
+    finally:
+        sys.stdout, sys.stderr, sys.argv = saved_out, saved_err, saved_argv
+        API = saved_api
+        try:
+            os.chdir(saved_cwd)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+            for fd, saved in reversed(saved_fds):
+                try:
+                    os.dup2(saved, fd)
+                finally:
+                    os.close(saved)
+            for wrap in (out_wrap, err_wrap):
+                if wrap is not None:
+                    try:
+                        wrap.detach()
+                    except Exception:
+                        pass
+            try:
+                out_file.seek(0)
+                out = out_file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            finally:
+                out_file.close()
+            try:
+                err_file.seek(0)
+                err = err_file.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            finally:
+                err_file.close()
+            scope.close()
+    return subprocess.CompletedProcess(list(args), rc, out, err)
+
+
 def echo(*args: str, cwd: Path | None = None, env: dict | None = None, check: bool = True):
-    """A unit's command (`UNIT COMMAND ARGS`) by the client of the folder (default: the main checkout), on this set; out
-    of the task's scope (a step acts for the flow, not as the task's agent)."""
+    """A unit's command (`UNIT COMMAND ARGS`) in the flow's own set in process, scoped to the folder's worktree
+    (default: the main checkout), out of the task's scope (a step acts for the flow, not as the task's agent); a unit
+    or command not in the set runs by the client of the folder."""
     e = {**API.env(), "PYTHONIOENCODING": "utf-8", **(env or {})}
     e.pop(SCOPE_ENV, None)
     where = cwd or root()
-    r = subprocess.run([sys.executable, str(where / "_echo" / "client" / "echo.py"), *args], cwd=where,
-                       capture_output=True, text=True, encoding="utf-8", env=e)
+    r = _in_process(args, where, e)
+    if r is None:
+        r = subprocess.run([sys.executable, str(where / "_echo" / "client" / "echo.py"), *args], cwd=where,
+                           capture_output=True, text=True, encoding="utf-8", env=e)
     if check and r.returncode != 0:
         raise FlowError(f"{' '.join(args[:2])}: {(r.stdout + r.stderr).strip()}")
     return r
@@ -358,6 +471,20 @@ def plan_priority(item: dict, what: str, default: int = 0) -> int:
     return item["priority"]
 
 
+def plan_keys(item: dict, what: str) -> list[str]:
+    """The exclusion keys a plan file gives `item` (a task or the plan): a key or a list of keys; refused when bad."""
+    if "exclusive" not in item:
+        return []
+    problem = keys_problem(item["exclusive"])
+    if problem:
+        raise FlowError(f"{what}: {problem}")
+    keys = keys_of(item["exclusive"])
+    if any("\x00" in k for k in keys):
+        raise FlowError(f"{what}: exclusive: an exclusion key must not contain a NUL character: "
+                        f"got {json.dumps(item['exclusive'])}")
+    return keys
+
+
 def plan(path: Path) -> dict:
     if not path.is_file():
         raise FlowError(f"plan file not found: {path}")
@@ -390,8 +517,13 @@ def plan(path: Path) -> dict:
             if k not in keys:
                 raise FlowError(f"task {t['key']!r}: unknown `after` key {k!r}")
     default = plan_priority(p, "plan")
+    chain_keys = plan_keys(p, "plan")
+    if chain_keys and os.environ.get(SCOPE_ENV):
+        raise FlowError("plan: a chain's exclusion keys are the user's call, not set from a task run; "
+                        "remove `exclusive` from the plan (a task's own is allowed)")
     for t in items:
         plan_priority(t, f"task {t['key']!r}")  # refused before anything is made
+        plan_keys(t, f"task {t['key']!r}")
     order, seen = [], set()
 
     def visit(k, path=()):
@@ -417,6 +549,9 @@ def plan(path: Path) -> dict:
         t = next(x for x in items if x["key"] == k)
         prio = plan_priority(t, f"task {k!r}", default)
         extra = ["--field", f"priority={prio}"] if prio else []
+        task_keys = plan_keys(t, f"task {k!r}")
+        if task_keys:  # its work, owner check and tests hold them in a row: each hands them over to the next
+            extra += ["--field", "exclusive=" + json.dumps(task_keys)]
         args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
                 *token_args]
         temp = []
@@ -474,6 +609,9 @@ def plan(path: Path) -> dict:
                  "--body", LAND_BODY.format(chain=chain))["id"]
     tasks("field", str(merge), "post_merge", str(tested))  # the new shape: its tests and its landing are tasks of their
     tasks("field", str(merge), "land", str(land))  # own; `land` last, the mark of that shape (split)
+    if chain_keys:  # the chain's root is the land task: its keys hold until it is done or dropped
+        # -- before the keys: one may start with `-`; --json goes before it (tasks' helper would put it after `--`)
+        echo("tasks", "chain", "--json", str(land), "exclusive", "--", *chain_keys)
     return {"chain": chain, "end": end, "merge": merge, "post_merge": tested, "land": land, "tasks": made,
             "release": f"{CLIENT} tasks release {land}"}
 
@@ -1336,7 +1474,8 @@ def finish_end(data: dict) -> None:
 
 def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = None) -> bool:
     """The hand-in rules (chain-end's, and post-merge-tests' after a merge changed the chain): the chain's tests
-    (`--task` against the dev branch, named), fast and medium only, within budget_end; only too-slow: each runs again
+    (`--task` against the dev branch, named), fast and medium only, within budget_end; plus the tests a base.json
+    refresh took out of that selection (`owners_required`, on the merge task), named; only too-slow: each runs again
     alone; over the budget, too-slow alone or red: back to the agent of `to` (default: `task`; post-merge-tests: its
     merge-dev, give_back); red: `task` blocked after its rounds (counted on `task`). Green: the filler in the time
     left (fill=False: none). True when green."""
@@ -1346,11 +1485,26 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
     on = deep()  # off: no budget kills the chain's tests (test_timeout bounds each); budget_end is the filler's
     clock = Clean(budget if on else None)
     base = chain_base(cwd, dev_branch()) if has_tests() else ""  # named: an ECHO_PR_BASE around must not move --task
+    preserved = sorted(set(to["fields"].get("owners_required") or [])
+                       | set(task["fields"].get("owners_required") or []))
+    selections = [("--task",)]
+    ids_paths = []
+    if preserved:
+        ids_paths.append(temp_text("".join(i + "\n" for i in preserved)))
+        selections.append(("--ids-file", str(ids_paths[-1]), "--allow-missing", "--own"))
     # passed ones are not run again: only what the agent changed, or still fails
-    rc, out = clock.run(cwd, "--task", base=base, never=END_NOT, whole=True)
-    slow_only = False
-    if rc and rc != OVER:
-        rc, out, slow_only = alone(cwd, base, rc, out, clock)
+    rc, out, slow_only = 0, "", False
+    try:
+        for select in selections:
+            rc, out = clock.run(cwd, *select, base=base, never=END_NOT, whole=True)
+            slow_only = False
+            if rc and rc != OVER:
+                rc, out, slow_only = alone(cwd, base, rc, out, clock)
+            if rc:
+                break
+    finally:
+        for path in ids_paths:
+            path.unlink(missing_ok=True)
     if rc == OVER:
         give_back(to, "tests", f"The chain's tests (fast and medium) took over {budget:g}s of budget together "
                   f"({BUDGET_RULE}) and were killed. The chain owns its tests: make them (or the code they run) "
@@ -1530,16 +1684,34 @@ def contains(cwd: Path, commit: str) -> bool:
                           capture_output=True).returncode == 0
 
 
+def union_base_files(cwd: Path, files: list[str]) -> tuple[list[str], bool]:
+    """A base.json conflict is never left to an agent: its two sides' records are unioned, staged, and the remaining
+    conflicts returned (no discovery here: no new test is claimed before its task records it). The bool says this
+    call resolved a base.json conflict."""
+    if stopped(files):
+        return files, False
+    info = tests_info()
+    base = info.get("base") if info else None
+    if base and base in files:
+        write_base_union(cwd, base)
+        return unmerged(cwd), True
+    return files, False
+
+
 def bring_dev(task: dict, cwd: Path) -> list[str]:
     """Merges the dev branch into the chain's branch in the folder (a merge commit, never a rebase: what the chain
     holds stays as it is). -> the files in conflict, left to the agent ([]: clean, or nothing new on dev). The task's
     fields: `before` (the chain's commit before its first merge: the tests run again when the chain moved from it),
     `dev_at` (the dev commit merged), `merge_head` (HEAD after a merge without conflicts, or with nothing new: past it
     the agent changed something), `conflicts` (once true it stays: the actuality merge decays more) and
-    `conflict_files`. A merge already under way is the agent's: its files in conflict, nothing merged again."""
+    `conflict_files`. A merge already under way is the agent's: its files in conflict, nothing merged again; only a
+    base.json conflict this call resolved is committed, another pending merge stays for the agent."""
     tid, chain = str(task["id"]), task["fields"]["chain"]
     if merging(cwd):
-        return unmerged(cwd)
+        files, resolved = union_base_files(cwd, unmerged(cwd))
+        if resolved and not files and merging(cwd):
+            git("commit", "--no-edit", "-q", cwd=cwd)
+        return files
     if has_origin(cwd) and not dirty(cwd):
         git("pull", "-q", "--ff-only", "origin", chain, cwd=cwd, check=False)  # a reused folder may lag behind
     # Taken once, also when a blocked task is prepared again: a fresh merge of dev still compares with what the chain
@@ -1553,6 +1725,7 @@ def bring_dev(task: dict, cwd: Path) -> list[str]:
             set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
         return []
     files = start_merge(cwd, at, f"Merge {dev_branch()} into {chain}")
+    files, resolved = union_base_files(cwd, files)
     if stopped(files):
         return files
     if files:
@@ -1560,12 +1733,24 @@ def bring_dev(task: dict, cwd: Path) -> list[str]:
         task["fields"]["conflicts"] = True
         set_field(task, "conflict_files", sorted(set(task["fields"].get("conflict_files") or []) | set(files)))
     else:
+        if resolved and merging(cwd):
+            git("commit", "--no-edit", "-q", cwd=cwd)
         set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
     return files
 
 
 def set_field(task: dict, name: str, value) -> None:
     tasks("field", str(task["id"]), name, json.dumps(value))
+    task["fields"][name] = value
+
+
+def set_field_file(task: dict, name: str, value) -> None:
+    """A task field written from a temp file: a long value (a test id list) never goes on the command line."""
+    path = temp_text(json.dumps(value))
+    try:
+        tasks("field", str(task["id"]), name, "--from-file", str(path))
+    finally:
+        path.unlink(missing_ok=True)
     task["fields"][name] = value
 
 
@@ -1666,11 +1851,57 @@ def version(parts: list) -> str | None:
     return "".join(out)
 
 
+def base_ids(text: str, where: str) -> list[str]:
+    """The test ids in a base.json version, read as the catalog reads it (a BOM allowed, a record checked)."""
+    try:
+        data = json.loads(text.lstrip("\ufeff"))
+    except ValueError as e:
+        raise FlowError(f"{where}: not JSON ({e}); fix the file, the owner catalog is read whole")
+    if not (isinstance(data, dict) and isinstance(data.get("tests"), list)
+            and all(isinstance(t, str) for t in data["tests"])):
+        raise FlowError(f"{where}: no owner record ({{\"tests\": [ID, ...]}}); fix the file, the owner catalog is "
+                        "read whole")
+    return list(data["tests"])
+
+
+def base_blob(cwd: Path, ref: str, where: str) -> list[str] | None:
+    """A base.json version at a git ref (a stage or COMMIT:path); None when that ref has no file. A read or parse
+    failure is an error, never an empty side."""
+    code, sha, said = git_code("rev-parse", "--verify", "--quiet", ref, cwd=cwd)
+    if code == 1:  # no such file at that ref (one side deleted it)
+        return None
+    if code:
+        raise FlowError(f"git rev-parse {ref}: {said}")
+    code, text, said = git_code("cat-file", "-p", sha, cwd=cwd)
+    if code:
+        raise FlowError(f"git cat-file {ref}: {said}")
+    return base_ids(text, where)
+
+
+def write_base_union(cwd: Path, f: str) -> None:
+    """base.json conflicted: both sides' ids written as a valid base, staged (never one side's version)."""
+    ours = base_blob(cwd, f":2:{f}", f"{f} (stage 2)")
+    theirs = base_blob(cwd, f":3:{f}", f"{f} (stage 3)")
+    if ours is None and theirs is None:
+        raise FlowError(f"{f}: neither side has a base record to union")
+    path = cwd / f
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"tests": sorted(set(ours or []) | set(theirs or []))}, indent=1) + "\n",
+                    encoding="utf-8", newline="\n")
+    git("add", "--", f, cwd=cwd)
+
+
 def resolve_mechanically(cwd: Path, files: list[str], cfg: dict) -> tuple[list[str], list[str], list[str]]:
     """The conflicts a rule resolves, staged. -> (files left, lines saying what was done, files changed on purpose:
-    a version both sides bumped, a file made again)."""
+    a version both sides bumped, a file made again). base.json is a generated file: a conflict in it unions both
+    sides' records, never one side's (no discovery here: a work task's new tests are not claimed by a sync or merge)."""
     done, left, purpose = [], [], []
+    info = tests_info()
+    base = info.get("base") if info else None
+    base_here = base if base and base in files else None
     for f in files:
+        if f == base_here:
+            continue
         path = cwd / f
         parts = blocks(path.read_text(encoding="utf-8", errors="replace")) if path.is_file() else None
         text, how = None, ""
@@ -1685,6 +1916,8 @@ def resolve_mechanically(cwd: Path, files: list[str], cfg: dict) -> tuple[list[s
         path.write_bytes(text.encode("utf-8"))
         git("add", "--", f, cwd=cwd)
         done.append(f"- {f}: {how}")
+    if base_here:
+        write_base_union(cwd, base_here)  # valid at once, so the agent never sees base.json in conflict
     regen = cfg["regenerate"] or {}
     made = [f for f in left if matches(f, regen.get("paths"))]
     for f in made:  # one side, never conflict markers: the commands that make them again read them, the agent's
@@ -1701,6 +1934,8 @@ def resolve_mechanically(cwd: Path, files: list[str], cfg: dict) -> tuple[list[s
         purpose += [f for f in made if f not in left]
         run = "; ".join(" ".join(a) for a in regen.get("run") or [])
         done += [f"- {f}: made again ({run})" for f in made if f not in left]
+    if base_here:
+        done.append(f"- {base_here}: regenerated (both sides' tests kept)")
     return left, done, purpose
 
 
@@ -1940,7 +2175,24 @@ def lost_changes(task: dict, cwd: Path) -> list[str]:
         return []
     old, mine, dev, now = tree(cwd, base), tree(cwd, before), tree(cwd, at), tree(cwd, "HEAD")
     spared = set(task["fields"].get("changed_on_purpose") or [])
-    return (lost_side(cwd, base, before, "the chain", old, mine, "the dev branch", dev, now, spared)
+    extra = []
+    info = tests_info()
+    catalog = info.get("base") if info else None
+    if catalog:  # generated: exempt only when the committed base still holds both parents' ids
+        try:
+            want = set(base_blob(cwd, f"{before}:{catalog}", f"{catalog} (the chain)") or [])
+            want |= set(base_blob(cwd, f"{at}:{catalog}", f"{catalog} (the dev branch)") or [])
+            have = set(base_blob(cwd, f"HEAD:{catalog}", f"{catalog} (HEAD)") or [])
+        except FlowError as e:
+            extra.append(str(e))
+        else:
+            missing = sorted(want - have)
+            if missing:
+                extra.append(f"{catalog}: tests both sides had are gone: " + ", ".join(missing[:10])
+                             + (f" (and {len(missing) - 10} more)" if len(missing) > 10 else ""))
+            else:
+                spared.add(catalog)
+    return (extra + lost_side(cwd, base, before, "the chain", old, mine, "the dev branch", dev, now, spared)
             + lost_side(cwd, base, at, "the dev branch", old, dev, "the chain", mine, now, spared))
 
 
@@ -2075,7 +2327,79 @@ def finish_merge(data: dict) -> None:
         tasks("move", tid, "blocked", "--reason", f"no folder of the merge (field slot): the merge of {chain} is "
               f"not to be found; a person decides (`{CLIENT} tasks move {tid} open` merges again)")
         return
-    merge_ready(task, Path(slot))
+    cwd = Path(slot)
+    info = tests_info()
+    base = info.get("base") if info else None
+    if base and base in unmerged(cwd):  # base.json is generated: never left to a side
+        write_base_union(cwd, base)
+        if not unmerged(cwd) and merging(cwd):
+            git("commit", "--no-edit", "-q", cwd=cwd)
+    if merge_ready(task, cwd):
+        refresh_owners_base(task, cwd)
+
+
+def refresh_owners_base(task: dict, cwd: Path) -> None:
+    """At the merge into dev: every listed test in no catalog file goes into base.json (`tests owners base`) and is
+    committed on the chain's branch with the merge, so later hand-ins of other chains find it owned; nothing without
+    a tests unit, and no commit when base.json changed nothing. The first `tests list --task` must succeed (else
+    nothing changes ownership); the tests it selects are persisted in `owners_required` before `owners base` runs,
+    so the required run still includes them and a failed listing or retry cannot erase them. The field `owners_head`
+    records the tree the refresh succeeded on; merge_head moves only when it was HEAD before the refresh (an agent's
+    commits past the merge stay visible as the agent's)."""
+    info = tests_info()
+    if not info:
+        return
+    base = info.get("base") or f"_echo/data/tests/owners/{tests_engine.BASE}.json"
+    stamp = (Path(base).parent / ".format").as_posix()
+    ref = chain_base(cwd, dev_branch())
+    before = task_test_ids(cwd, ref)
+    if before is None:
+        raise FlowError(f"`tests list --task` failed in {cwd}: base.json was not refreshed")
+    prior = set(task["fields"].get("owners_required") or [])
+    if prior | before != prior:
+        set_field_file(task, "owners_required", sorted(prior | before))  # kept before ownership changes
+    head_before = git("rev-parse", "HEAD", cwd=cwd)
+    tests_cli("owners", "base", cwd=cwd)
+    if not git("status", "--porcelain", "--", base, cwd=cwd):
+        if git("status", "--porcelain", "--", stamp, cwd=cwd).startswith("??"):
+            (cwd / stamp).unlink(missing_ok=True)  # a fresh empty store's stamp alone is no record
+        if task["fields"].get("owners_required") != sorted(prior):
+            set_field_file(task, "owners_required", sorted(prior))
+        set_field(task, "owners_head", git("rev-parse", "HEAD", cwd=cwd))
+        return
+    files = [base] + ([stamp] if (cwd / stamp).exists() else [])
+    git("add", "--", *files, cwd=cwd)
+    git("commit", "-q", "-m", f"#{task['id']} tests: owners base", "--", *files, cwd=cwd)
+    if task["fields"].get("merge_head") == head_before:
+        set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
+    after = task_test_ids(cwd, ref)
+    if after is not None:  # failed after listing keeps the persisted selection: never erase the evidence
+        set_field_file(task, "owners_required", sorted((prior | before) - after))
+    set_field(task, "owners_head", git("rev-parse", "HEAD", cwd=cwd))
+
+
+def task_test_ids(cwd: Path, base: str) -> set[str] | None:
+    """The ids `tests list --task` selects in the folder; None when the tests unit could not tell."""
+    r = tests_cli("list", "--task", "--json", "--base", base, cwd=cwd, check=False)
+    if r.returncode:
+        return None
+    try:
+        rows = json.loads(r.stdout)
+        return {str(x["id"]) for x in rows if isinstance(x, dict) and "id" in x}
+    except (ValueError, TypeError):
+        return None
+
+
+def bring_dev_refreshed(task: dict, cwd: Path) -> list[str]:
+    """bring_dev, then `tests owners base` refreshed when the tree was not refreshed successfully yet (a late dev
+    advance during the tests or landing, or a refresh that failed and is retried), before the new tree is tested or
+    landed; a conflict is returned for the agent as bring_dev says."""
+    files = bring_dev(task, cwd)
+    if files:
+        return files
+    if tests_info() and task["fields"].get("owners_head") != git("rev-parse", "HEAD", cwd=cwd):
+        refresh_owners_base(task, cwd)
+    return files
 
 
 def tested_on_dev(task: dict, cwd: Path, tester: dict | None = None) -> bool:
@@ -2087,7 +2411,7 @@ def tested_on_dev(task: dict, cwd: Path, tester: dict | None = None) -> bool:
     post-merge-tests task: the rounds and the retries are its own; default: `task`)."""
     tester = tester or task
     for _ in range(MAX_DEV_ROUNDS):
-        files = bring_dev(task, cwd)
+        files = bring_dev_refreshed(task, cwd)
         if files:
             give_back(task, "merge", f"{dev_branch()} moved on and is merged into the chain again, with conflicts "
                       "in:\n" + "\n".join(files) + "\n" + RESOLVE + "Build, lint, commit, then move the task to done "
@@ -2180,7 +2504,7 @@ def merge_refused(task: dict, cwd: Path, url: str, why: str, merge: dict | None 
         tasks("move", tid, "blocked", "--reason", "the merge was refused for a reason a person fixes (see `merge`)")
         return
     try:
-        files = bring_dev(merge, cwd)
+        files = bring_dev_refreshed(merge, cwd)
     except FlowError as e:
         later(task, f"{why}\n{e}")
         return
@@ -2536,7 +2860,7 @@ def run_land(tid: int) -> None:
         if state != "MERGED":
             cwd = Path(merge["fields"]["slot"])
             try:
-                files = bring_dev(merge, cwd)
+                files = bring_dev_refreshed(merge, cwd)
                 if files:
                     back_to_merge(merge, "merge", f"{dev_branch()} moved on after the chain's tests and is merged into "
                                   "the chain again, with conflicts in:\n" + "\n".join(files) + "\n" + RESOLVE +

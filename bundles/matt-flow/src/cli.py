@@ -59,23 +59,38 @@ def step_(api, argv) -> int:
     return 0
 
 
-def _beat(stop: threading.Event) -> None:
+def _beat(stop: threading.Event, out) -> None:
     """A line a minute: the runner takes a session silent past its stuck_minutes for a stuck one, and a test run
-    can be longer."""
+    can be longer. Writes to its own stream (a duplicate of the original stdout) so an in-process command capturing
+    stdout does not take the heartbeat."""
     began = time.time()
     while not stop.wait(60):
-        print(f"tests running, {(time.time() - began) / 60:.0f} min", flush=True)
+        print(f"tests running, {(time.time() - began) / 60:.0f} min", file=out, flush=True)
+
+
+def _heartbeat_stream():
+    """(stream, owns it): a duplicate of stdout's descriptor, before an in-process call can redirect fd 1."""
+    try:
+        fd = os.dup(sys.stdout.fileno())
+    except (AttributeError, OSError, ValueError):
+        return sys.stdout, False
+    return os.fdopen(fd, "w", encoding="utf-8", errors="replace", buffering=1), True
 
 
 def session_(api, argv) -> int:
     """The script agent of a task without a model (the runner runs it with the prompt on stdin: nothing in it)."""
     _parser("session").parse_args(argv)
     stop = threading.Event()
-    threading.Thread(target=_beat, args=(stop,), daemon=True).start()
+    out, own = _heartbeat_stream()
+    beat = threading.Thread(target=_beat, args=(stop, out), daemon=True)
+    beat.start()
     try:
         return _run(api, lambda: flow.run_as_agent(int(os.environ[SCOPE_ENV]), SESSIONS))
     finally:
         stop.set()
+        beat.join(timeout=5)
+        if own and not beat.is_alive():
+            out.close()
 
 
 def plan_(api, argv) -> int:

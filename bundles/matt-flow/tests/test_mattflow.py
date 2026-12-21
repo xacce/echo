@@ -16,7 +16,8 @@ from echo.testkit import STAND_COMMANDS, TestCase, module, stand_in
 
 SOURCE = Path(__file__).resolve().parents[1]  # the unit's sources
 CLIENT = "_echo/client/echo.py"
-TESTS = {"unit": "tests", "perma": "_echo/tests/perma_red.json"}  # what tests_info() answers with a test adapter
+TESTS = {"unit": "tests", "perma": "_echo/tests/perma_red.json",
+         "base": "_echo/data/tests/owners/base.json"}  # what tests_info() answers with a test adapter
 
 
 def git(repo, *args) -> str:
@@ -24,6 +25,11 @@ def git(repo, *args) -> str:
     if r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {r.stderr}")
     return r.stdout.strip()
+
+
+def tags(*names):
+    """Tags of the tests adapter (`@tags` as tests-python reads it), as a decorator on a class or method."""
+    return lambda item: item
 
 
 # gh stand-in: keeps PRs in a state file; `pr merge` really merges the branch into its base on origin (a merge commit).
@@ -154,6 +160,31 @@ PICK = """import os, sys
 if os.listdir("."):  # the picker runs in an empty folder, away from the project
     sys.exit(1)
 print(sys.stdin.read().split("<notes>\\n")[1].split("- ")[1].splitlines()[0])
+"""
+
+# Local command standing in for any unit command the flow calls in process or by the client.
+PROBE = """import os, subprocess, sys
+
+VARIANT = "main"
+
+
+def run(api, argv):
+    if argv[:1] == ["refuse"]:
+        raise api.Refused("local:probe", [("local:no", "not allowed")])
+    if argv[:1] == ["error"]:
+        raise api.EchoError("boom")
+    if argv[:1] == ["crash"]:
+        raise RuntimeError("broken")
+    if argv[:1] == ["code"]:
+        return 3
+    print(f"root={api.project.root}")
+    print(f"err root={api.project.root}", file=sys.stderr)
+    print(f"env={os.environ.get('PROBE_VALUE', '')}; scope={os.environ.get('ECHO_TASK_SCOPE', '')}")
+    print(f"variant={VARIANT}; scheme={api.of('versions').settings['scheme']}")
+    if argv[:1] == ["child"]:
+        subprocess.run([sys.executable, "-c",
+                        "import sys; print('child out'); print('child err', file=sys.stderr)"], check=True)
+    return 0
 """
 
 
@@ -655,6 +686,7 @@ class TestsInfoTests(TestCase):
         perma = p.api("tests").store("perma").path / "red.json"
         self.assertEqual(info["perma"], perma.relative_to(p.root).as_posix())
         self.assertEqual(info["marks"], p.api("tests").store("marks").path.relative_to(p.root).as_posix())
+        self.assertEqual(info["base"], "_echo/data/tests/owners/base.json")
 
 
 class MarksOffTests(TestCase):
@@ -697,6 +729,231 @@ class MarksOffTests(TestCase):
         self.assertEqual(git(self.repo, "rev-list", "--count", "HEAD"), "1")
         self.flow.tests_info = lambda: None
         self.assertEqual(self.flow.marks_off(self.repo), [])
+
+
+class EchoInProcessTests(TestCase):
+    """echo(): a unit command of the flow's set runs in this process for the call's worktree, with the client's
+    output, exit code and errors; a unit missing from the set falls back to the client."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        self.p = self.project(units=["matt-flow"],
+                              local={"requires": {"matt-flow": ">=1"}, "commands": {"probe": "probe:run"}},
+                              files={"_echo/local/src/probe.py": PROBE})
+        self.flow = fresh("flow")
+        self.api = self.p.api("matt-flow")
+        self.flow.bind(self.api)
+
+    def normalized(self, text: str) -> str:
+        """The crash output with the artifact roots normalized: the test process and the client use different roots."""
+        roots = [str((self.p.home / "store").resolve())]
+        if os.environ.get("ECHO_TEST_BUILDS"):
+            roots.append(str(Path(os.environ["ECHO_TEST_BUILDS"]).resolve()))
+        for root in roots:
+            text = text.replace(root, "<store>")
+        return text
+
+    def assert_client_same(self, args, **kw):
+        """The flow's echo and the project's client give the same output and exit code."""
+        client = self.p.run(*args, **kw)
+        got = self.flow.echo(*args, check=False, **kw)
+        self.assertEqual((got.returncode, got.stdout, got.stderr),
+                         (client.returncode, client.stdout, client.stderr))
+        return got
+
+    def test_a_command_of_the_set_runs_in_process_with_the_client_s_answer(self):
+        client = self.p.run("local", "probe", "child")
+        seen, original = [], subprocess.run
+
+        def run(cmd, *args, **kwargs):
+            seen.append(cmd)
+            return original(cmd, *args, **kwargs)
+
+        with mock.patch.object(self.flow.subprocess, "run", side_effect=run):
+            got = self.flow.echo("local", "probe", "child")
+        self.assertEqual((got.returncode, got.stdout, got.stderr),
+                         (client.returncode, client.stdout, client.stderr))
+        self.assertEqual(got.returncode, 0)
+        self.assertIn("child out", got.stdout)
+        self.assertIn("child err", got.stderr)
+        self.assertFalse([c for c in seen if any(str(x).replace("\\", "/").endswith("_echo/client/echo.py")
+                                                 for x in c)])
+
+    def test_errors_and_exit_codes_surface_as_by_the_client(self):
+        for args in (("local", "probe", "refuse"), ("local", "probe", "error"), ("local", "probe", "code")):
+            with self.subTest(args=args):
+                self.assert_client_same(args)
+        with self.assertRaises(self.flow.FlowError) as e:
+            self.flow.echo("local", "probe", "refuse")
+        self.assertEqual(str(e.exception), "local probe: echo: local:probe refused:\nlocal:no: not allowed")
+        crash_client = self.p.run("local", "probe", "crash")
+        crash = self.flow.echo("local", "probe", "crash", check=False)
+        self.assertEqual((crash.returncode, crash.stdout),
+                         (crash_client.returncode, crash_client.stdout))
+        self.assertEqual(self.normalized(crash.stderr), self.normalized(crash_client.stderr))
+        self.assertIn("RuntimeError: broken", crash.stderr)
+        bad = self.p.tmp / "bad-ids"
+        bad.write_bytes(b"\xff\xfe\xfd")
+        args = ("tests", "list", "--ids-file", str(bad))
+        client = self.p.run(*args)
+        got = self.flow.echo(*args, check=False)
+        self.assertEqual((got.returncode, got.stdout), (client.returncode, client.stdout))
+        self.assertEqual(self.normalized(got.stderr), self.normalized(client.stderr))
+
+    def test_a_unit_missing_from_the_set_falls_back_to_the_client(self):
+        client = self.p.run("nosuch", "cmd")
+        client_missing = self.p.run("local", "nosuch")
+        seen, original = [], subprocess.run
+
+        def run(cmd, *args, **kwargs):
+            seen.append(cmd)
+            return original(cmd, *args, **kwargs)
+
+        with mock.patch.object(self.flow.subprocess, "run", side_effect=run):
+            got = self.flow.echo("nosuch", "cmd", check=False)
+            missing = self.flow.echo("local", "nosuch", check=False)
+        self.assertEqual((got.returncode, got.stdout, got.stderr),
+                         (client.returncode, client.stdout, client.stderr))
+        self.assertEqual(got.returncode, 1)
+        self.assertIn("no unit or core command 'nosuch'", got.stderr)
+        self.assertEqual(len([c for c in seen if any(str(x).replace("\\", "/").endswith("_echo/client/echo.py")
+                                                      for x in c)]), 2)
+        self.assertEqual((missing.returncode, missing.stdout, missing.stderr),
+                         (client_missing.returncode, client_missing.stdout, client_missing.stderr))
+        self.assertIn("has no command 'nosuch'", missing.stderr)
+
+    def test_the_scope_is_the_slot_s_root_not_the_main_checkout(self):
+        slot = self.p.tmp / "slot"
+        self.p.git("worktree", "add", "-q", "--detach", str(slot))
+        got = self.assert_client_same(("local", "probe", "child"), cwd=slot)
+        self.assertIn(f"root={slot.resolve()}", got.stdout)
+        self.assertNotIn(f"root={self.p.root.resolve()}", got.stdout)
+        self.assertIn(f"err root={slot.resolve()}", got.stderr)
+
+    def test_the_call_gets_the_client_env_out_of_the_task_s_scope_and_restores_it(self):
+        old = {k: os.environ.get(k) for k in ("PROBE_VALUE", "ECHO_TASK_SCOPE")}
+        os.environ["PROBE_VALUE"], os.environ["ECHO_TASK_SCOPE"] = "outer", "9"
+        try:
+            got = self.assert_client_same(("local", "probe"), env={"PROBE_VALUE": "call"})
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertIn("env=call; scope=", got.stdout)
+        self.assertEqual((os.environ.get("PROBE_VALUE"), os.environ.get("ECHO_TASK_SCOPE")),
+                         (old["PROBE_VALUE"], old["ECHO_TASK_SCOPE"]))
+
+    def test_a_slot_s_local_unit_and_settings_are_its_own_and_do_not_leak_back(self):
+        slot = self.p.tmp / "slot"
+        self.p.git("worktree", "add", "-q", "--detach", str(slot))
+        main_first = self.flow.echo("local", "probe")
+        self.assertIn("variant=main; scheme=semver", main_first.stdout)  # fills the main settings cache
+        local_json = slot / "_echo/local/unit.json"
+        doc = json.loads(local_json.read_text(encoding="utf-8"))
+        doc["configure"] = {"versions": {"scheme": "counter"}}
+        local_json.write_text(json.dumps(doc), encoding="utf-8")
+        (slot / "_echo/local/src/probe.py").write_text(PROBE.replace('VARIANT = "main"', 'VARIANT = "slot"'),
+                                                       encoding="utf-8")
+        in_slot = self.flow.echo("local", "probe", cwd=slot)
+        self.assertEqual(in_slot.returncode, 0, in_slot.stderr)
+        self.assertIn(f"root={slot.resolve()}", in_slot.stdout)
+        self.assertIn("variant=slot; scheme=counter", in_slot.stdout)
+        main_again = self.flow.echo("local", "probe")
+        self.assertIn("variant=main; scheme=semver", main_again.stdout)  # its modules and settings are back
+
+    def test_a_same_root_call_reloads_local_its_settings_and_handlers(self):
+        self.flow.echo("local", "probe")  # loads and caches the local files
+        local_json = self.p.root / "_echo/local/unit.json"
+        doc = json.loads(local_json.read_text(encoding="utf-8"))
+        doc["configure"] = {"versions": {"scheme": "counter"}}
+        local_json.write_text(json.dumps(doc), encoding="utf-8")
+        (self.p.root / "_echo/local/src/probe.py").write_text(
+            PROBE.replace('VARIANT = "main"', 'VARIANT = "reloaded"'), encoding="utf-8")
+        got = self.flow.echo("local", "probe")
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("variant=reloaded; scheme=counter", got.stdout)
+
+    def test_scope_refuses_a_subdirectory_and_blocks_a_parent_local_package(self):
+        slot = self.p.tmp / "slot"
+        self.p.git("worktree", "add", "-q", "--detach", str(slot))
+        sub = slot / "sub"
+        sub.mkdir()
+        with self.assertRaisesRegex(self.api.EchoError, "not a worktree of this clone"):
+            self.api.scope(sub)
+        importlib.import_module("echo_ext.local.probe")  # the parent local package is cached and imported
+        pkg = sys.modules["echo_ext.local"]
+        (slot / "_echo/local").rename(slot / "_elsewhere")
+        scope = self.api.scope(slot)
+        try:
+            with self.assertRaises(ModuleNotFoundError):
+                importlib.import_module("echo_ext.local")
+            with self.assertRaises(ImportError):
+                exec("from echo_ext import local", {})
+        finally:
+            scope.close()
+        self.assertIs(sys.modules["echo_ext.local"], pkg)
+        self.assertIs(__import__("echo_ext", fromlist=["local"]).local, pkg)
+
+    def test_a_scope_setup_oserror_falls_back_to_the_client_before_dispatch(self):
+        client_ok = self.p.run("local", "probe")
+        client_err = self.p.run("local", "probe", "error")
+        with mock.patch.object(self.api, "scope", side_effect=PermissionError(13, "held open")):
+            ok = self.flow.echo("local", "probe", check=False)
+            self.assertEqual((ok.returncode, ok.stdout, ok.stderr),
+                             (client_ok.returncode, client_ok.stdout, client_ok.stderr))
+            err = self.flow.echo("local", "probe", "error", check=False)
+            self.assertEqual((err.returncode, err.stdout, err.stderr),
+                             (client_err.returncode, client_err.stdout, client_err.stderr))
+            with self.assertRaises(self.flow.FlowError) as e:
+                self.flow.echo("local", "probe", "error")
+            self.assertEqual(str(e.exception), "local probe: " + (client_err.stdout + client_err.stderr).strip())
+
+    def test_scope_settings_defaults_are_not_shared_mutably(self):
+        slot = self.p.tmp / "slot"
+        self.p.git("worktree", "add", "-q", "--detach", str(slot))
+        parent = self.api.of("tests").settings
+        scope = self.api.scope(slot)
+        try:
+            scoped = scope.settings("tests")
+            scoped["ignore"].append("marker")
+            self.assertNotIn("marker", parent["ignore"])
+            self.assertNotIn("marker", self.api.of("tests").settings["ignore"])
+        finally:
+            scope.close()
+        self.assertNotIn("marker", self.api.of("tests").settings["ignore"])
+
+
+class HeartbeatTests(TestCase):
+    """The session heartbeat writes to its own duplicate of stdout, so an in-process command's capture leaves it
+    in the runner's log."""
+
+    tags = ("cpu-low", "disk-low")
+
+    def test_the_heartbeat_writes_to_the_stream_it_is_given(self):
+        cli = module("matt-flow.cli")
+
+        class Once:
+            waits = 0
+
+            def wait(self, seconds):
+                self.waits += 1
+                return self.waits > 1
+
+        out = io.StringIO()
+        cli._beat(Once(), out)
+        self.assertIn("tests running, 0 min", out.getvalue())
+
+    def test_the_heartbeat_stream_is_a_duplicate_of_stdout(self):
+        cli = module("matt-flow.cli")
+        stream, own = cli._heartbeat_stream()
+        if own:
+            self.addCleanup(stream.close)
+            self.assertNotEqual(stream.fileno(), sys.stdout.fileno())
+        else:
+            self.assertIs(stream, sys.stdout)
 
 
 class SlotForTests(TestCase):
@@ -1614,6 +1871,170 @@ class MergeDevGitTests(TestCase):
         self.assertEqual(self.by_script()["agent_tags"], ["matt-flow"])
         self.assertEqual(self.task["fields"]["mechanical"], "no conflicts")
 
+    def test_a_conflicting_base_json_unions_both_sides_never_one_side(self):
+        base = "_echo/data/tests/owners/base.json"
+        self.base(base, "{\n \"tests\": [\n  \"t:base\"\n ]\n}\n")
+        self.write(base, "{\n \"tests\": [\n  \"t:base\",\n  \"t:chain\"\n ]\n}\n")
+        git(self.repo, "commit", "-q", "-am", "chain's base")
+        self.on_dev(base, "{\n \"tests\": [\n  \"t:base\",\n  \"t:dev\"\n ]\n}\n")
+        self.flow.tests_info = lambda: {"base": base}
+        self.flow.tests_cli = lambda *a, **k: self.fail("no discovery in a merge")  # no test is claimed as base here
+        session = self.by_script()
+        self.assertEqual(session["agent_tags"], ["matt-flow"])  # the script settled it: no agent
+        self.assertFalse([c for c in self.calls if c[0] == "spawn"])
+        self.assertFalse(self.flow.merging(self.repo))
+        self.assertEqual(json.loads((self.repo / base).read_text(encoding="utf-8"))["tests"],
+                         ["t:base", "t:chain", "t:dev"])  # both sides kept
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_a_bom_prefixed_base_record_is_read_and_unioned_without_loss(self):
+        base = "_echo/data/tests/owners/base.json"
+        self.base(base, json.dumps({"tests": ["t:base"]}, indent=1) + "\n")
+        self.write(base, "\ufeff" + json.dumps({"tests": ["t:base", "t:chain"]}, indent=1) + "\n")
+        git(self.repo, "commit", "-q", "-am", "chain's base")
+        self.on_dev(base, json.dumps({"tests": ["t:base", "t:dev"]}, indent=1) + "\n")
+        self.flow.tests_info = lambda: {"base": base}
+        self.flow.tests_cli = lambda *a, **k: self.fail("no discovery in a merge")
+        self.by_script()
+        self.assertEqual(json.loads((self.repo / base).read_text(encoding="utf-8"))["tests"],
+                         ["t:base", "t:chain", "t:dev"])
+
+    def test_refresh_keeps_the_tests_owners_base_took_out_of_the_required_run(self):
+        base = "_echo/data/tests/owners/base.json"
+        path = self.repo / base
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"tests": ["t:base"]}, indent=1) + "\n", encoding="utf-8")
+        git(self.repo, "add", base)
+        git(self.repo, "commit", "-q", "-m", "base catalog")
+        self.flow.tests_info = lambda: {"base": base}
+        asked = []
+        def cli(*a, **k):
+            if a[:2] == ("list", "--task"):
+                ids = ["t:task", "t:new"] if not asked else ["t:task"]
+                return types.SimpleNamespace(returncode=0, stdout=json.dumps([{"id": i} for i in ids]), stderr="")
+            if a[:2] == ("owners", "base"):
+                asked.append(True)
+                path.write_text(json.dumps({"tests": ["t:base", "t:new"]}, indent=1) + "\n", encoding="utf-8")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            self.fail(a)
+        self.flow.tests_cli = cli
+        head = self.rev("HEAD")
+        task = {"id": 8, "fields": {"chain": "chain/x", "merge_head": head}, "sections": []}
+        self.flow.refresh_owners_base(task, self.repo)
+        self.assertEqual(task["fields"]["owners_required"], ["t:new"])  # the run still includes it
+        self.assertEqual(task["fields"]["merge_head"], self.rev("HEAD"))  # moved over the script's commit only
+        self.assertNotEqual(self.rev("HEAD"), head)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["tests"], ["t:base", "t:new"])
+
+    def test_an_agent_commit_before_the_refresh_keeps_merge_head(self):
+        base = "_echo/data/tests/owners/base.json"
+        path = self.repo / base
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"tests": ["t:base"]}, indent=1) + "\n", encoding="utf-8")
+        git(self.repo, "add", base)
+        git(self.repo, "commit", "-q", "-m", "base catalog")
+        self.flow.tests_info = lambda: {"base": base}
+        def cli(*a, **k):
+            if a[:2] == ("list", "--task"):
+                return types.SimpleNamespace(returncode=0, stdout="[]", stderr="")
+            if a[:2] == ("owners", "base"):
+                path.write_text(json.dumps({"tests": ["t:base", "t:new"]}, indent=1) + "\n", encoding="utf-8")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            self.fail(a)
+        self.flow.tests_cli = cli
+        agent_head = self.rev("HEAD")
+        task = {"id": 8, "fields": {"chain": "chain/x", "merge_head": "older"}, "sections": []}
+        self.flow.refresh_owners_base(task, self.repo)
+        self.assertNotEqual(self.rev("HEAD"), agent_head)
+        self.assertEqual(task["fields"]["merge_head"], "older")  # the agent's commits stay past merge_head
+
+    def test_a_fresh_store_with_no_tests_commits_nothing(self):
+        base = "_echo/data/tests/owners/base.json"
+        stamp = "_echo/data/tests/owners/.format"
+        self.flow.tests_info = lambda: {"base": base}
+        def cli(*a, **k):
+            if a[:2] == ("list", "--task"):
+                return types.SimpleNamespace(returncode=0, stdout="[]", stderr="")
+            if a[:2] == ("owners", "base"):
+                p = self.repo / stamp
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('{"format": 1}\n', encoding="utf-8")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            self.fail(a)
+        self.flow.tests_cli = cli
+        head = self.rev("HEAD")
+        task = {"id": 8, "fields": {"chain": "chain/x", "merge_head": head}, "sections": []}
+        self.flow.refresh_owners_base(task, self.repo)
+        self.assertEqual(self.rev("HEAD"), head)  # no base record, no commit
+        self.assertFalse((self.repo / stamp).exists())  # the empty store's stamp is not left dirty
+        self.assertEqual(task["fields"]["owners_head"], head)
+
+    def test_a_failed_first_selection_changes_nothing_and_is_an_error(self):
+        base = "_echo/data/tests/owners/base.json"
+        self.flow.tests_info = lambda: {"base": base}
+        asked = []
+        def cli(*a, **k):
+            if a[:2] == ("list", "--task"):
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="adapter broke")
+            asked.append(a)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.flow.tests_cli = cli
+        task = {"id": 8, "fields": {"chain": "chain/x"}, "sections": []}
+        with self.assertRaisesRegex(self.flow.FlowError, "tests list --task"):
+            self.flow.refresh_owners_base(task, self.repo)
+        self.assertEqual(asked, [])  # owners base never ran, no ownership changed
+        self.assertNotIn("owners_head", task["fields"])
+
+    def test_a_failed_second_selection_keeps_the_required_ids_persisted(self):
+        base = "_echo/data/tests/owners/base.json"
+        path = self.repo / base
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"tests": ["t:base"]}, indent=1) + "\n", encoding="utf-8")
+        git(self.repo, "add", base)
+        git(self.repo, "commit", "-q", "-m", "base catalog")
+        self.flow.tests_info = lambda: {"base": base}
+        lists = [0]
+        def cli(*a, **k):
+            if a[:2] == ("list", "--task"):
+                lists[0] += 1
+                if lists[0] == 1:
+                    rows = [{"id": "t:task"}, {"id": "t:new"}]
+                    return types.SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="adapter broke")
+            if a[:2] == ("owners", "base"):
+                path.write_text(json.dumps({"tests": ["t:base", "t:new"]}, indent=1) + "\n", encoding="utf-8")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            self.fail(a)
+        self.flow.tests_cli = cli
+        task = {"id": 8, "fields": {"chain": "chain/x"}, "sections": []}
+        self.flow.refresh_owners_base(task, self.repo)
+        self.assertIn("t:new", task["fields"]["owners_required"])  # kept, not erased by the failed listing
+        self.assertEqual(task["fields"]["owners_head"], self.rev("HEAD"))
+
+    def test_bring_dev_does_not_retry_a_pending_merge_it_did_not_resolve(self):
+        calls = []
+        self.flow.merging = lambda cwd: True
+        self.flow.unmerged = lambda cwd: []
+        self.flow.git = lambda *a, **k: calls.append(a) or ""
+        self.assertEqual(self.flow.bring_dev(self.task, self.repo), [])
+        self.assertFalse([a for a in calls if a[:1] == ("commit",)])  # left for the agent
+
+    def test_a_base_json_conflict_without_a_tests_unit_is_left_to_the_agent_as_before(self):
+        base = "_echo/data/tests/owners/base.json"
+        self.base(base, "{\n \"tests\": [\n  \"t:base\"\n ]\n}\n")
+        self.write(base, "{\n \"tests\": [\n  \"t:base\",\n  \"t:chain\"\n ]\n}\n")
+        git(self.repo, "commit", "-q", "-am", "chain's base")
+        self.on_dev(base, "{\n \"tests\": [\n  \"t:base\",\n  \"t:dev\"\n ]\n}\n")
+        self.task["fields"].update({"post_merge": 9, "land": 10})
+        session = self.by_script()
+        self.assertEqual(session["agent_tags"], ["matt-flow"])  # handed to a spawned agent
+        (spawn,) = [c for c in self.calls if c[0] == "spawn"]
+        self.assertEqual(spawn[:2], ("spawn", "8"))
+        (plan,) = [c for c in self.calls if c[:3] == ("section", "20", "merge plan")]
+        self.assertIn(f"Left to you:\n- chain/x ({self.repo}): {base}", plan[3])
+        self.assertTrue(self.flow.merging(self.repo))
+        self.assertIn("<<<<<<<", (self.repo / base).read_text(encoding="utf-8"))
+
     def test_what_is_left_goes_to_a_spawned_agent_at_the_model_tag_of_its_files(self):
         self.base(self.hits, "")
         self.both(self.hits, "{\"chain\": 1}\n", "{\"dev\": 1}\n")
@@ -1852,7 +2273,8 @@ class FlowFixture:
     def echo(self, *a, **k):
         self.runs.append(a)
         code = self.release_code if a[:2] == ("slots", "release") else 0
-        return types.SimpleNamespace(returncode=code, stdout="", stderr="")
+        stdout = "[]" if a[:2] == ("tests", "list") else ""
+        return types.SimpleNamespace(returncode=code, stdout=stdout, stderr="")
 
     def subprocess_run(self, cmd, **k):  # fetching dev
         return types.SimpleNamespace(returncode=self.fetch_code, stdout="", stderr="fatal: no network")
@@ -2133,16 +2555,60 @@ class MergeDevTests(FlowFixture, TestCase):
         self.assertEqual(self.calls[1:], [("sleep", 120.0), ("field", "8", "retry", "--remove"),
                                           ("move", "8", "done")])
 
-    def test_the_finish_is_only_the_merge_check(self):
+    def test_the_finish_checks_the_merge_and_refreshes_owners_base(self):
         self.task["fields"].update(post_merge=9, land=10)
         checked = []
         self.flow.merge_ready = lambda task, cwd: checked.append(cwd) or True
         self.head = "bbb"  # moved: post-merge-tests tests it, not this finish
         self.finish()
         self.assertEqual(checked, [Path(self.slot)])
-        self.assertEqual((self.tested, self.brought, self.moves(), self.runs), ([], 0, [], []))
+        self.assertEqual((self.tested, self.brought, self.moves()), ([], 0, []))
+        self.assertEqual(self.runs, [("tests", "list", "--task", "--json", "--base", "develop"),
+                                     ("tests", "owners", "base")])  # nothing new: no commit
+        self.assertFalse([a for a in self.gits if a[:1] in (("add",), ("commit",))])  # no empty commit
         self.assertFalse(self.merged())
         self.assertNotIn(("field", "8", "slot", "--remove"), self.calls)  # the slot stays for tests and land
+
+    def test_the_finish_commits_base_json_with_its_store_stamp_when_owners_base_added_tests(self):
+        self.task["fields"].update(post_merge=9, land=10)
+        base = TESTS["base"]
+        stamp = "_echo/data/tests/owners/.format"
+        stamp_path = Path(self.slot) / stamp
+        stamp_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp_path.write_text('{"format": 1}\n', encoding="utf-8")
+        calls = []
+        head = ["aaa"]
+        def fake_git(*a, **k):
+            calls.append(a)
+            if a[:1] == ("status",):
+                return f" M {base}\n"
+            if a[:1] == ("rev-parse",):
+                return head[0]
+            if a[:1] == ("commit",):
+                head[0] = "ccc"
+            return ""
+        self.flow.git = fake_git
+        self.finish()
+        self.assertEqual(self.runs, [("tests", "list", "--task", "--json", "--base", "develop"),
+                                     ("tests", "owners", "base"),
+                                     ("tests", "list", "--task", "--json", "--base", "develop")])
+        self.assertIn(("status", "--porcelain", "--", base), calls)
+        self.assertIn(("add", "--", base, stamp), calls)
+        self.assertIn(("commit", "-q", "-m", "#8 tests: owners base", "--", base, stamp), calls)
+        self.assertEqual(self.field("merge_head"), ["ccc"])  # the script's commit is not the agent's
+
+    def test_a_finish_that_sends_the_merge_back_does_not_run_owners_base(self):
+        self.task["fields"].update(post_merge=9, land=10)
+        self.flow.merge_ready = lambda task, cwd: False
+        self.finish()
+        self.assertEqual(self.runs, [])
+
+    def test_without_a_tests_unit_the_finish_runs_no_owners_base(self):
+        self.task["fields"].update(post_merge=9, land=10)
+        self.flow.tests_info = lambda: None
+        self.finish()
+        self.assertEqual(self.runs, [])
+        self.assertFalse([a for a in self.gits if a[:1] == ("status",)])
 
     def test_without_the_merge_s_folder_it_is_blocked_never_handed_on(self):
         self.task["fields"].update(post_merge=9, land=10)
@@ -2185,6 +2651,54 @@ class AfterMergeTests(FlowFixture, TestCase):
     def run_land(self):
         self.post["status"], self.land["status"] = "done", "work"
         self.flow.run_land(10)
+
+    def test_the_required_run_includes_the_tests_owners_base_took_out_of_the_task_selection(self):
+        f = load_flow()  # the real hand_in_tests: FlowFixture's stand-in replaces it on self.flow
+        selections = []
+        contents, paths = [], []
+        f.tests_info = lambda: TESTS
+        f.settings = lambda: {}
+        f.deep = lambda: False
+        f.dev_branch = lambda: "develop"
+        f.chain_base = lambda cwd, chain: f"origin/{chain}"
+        f.marks_off = lambda cwd: []
+        f.tasks = lambda *a: None
+        f.fill_end = lambda *a: None
+        def suite(cwd, *select, **kw):
+            selections.append((select, kw))
+            if select[:1] == ("--ids-file",):
+                paths.append(Path(select[1]))
+                contents.append(Path(select[1]).read_text(encoding="utf-8").split())
+            return 0, ""
+        f.suite = suite
+        post = {"id": 9, "fields": {}, "sections": []}
+        merge = {"id": 8, "fields": {"owners_required": ["t:new"]}, "sections": []}
+        self.assertTrue(f.hand_in_tests(post, Path(self.slot), fill=False, to=merge))
+        self.assertEqual(selections[0][0], ("--task",))
+        self.assertEqual(selections[0][1]["base"], "origin/develop")
+        self.assertEqual(selections[1][0][:1], ("--ids-file",))
+        self.assertEqual(selections[1][0][2:], ("--allow-missing", "--own"))
+        self.assertEqual(contents, [["t:new"]])
+        self.assertFalse(paths[0].exists())  # the temp ids file is cleaned up
+
+    def test_a_late_clean_dev_advance_refreshes_until_the_tree_is_refreshed(self):
+        called = []
+        self.flow.bring_dev = lambda task, cwd: []
+        self.flow.git = lambda *a, **k: "bbb" if a[:2] == ("rev-parse", "HEAD") else ""
+        self.flow.tests_info = lambda: TESTS
+        def refresh(task, cwd):
+            called.append(task["id"])
+            if len(called) == 1:
+                raise self.flow.FlowError("git fetch: no network")
+            task["fields"]["owners_head"] = "bbb"
+        self.flow.refresh_owners_base = refresh
+        self.task["fields"]["owners_head"] = "aaa"
+        with self.assertRaises(self.flow.FlowError):
+            self.flow.bring_dev_refreshed(self.task, Path(self.slot))
+        self.assertEqual(self.flow.bring_dev_refreshed(self.task, Path(self.slot)), [])  # same HEAD, retried
+        self.assertEqual(called, [8, 8])
+        self.assertEqual(self.flow.bring_dev_refreshed(self.task, Path(self.slot)), [])
+        self.assertEqual(called, [8, 8])  # refreshed tree: no call
 
     # --- post-merge-tests ---
 
@@ -3068,6 +3582,116 @@ class PlanModelTests(TestCase):
 
     def show(self, tid) -> dict:
         return json.loads(self.echo("tasks", "show", str(tid), "--json").stdout)
+
+
+class PlanExclusiveTests(TestCase):
+    """`matt-flow plan`'s exclusion keys: the plan's on the chain, a task's on its work, owner check and tests; bad keys
+    are refused before any draft is made."""
+
+    def setUp(self):
+        self.p = self.project(units=["matt-flow"])
+
+    def echo(self, *args, env=None) -> subprocess.CompletedProcess:
+        return self.p.run(*args, env=env)
+
+    def plan(self, env=None, **over) -> subprocess.CompletedProcess:
+        body = {"name": "p", "unit": "u", "tasks": [{"key": "a", "title": "A", "model_tag": "low"}]}
+        body.update(over)
+        self.p.write("plan.json", json.dumps(body))
+        return self.echo("matt-flow", "plan", "plan.json", env=env)
+
+    def tasks(self) -> list[dict]:
+        return json.loads(self.echo("tasks", "list", "--json").stdout)
+
+    def show(self, tid) -> dict:
+        return json.loads(self.echo("tasks", "show", str(tid), "--json").stdout)
+
+    @tags("cpu-low", "disk-low")
+    def test_plan_and_task_keys_are_made_into_the_chain_and_its_tasks(self):
+        r = self.plan(exclusive=["db", "deploy"], tasks=[
+            {"key": "a", "title": "A", "model_tag": "low", "exclusive": ["schema", "seed"]},
+            {"key": "b", "title": "B", "model_tag": "low", "after": ["a"], "exclusive": "schema"}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        made = json.loads(r.stdout)
+        drafts = {t["id"]: t for t in self.tasks()}
+        for key, keys in (("a", ["schema", "seed"]), ("b", ["schema"])):
+            for part in ("work", "check", "tests"):
+                self.assertEqual(drafts[made["tasks"][key][part]]["fields"].get("exclusive"), keys, (key, part))
+        for key in ("end", "merge", "post_merge", "land"):
+            self.assertNotIn("exclusive", drafts[made[key]]["fields"])  # the plan's keys are the chain's, no field
+        chain = json.loads(self.echo("tasks", "chain", str(made["land"]), "exclusive", "--json").stdout)
+        self.assertEqual(chain["keys"], ["db", "deploy"])
+        r = self.echo("tasks", "release", str(made["land"]))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.show(made["tasks"]["a"]["work"])["exclusive"]["keys"],
+                         ["db", "deploy", "schema", "seed"])
+        self.assertEqual(self.show(made["tasks"]["b"]["work"])["exclusive"]["keys"], ["db", "deploy", "schema"])
+        self.assertEqual(self.show(made["land"])["exclusive"]["keys"], ["db", "deploy", "dev"])
+
+    @tags("cpu-low", "disk-low")
+    def test_a_single_key_on_the_plan_is_the_chain_s(self):
+        r = self.plan(exclusive="deploy")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        made = json.loads(r.stdout)
+        chain = json.loads(self.echo("tasks", "chain", str(made["land"]), "exclusive", "--json").stdout)
+        self.assertEqual(chain["keys"], ["deploy"])
+
+    @tags("cpu-low", "disk-low")
+    def test_a_bad_key_is_refused_before_any_draft(self):
+        for word in ("two words", "a,b"):
+            r = self.plan(exclusive=word)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertIn("plan", r.stderr)
+            self.assertIn("exclusive", r.stderr)
+            self.assertIn("no spaces or commas", r.stderr)
+            r = self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "low", "exclusive": word}])
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertIn("task 'a'", r.stderr)
+            self.assertIn("exclusive", r.stderr)
+            self.assertIn("no spaces or commas", r.stderr)
+            self.assertEqual(self.tasks(), [])  # nothing half made
+
+    @tags("cpu-low", "disk-low")
+    def test_a_key_with_an_embedded_nul_is_refused_before_any_draft(self):
+        for bad in ("db\u0000key", ["db", "a\u0000b"]):
+            r = self.plan(exclusive=bad)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertIn("plan", r.stderr)
+            self.assertIn("exclusive", r.stderr)
+            self.assertIn("NUL", r.stderr)
+            r = self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "low", "exclusive": bad}])
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertIn("task 'a'", r.stderr)
+            self.assertIn("exclusive", r.stderr)
+            self.assertIn("NUL", r.stderr)
+            self.assertEqual(self.tasks(), [])  # refused before any draft
+
+    @tags("cpu-low", "disk-low")
+    def test_keys_starting_with_a_dash_are_keys_not_options(self):
+        r = self.plan(exclusive=["db", "--remove", "-device"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        made = json.loads(r.stdout)
+        chain = json.loads(self.echo("tasks", "chain", str(made["land"]), "exclusive", "--json").stdout)
+        self.assertEqual(chain["keys"], ["--remove", "-device", "db"])
+        r = self.echo("tasks", "release", str(made["land"]))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.show(made["land"])["exclusive"]["keys"], ["--remove", "-device", "db", "dev"])
+
+    @tags("cpu-low", "disk-low")
+    def test_plan_keys_are_refused_from_a_task_run_while_task_keys_are_allowed(self):
+        scoped = {"ECHO_TASK_SCOPE": "1"}
+        r = self.plan(env=scoped, exclusive="db")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("exclusion keys", r.stderr)
+        self.assertIn("task run", r.stderr)
+        self.assertEqual(self.tasks(), [])  # refused before any draft
+        r = self.plan(env=scoped, tasks=[
+            {"key": "a", "title": "A", "model_tag": "low", "exclusive": ["schema"]}])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        made = json.loads(r.stdout)
+        drafts = {t["id"]: t for t in self.tasks()}
+        for part in ("work", "check", "tests"):
+            self.assertEqual(drafts[made["tasks"]["a"][part]]["fields"].get("exclusive"), ["schema"])
 
 
 class OwnerCheckTests(TestCase):

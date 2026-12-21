@@ -1141,7 +1141,7 @@ while not Path('release').exists():
     time.sleep(.025)
 Path('ended').touch()
 """)
-        one = {"type": "script", "command": cmd, "home": str(self.p.home), "tags": ["first"]}
+        one = {"type": "script", "command": cmd, "home": str(self.p.home), "tags": ["first"], "max_parallel": 1}
         api = self.configure({"one": one, "two": dict(one, tags=["second"])}, {})
         config = {"prompt_file": self.prompt, "log": str(self.p.root / "shared.log"), "agent_tags": ["first"],
                   "timeout": 12}
@@ -1256,7 +1256,8 @@ Path('wrapper.pid').write_text(str(os.getpid()))
 subprocess.Popen([sys.executable, 'descendant.py'], stdin=subprocess.DEVNULL,
                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 """)
-        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home)}}, {})
+        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home),
+                                      "max_parallel": 1}}, {})
         job = {"prompt_file": self.prompt, "timeout": 12}
         proc = subprocess.Popen(api.command("agents", "call", ["--config", str(self.p.write("job", json.dumps(job)))]),
                                 cwd=self.p.root, env=api.env(), stdout=subprocess.DEVNULL)
@@ -1294,7 +1295,8 @@ Path('running').touch()
 while not Path('release').exists():
     time.sleep(.025)
 """)
-        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home)}}, {})
+        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home),
+                                      "max_parallel": 1}}, {})
         config = {"prompt_file": self.prompt, "timeout": 15, "task": 7}
         path = self.p.write("call.json", json.dumps(config))
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1310,6 +1312,44 @@ while not Path('release').exists():
             finally:
                 self.p.write("release", "")
             self.assertEqual(first.result().returncode, 0)
+
+    def test_script_without_max_parallel_runs_two_calls_at_once(self):
+        cmd = stand_in(self.p, "both", """from pathlib import Path
+import sys, time
+name = sys.stdin.read().strip()
+Path("seen-" + name).touch()
+end = time.monotonic() + 8
+while not (Path("seen-a").exists() and Path("seen-b").exists()):
+    if time.monotonic() >= end:
+        sys.exit(1)
+    time.sleep(.025)
+print("ran-" + name)
+""")
+        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home)}}, {})
+        configs = {name: self.p.write("call-" + name + ".json", json.dumps(
+            {"prompt_file": str(self.p.write("prompt-" + name, name)), "task": 7, "timeout": 15}))
+            for name in ("a", "b")}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = {name: pool.submit(self.p.run, "agents", "call", "--config", str(path))
+                     for name, path in configs.items()}
+            results = {name: future.result() for name, future in calls.items()}
+        for name in ("a", "b"):
+            proc = results[name]
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            result = json.loads(proc.stdout)
+            self.assertEqual((result["outcome"], result["reply"]), ("done", "ran-" + name))
+
+    def test_instance_types_default_parallel_limits(self):
+        command = stand_in(self.p, "defaults", "print('defaults')")
+        api = self.configure({"script": {"type": "script", "command": command, "home": str(self.p.home)},
+                              "capped": {"type": "script", "command": command, "home": str(self.p.home),
+                                         "max_parallel": 2},
+                              "model": self.instance("model")})
+        status = self.p.run("agents", "status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        rows = json.loads(status.stdout)
+        self.assertEqual({name: row["max_parallel"] for name, row in rows.items()},
+                         {"script": None, "capped": 2, "model": 1})
 
 
 HANDOFF = CUSTOM + r'''

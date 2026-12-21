@@ -27,7 +27,8 @@
       "tags": {"$ref": "#/$defs/tags"}, "priority": {"type": "integer"},
       "host": {"$ref": "#/$defs/word"}, "adapter": {"$ref": "#/$defs/word"},
       "handoff_at": {"type": "number", "minimum": 0, "maximum": 1},
-      "max_parallel": {"type": "integer", "minimum": 1},
+      "max_parallel": {"type": "integer", "minimum": 1,
+                       "description": "Calls of this instance that may run at once: default 1 for model instances, with no limit for a script instance when omitted"},
       "command": {"$ref": "#/$defs/word", "description": "A unit command for a script instance"}
      }
     },

@@ -42,8 +42,8 @@ Exclusion keys (optional, the tasks unit's: never run together): "exclusive" of 
 is a key or a list of keys the chain holds from the first start of one of its tasks until the land task is done or
 dropped; a task's own (`"exclusive": ["schema"]`) goes into the field `exclusive` of its work, tests and owner-check
 tasks, which hand the keys over to each other with no gap (and on to the next plan task with the same key that comes
-`after` it). Nothing else holding one of those keys runs at the same time. A key with spaces or commas is refused before
-any task is made.
+`after` it). Nothing else holding one of those keys runs at the same time. A key with spaces, commas or a NUL
+character is refused before any task is made.
 
 Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's JSON on stdin):
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -372,7 +372,11 @@ def plan_keys(item: dict, what: str) -> list[str]:
     problem = keys_problem(item["exclusive"])
     if problem:
         raise FlowError(f"{what}: {problem}")
-    return keys_of(item["exclusive"])
+    keys = keys_of(item["exclusive"])
+    if any("\x00" in k for k in keys):
+        raise FlowError(f"{what}: exclusive: an exclusion key must not contain a NUL character: "
+                        f"got {json.dumps(item['exclusive'])}")
+    return keys
 
 
 def plan(path: Path) -> dict:

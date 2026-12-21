@@ -3143,6 +3143,21 @@ class PlanExclusiveTests(TestCase):
             self.assertEqual(self.tasks(), [])  # nothing half made
 
     @tags("cpu-low", "disk-low")
+    def test_a_key_with_an_embedded_nul_is_refused_before_any_draft(self):
+        for bad in ("db\u0000key", ["db", "a\u0000b"]):
+            r = self.plan(exclusive=bad)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertIn("plan", r.stderr)
+            self.assertIn("exclusive", r.stderr)
+            self.assertIn("NUL", r.stderr)
+            r = self.plan(tasks=[{"key": "a", "title": "A", "model_tag": "low", "exclusive": bad}])
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertIn("task 'a'", r.stderr)
+            self.assertIn("exclusive", r.stderr)
+            self.assertIn("NUL", r.stderr)
+            self.assertEqual(self.tasks(), [])  # refused before any draft
+
+    @tags("cpu-low", "disk-low")
     def test_keys_starting_with_a_dash_are_keys_not_options(self):
         r = self.plan(exclusive=["db", "--remove", "-device"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

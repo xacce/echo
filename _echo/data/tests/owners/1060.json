@@ -1,0 +1,12 @@
+{
+ "task": 1060,
+ "chain": "chain/arc-retention",
+ "areas": [],
+ "tests": [
+  "echo:arc/test_arc.ArcTests.test_a_finished_request_past_the_retention_goes_with_its_files_unless_held_or_the_newest",
+  "echo:arc/test_arc.ArcTests.test_a_key_whose_request_is_gone_makes_a_new_one_and_a_number_is_never_given_again",
+  "echo:arc/test_arc.ArcTests.test_a_request_an_older_copy_numbered_is_found_and_its_number_never_given_again",
+  "echo:arc/test_arc.ArcTests.test_a_round_reads_the_live_requests_never_the_history",
+  "echo:arc/test_arc.ArcTests.test_the_task_holds_its_request_until_the_task_is_finished"
+ ]
+}

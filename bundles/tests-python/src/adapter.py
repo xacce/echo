@@ -77,7 +77,7 @@ def load_machine_load(path: str):
 
 def files(dirs: list[str]) -> list[str]:
     out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.py"], cwd=ROOT,
-                         capture_output=True, text=True, encoding="utf-8").stdout.splitlines()
+                         capture_output=True, text=True, encoding="utf-8", check=True).stdout.splitlines()
     keep = []
     for f in sorted(set(out)):
         name = f.rsplit("/", 1)[-1]

@@ -100,6 +100,22 @@ class TestingTests(TestCase):
         with self.assertRaisesRegex(EchoError, "no unit zz"):
             self.face("--list", "zz")
 
+    def test_discovery_failures_are_marked_incomplete_but_ordinary_skips_are_complete(self):
+        self.p.write("bundles/b/tests/test_skipmod.py", "import unittest\nraise unittest.SkipTest('optional dep')\n")
+        self.p.write("bundles/b/tests/test_skip_method.py",
+                     "import unittest\n\nclass S(unittest.TestCase):\n    @unittest.skip('later')\n"
+                     "    def test_skipped(self): pass\n")
+        code, out = self.face("--list", "b")
+        self.assertEqual(code, 0)
+        got = {t["id"]: t for t in json.loads(out)}
+        self.assertEqual(got["b/test_broken"]["incomplete"], "module did not import")
+        skip = got["b/unittest.loader.ModuleSkipped.test_skipmod"]
+        self.assertEqual(skip["incomplete"], "module skipped at import")
+        self.assertNotIn("incomplete", got["b/test_skip_method.S.test_skipped"])
+        code, out = self.face("b")
+        self.assertEqual(code, 1)
+        self.assertIn("  b/test_broken", out)
+
     def test_run_writes_the_adapters_report(self):
         ids = ["b/test_bad.Bad.test_passes", "a/alone", "b/test_bad.Bad.test_fails", "b/test_broken",
                "a/test_good.Good.test_one"]

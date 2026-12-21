@@ -324,6 +324,12 @@ class RunTests(TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("isolate", r.stdout + r.stderr)
 
+    def test_list_fails_when_git_ls_files_fails(self):
+        r = self.p.run("tests-python", "adapter", "list", str(self.p.root),
+                       env={"GIT_DIR": str(self.p.tmp / "no-such-git-dir")})
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("[]", r.stdout.strip())
+
 
 if __name__ == "__main__":
     unittest.main()

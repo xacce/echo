@@ -1,0 +1,2 @@
+bump: patch
+The tests of psutil reporting with load accounting pin that deep performance off means no load accounting even with `load_cap` 5 (no "limits unscaled" warning, no problem record), and deep performance on with `load_cap` 5 reports psutil missing. The `merged BRANCH --into B` text says what git ancestry gives (which commits of BRANCH are in B; matt-flow merges with a merge commit) and what still comes only from the clone's journal (which tests ran on BRANCH, their results and actuality), so merges are still handed in there.

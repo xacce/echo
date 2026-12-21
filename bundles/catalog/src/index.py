@@ -39,11 +39,22 @@ def text(api, context: bool = False) -> str:
     return render(cat)
 
 
+def _worktree(api, root) -> Path:
+    """The worktree a working directory belongs to: its Git top level, or api's project when there is none."""
+    if not root:
+        return api.project.root
+    try:
+        top = api.git("rev-parse", "--show-toplevel", cwd=str(Path(root).resolve()))
+    except api.EchoError:
+        return api.project.root
+    return Path(top).resolve() if top else api.project.root
+
+
 def context(api, payload) -> str:
     """agents:context: the index of the worktree payload['root'] names, when it has any knowledge to pick from.
     The caller's api may belong to another worktree (the runner calls from the main checkout for a slot): a child
     of this set runs for that worktree, with its own local unit, files and settings."""
-    root = Path(payload["root"]) if payload and payload.get("root") else api.project.root
+    root = _worktree(api, payload.get("root") if payload else None)
     if root.resolve() != api.project.root.resolve():
         r = api.run("catalog", "index", ["--context"], root=root, capture_output=True, text=True,
                     encoding="utf-8", errors="replace")

@@ -8,6 +8,7 @@ from echo.host import remove_tree
 from echo.testkit import TestCase, module
 
 search = module("catalog.search")
+common = module("agents.adapters.common")
 Cat = module("catalog.catalog").Catalog
 
 CMD = "python _echo/client/echo.py catalog"
@@ -110,6 +111,29 @@ class Reading(Catalog):
         self.assertIn("- `main`: Main checkout area.", in_slot)
         self.assertNotIn("- `gone`:", in_slot)
         self.assertNotIn("Area removed in a slot.", in_slot)
+
+    def test_a_fresh_task_prompt_from_a_subdirectory_uses_that_worktrees_index(self):
+        p = self.proj(files={"_echo/local/areas/main.json": area("Main checkout area.")})
+        slot = p.tmp / "slot"
+        p.git("worktree", "add", "-q", "-b", "slot", str(slot))
+        (slot / "_echo/local/areas/main.json").unlink()
+        (slot / "_echo/local/areas/slot.json").write_text(area("Slot area."), encoding="utf-8")
+        p.git("-C", str(slot), "add", "-A")
+        p.git("-C", str(slot), "commit", "-q", "-m", "slot area")
+        (p.root / "sub").mkdir()
+        (slot / "sub").mkdir()
+        prompt = p.tmp / "prompt.md"
+        prompt.write_text("PROMPT", encoding="utf-8")
+        api = p.api("agents")
+        for cwd, want, absent in ((p.root / "sub", "Main checkout area.", "Slot area."),
+                                  (slot / "sub", "Slot area.", "Main checkout area.")):
+            with self.subTest(cwd=cwd):
+                inst = {"_api": api}
+                call = {"job": "task", "cwd": str(cwd), "prompt_file": str(prompt)}
+                text = common.prompt(inst, call, None, include_context=True)
+                self.assertNotIn("_warning", inst)
+                self.assertIn(want, text)
+                self.assertNotIn(absent, text)
 
     def test_the_agent_index_without_a_root_in_the_payload_uses_the_apis_project(self):
         p = self.proj(files={"_echo/local/areas/main.json": area("Main checkout area.")})

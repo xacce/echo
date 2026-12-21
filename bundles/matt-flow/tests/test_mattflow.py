@@ -1390,7 +1390,15 @@ class ArcStepTests(TestCase):
         spawn = next(c for c in self.calls if c[0] == "spawn")
         fields = dict(spawn[i + 1].split("=", 1) for i, x in enumerate(spawn) if x == "--field")
         self.assertEqual(json.loads(fields["chain_red"]), {"commit": "c1ea2c0mmit", "tests": {"fake:s1": 73}})
-        self.assertIn("not #7's, of other tasks of the chain, red at c1ea2c0mmi too (findings): fake:s1 (#73)", said)
+        self.assertIn("not #7's, tests of other tasks of the chain red or unchecked at c1ea2c0mmi (findings): "
+                      "fake:s1 (#73)", said)
+
+    def test_a_chain_test_arc_could_not_run_at_the_start_is_unchecked_never_the_work_s(self):
+        self.result(owners={"fake:s1": 73}, bad={"fake:s1": "failed"}, **{"fake:s1": "missing"})
+        self.assertEqual(self.echoes, [])
+        self.assertNotIn(("move", "7", "repeat"), self.calls)
+        (finding,) = [c for c in self.calls if c[:2] == ("finding", "7")]
+        self.assertIn("it could not be checked at c1ea2c0mmi, where #7 started (its run there: missing)", finding[2])
 
     def test_a_chain_test_the_work_broke_goes_back_naming_its_owner(self):
         self.flow.hang_bound = lambda: 300.0

@@ -966,17 +966,23 @@ def with_chain_red(fields: dict, start: str, theirs: dict[str, int]) -> dict:
     return {"commit": start, "tests": {**tests, **theirs}}
 
 
+RED_THERE = ("failed", "timeout", "too-slow")  # a result at the start commit that says the test was bad there too
+
+
 def not_the_work_s(task: dict | None, work: dict, start: str, theirs: dict[str, int], bad: dict[str, str],
                    there: dict[str, str] | str) -> str:
-    """Tests of other tasks of the chain red at `start` too (there: each one's result at `start`), or that could not
-    run there (there: why): not the work's, they never go back to it. Each is a finding of the work (`tasks finding`:
-    the chain's later tasks and its end read it) naming its owner; `task` (the tests task; None: the caller keeps the
-    field) keeps them in its field chain_red. -> the line for a result."""
+    """Tests of other tasks of the chain red at `start` too, or that could not be checked there (there: each one's
+    result at `start`, one not in RED_THERE is unchecked; or why none could run there): not the work's, they never go
+    back to it. Each is a finding of the work (`tasks finding`: the chain's later tasks and its end read it) naming
+    its owner; `task` (the tests task; None: the caller keeps the field) keeps them in its field chain_red. -> the
+    line for a result."""
     wid = work["id"]
     for t, owner in sorted(theirs.items()):
-        then = (f"it could not be checked at {start[:10]}, where #{wid} started ({there}): whether #{wid}'s change "
-                f"broke it is unknown" if isinstance(there, str) else
-                f"{said(there.get(t) or 'no result')} at {start[:10]} too, where #{wid} started: not #{wid}'s change")
+        got = there if isinstance(there, str) else there.get(t) or "no result"
+        then = (f"{said(got)} at {start[:10]} too, where #{wid} started: not #{wid}'s change" if got in RED_THERE else
+                f"it could not be checked at {start[:10]}, where #{wid} started ("
+                + (got if isinstance(there, str) else f"its run there: {got}") +
+                f"): whether #{wid}'s change broke it is unknown")
         tasks("finding", str(wid), f"Test {t} of #{owner} is red on the branch of #{wid} "
               f"({said(bad.get(t, 'failed'))}); {then}. #{wid} went on; the test is #{owner}'s to fix, the chain "
               "end runs it.")
@@ -984,8 +990,8 @@ def not_the_work_s(task: dict | None, work: dict, start: str, theirs: dict[str, 
         value = with_chain_red(task["fields"], start, theirs)
         tasks("field", str(task["id"]), CHAIN_RED, json.dumps(value))
         task["fields"][CHAIN_RED] = value
-    return (f"not #{wid}'s, of other tasks of the chain, " + ("unchecked" if isinstance(there, str) else
-            f"red at {start[:10]} too") + f" (findings): " + ", ".join(f"{t} (#{o})" for t, o in sorted(theirs.items())))
+    return (f"not #{wid}'s, tests of other tasks of the chain red or unchecked at {start[:10]} (findings): "
+            + ", ".join(f"{t} (#{o})" for t, o in sorted(theirs.items())))
 
 
 def at_commit(cwd: Path, commit: str, ids: list[str]) -> dict[str, str] | str:
@@ -1324,8 +1330,7 @@ def arc_result(data: dict) -> str:
         said_.append(f"perma red on {work['fields']['chain']}'s task/{work['id']}: {', '.join(before)}")
     keep = {k: v for k, v in old["fields"].items() if k != "session"}
     if theirs:
-        said_.append(not_the_work_s(None, work, req["commit"], theirs, now,
-                                    {t: res.get(t) or "no result" for t in theirs}))
+        said_.append(not_the_work_s(None, work, req["commit"], theirs, now, {t: res.get(t) for t in theirs}))
         keep[CHAIN_RED] = with_chain_red(old["fields"], req["commit"], theirs)
     fields = [a for k, v in keep.items() for a in ("--field", f"{k}={json.dumps(v)}")]
     labels = [a for label in old["labels"] for a in ("--label", label)]

@@ -3,11 +3,17 @@
  "chain": "chain/per-test-timeout",
  "areas": [],
  "tests": [
+  "echo:matt-flow/test_mattflow.TimeoutWordsTests.test_a_timeout_at_its_own_test_timeouts_bound_names_that_bound",
+  "echo:tests/test_timeouts.TimeoutKillTests.test_auto_budget_counts_group_setup_for_each_bound_call_and_keeps_per_call_setups",
+  "echo:tests/test_timeouts.TimeoutKillTests.test_filler_lines_counts_a_hard_timeout_as_ran_and_names_its_bound",
   "echo:tests/test_timeouts.TimeoutKillTests.test_the_outer_kill_follows_the_calls_bound",
   "echo:tests/test_timeouts.TimeoutTests.test_a_bad_timeouts_setting_is_refused_with_its_key",
   "echo:tests/test_timeouts.TimeoutTests.test_a_test_stopped_at_its_own_bound_says_so",
   "echo:tests/test_timeouts.TimeoutTests.test_a_test_with_its_own_bound_and_a_common_one_of_a_group_run_in_two_calls",
   "echo:tests/test_timeouts.TimeoutTests.test_auto_budget_uses_and_sums_tests_own_bounds_when_deep_performance_is_off",
+  "echo:tests/test_timeouts.TimeoutTests.test_check_excused_timeout_also_uses_the_journal_bound",
+  "echo:tests/test_timeouts.TimeoutTests.test_check_leaves_the_bound_out_for_an_old_journal_record",
+  "echo:tests/test_timeouts.TimeoutTests.test_check_uses_the_journal_bound_not_the_current_setting",
   "echo:tests/test_timeouts.TimeoutTests.test_list_shows_a_tests_own_bound",
   "echo:tests/test_timeouts.TimeoutTests.test_tests_with_the_same_bound_run_in_one_call_and_others_are_split_by_bound",
   "echo:tests/test_timeouts.TimeoutTests.test_without_test_timeouts_calls_are_as_before"

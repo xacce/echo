@@ -1,0 +1,26 @@
+{
+ "task": 1076,
+ "chain": "chain/flow-lanes-and-red-tests",
+ "areas": [],
+ "tests": [
+  "echo:matt-flow/test_mattflow.ArcStepTests.test_a_chain_test_arc_could_not_run_at_the_start_is_unchecked_never_the_work_s",
+  "echo:matt-flow/test_mattflow.ArcStepTests.test_a_chain_test_red_before_is_a_finding_never_perma_red",
+  "echo:matt-flow/test_mattflow.ArcStepTests.test_a_chain_test_the_work_broke_goes_back_naming_its_owner",
+  "echo:matt-flow/test_mattflow.AtCommitTests.test_a_dirty_slot_or_a_bad_commit_is_not_checked",
+  "echo:matt-flow/test_mattflow.AtCommitTests.test_a_run_that_names_none_could_not_check",
+  "echo:matt-flow/test_mattflow.AtCommitTests.test_the_branch_comes_back_when_the_run_breaks",
+  "echo:matt-flow/test_mattflow.AtCommitTests.test_the_tests_run_at_the_start_and_the_branch_comes_back",
+  "echo:matt-flow/test_mattflow.ChainRedTests.test_a_new_test_in_no_catalog_file_is_the_work_s",
+  "echo:matt-flow/test_mattflow.ChainRedTests.test_a_red_run_that_names_no_test_is_the_work_s",
+  "echo:matt-flow/test_mattflow.ChainRedTests.test_a_sibling_s_test_the_filler_finds_is_judged_the_same",
+  "echo:matt-flow/test_mattflow.ChainRedTests.test_deep_on_own_red_goes_back_and_a_sibling_the_work_broke_goes_back_named",
+  "echo:matt-flow/test_mattflow.ChainRedTests.test_deep_the_project_s_run_skips_a_sibling_judged_not_the_work_s",
+  "echo:matt-flow/test_mattflow.ChainRedTests.test_judged_at_this_commit_is_not_judged_again_another_commit_is",
+  "echo:matt-flow/test_mattflow.ChainRedTests.test_not_checkable_at_the_start_does_not_go_back_and_says_so",
+  "echo:matt-flow/test_mattflow.ChainRedTests.test_passed_before_the_change_goes_back_naming_its_owner_and_the_timeout",
+  "echo:matt-flow/test_mattflow.ChainRedTests.test_red_before_the_change_too_is_a_finding_and_the_work_goes_on",
+  "echo:matt-flow/test_mattflow.ChainRedTests.test_the_work_s_own_red_goes_back_and_the_sibling_s_waits_for_them",
+  "echo:matt-flow/test_mattflow.ChainRedTests.test_with_an_arc_unit_the_chain_s_tests_go_to_it_with_their_owners",
+  "echo:matt-flow/test_mattflow.TimeoutWordsTests.test_timeout_names_the_bound"
+ ]
+}

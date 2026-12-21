@@ -5,7 +5,6 @@
  "tests": [
   "echo:catalog/test_catalog.Writing.test_a_section_in_two_local_files_needs_file",
   "echo:catalog/test_catalog.Writing.test_set_without_file_writes_where_the_section_is_read",
-  "echo:core/test_core",
   "echo:core/test_detach.DetachWindowsTests.test_console_children_get_no_window",
   "echo:core/test_detach.DetachWindowsTests.test_outlives_the_session_that_started_it",
   "echo:core/test_detach.DetachWindowsTests.test_says_when_it_cannot_leave_the_job",
@@ -22,6 +21,7 @@
   "echo:core/test_testing.TempRootTests.test_a_dir_without_the_prefix_survives_the_sweep",
   "echo:core/test_testing.TempRootTests.test_a_dir_younger_than_a_day_survives_the_sweep",
   "echo:core/test_testing.TempRootTests.test_a_locked_file_does_not_fail_the_sweep",
+  "echo:core/test_testing.TempRootTests.test_sweep_removes_an_old_legacy_tests_fixture_with_the_clone_layout",
   "echo:core/test_testing.TempRootTests.test_sweep_removes_an_old_testkit_root_with_read_only_git_pack_files",
   "echo:core/test_testing.TempRootTests.test_temp_root_is_named_for_testkit_and_removed_with_read_only_git_pack_files",
   "echo:core/test_testing.TestingTests.test_a_run_sweeps_old_testkit_temp_roots_before_the_tests",

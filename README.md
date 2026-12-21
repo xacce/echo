@@ -1,7 +1,7 @@
 # echo
 
 A platform for coding agents in a git project: knowledge by tag and area, tasks and chains run by agents, slots,
-tests, PRs, versions. Python 3.10+, git; `gh` for PRs and releases.
+tests, PRs, versions. Python 3.10+, git 2.31+; `gh` for PRs and releases.
 
 echo lives on the machine (`ECHO_HOME`, default `~/.echo`); a project holds only its client and its own data:
 

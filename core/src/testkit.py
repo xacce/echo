@@ -213,7 +213,7 @@ def run(api, argv):
     path = api.project.root / "_echo" / "local" / "stand" / (argv[0] + ".py")
     sys.argv = [str(path), *argv[1:]]
     try:
-        runpy.run_path(str(path), run_name="__main__")
+        runpy.run_path(str(path), init_globals={"api": api}, run_name="__main__")
     except SystemExit as e:
         if e.code is None or isinstance(e.code, int):
             return e.code or 0

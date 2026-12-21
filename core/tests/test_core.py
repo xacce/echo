@@ -487,6 +487,24 @@ class ProjectTemplateTests(TestCase):
             self.assertEqual(len(built), 2)
 
 
+class StandInTests(TestCase):
+    def test_a_stand_in_script_gets_the_local_api_and_can_dispatch_in_process(self):
+        p = self.project(units=[], local={"commands": {"stand": "stand:run"}})
+        self.addCleanup(p.close)
+        code = ("import contextlib, io, json\n"
+                "print('API', 'api' in globals(), callable(getattr(api, 'dispatch', None)))\n"
+                "out = io.StringIO()\n"
+                "with contextlib.redirect_stdout(out):\n"
+                "    code = api.dispatch(['context', '--json'])\n"
+                "print('DISPATCH', code, bool(json.loads(out.getvalue())['set']))\n")
+        testkit.stand_in(p, "probe", code)
+        p.git("add", "-A")
+        p.git("commit", "-q", "-m", "probe")
+        r = p.run("local", "stand", "probe")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(r.stdout.splitlines(), ["API True True", "DISPATCH 0 True"])
+
+
 class SyncTests(TestCase):
     def test_sync_writes_owned_files_and_fragments_and_refuses_a_changed_one(self):
         p = self.project(units=[], local={"contrib": {"core:sync": [{"id": "agent", "run": "agent:files"}]}})

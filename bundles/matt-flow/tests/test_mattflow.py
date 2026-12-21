@@ -88,8 +88,44 @@ json.dump(state, open(path, "w", encoding="utf-8"))
 FAKE_AGENT = """import json, os, subprocess, sys
 prompt = sys.stdin.read()
 tid = os.environ["ECHO_TASK_SCOPE"]
+def _runner():
+    global _RUN
+    try:
+        if _RUN is not None:
+            return _RUN
+    except NameError:
+        _RUN = None
+    if "api" not in globals() or getattr(api, "dispatch", None) is None:
+        return None
+    try:
+        rt = getattr(api, "_rt", None)
+        if rt is None:
+            return None
+        cwd, root = os.path.realpath(os.getcwd()), os.path.realpath(str(rt.root))
+        if os.path.normcase(cwd) == os.path.normcase(root):
+            _RUN = (api, rt)
+        elif getattr(api, "scope", None) is not None:
+            scope = api.scope(cwd)
+            import atexit
+            atexit.register(scope.close)
+            _RUN = (api, scope)
+    except Exception:
+        _RUN = None
+    return _RUN
 def echo(*a, check=False):
-    r = subprocess.run([sys.executable, "_echo/client/echo.py", *a], capture_output=True, text=True, encoding="utf-8")
+    target = _runner()
+    if target is None:
+        r = subprocess.run([sys.executable, "_echo/client/echo.py", *a], capture_output=True, text=True, encoding="utf-8")
+    else:
+        import contextlib, io, types
+        owner, rt = target
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = owner.dispatch(list(a), runtime=rt) or 0
+        except BaseException as e:
+            err.write(str(e)); code = 1
+        r = types.SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
     if check and r.returncode:
         sys.exit(r.stdout + r.stderr)
     return r.stdout

@@ -1,7 +1,7 @@
 {
  "name": "agents",
  "description": "Selects and runs machine instances by tags via the agent client and broker, the agent's session context, hook and skills.",
- "api": 6,
+ "api": 7,
  "exports": {"modules": ["session", "client", "broker"]},
  "commands": {"call": "cli:call", "batch": "cli:batch", "session": "session:session",
               "journal": "cli:journal", "status": "cli:status", "recover": "cli:recover",

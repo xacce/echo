@@ -25,7 +25,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import build, sets, trees
+from . import build, sets, testkit, trees
 from .errors import EchoError
 
 ALONE = "alone"
@@ -138,6 +138,7 @@ class Tree:
 
     def run(self, ids: list[str]) -> tuple[dict, dict, list[str]]:
         """The ids, a group a process: (results in the ids' order, the groups' times, the failed parts' output)."""
+        testkit.sweep_temp_dirs()
         parts: dict[tuple, list[str]] = {}
         for i in ids:
             unit, _, test = i.partition("/")

@@ -2,9 +2,7 @@
 import json
 import os
 import shlex
-import shutil
 import subprocess
-import tempfile
 from datetime import date
 from pathlib import Path
 
@@ -447,8 +445,7 @@ class MakeTests(TestCase):
         self.bare_origin()
         self.p.git("push", "-q", "origin", "main")
         base = self.head()
-        moved = Path(tempfile.mkdtemp())  # another clone pushed staging after make's fetch
-        self.addCleanup(shutil.rmtree, moved, True)
+        moved = self.temp_root()  # another clone pushed staging after make's fetch
         subprocess.run(["git", "init", "-q", "--bare", str(moved)], check=True)
         self.p.git("commit", "-q", "--allow-empty", "-m", "pushed by another clone")
         self.p.git("push", "-q", str(moved), "main")

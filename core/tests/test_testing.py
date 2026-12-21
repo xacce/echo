@@ -2,12 +2,15 @@
 (the core under test + a bundle with a passing, a failing and a broken test module + a bundle that requires it)."""
 import io
 import json
+import os
 import shutil
-import tempfile
+import stat
+import time
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
-from echo import testing, trees
+from echo import testkit, testing, trees
 from echo.errors import EchoError
 from echo.host import common_dir, remove_tree
 from echo.testkit import TestCase, under_test
@@ -24,8 +27,7 @@ def unit(name, requires=()):
 
 class TestingTests(TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-testing-"))
-        self.addCleanup(remove_tree, self.tmp)
+        self.tmp = self.temp_root()
         self.p = p = self.project(units=[])
         doc, builds = under_test()
         core = trees.installed("core", doc["core"], [builds])
@@ -88,3 +90,53 @@ class TestingTests(TestCase):
         self.assertIn("  b/test_broken", out)
         code, out = self.face("c")
         self.assertEqual((code, out.strip().splitlines()[-1]), (0, "test: 1 unit(s) ok"))
+
+    def test_a_run_sweeps_old_testkit_temp_roots_before_the_tests(self):
+        base = self.tmp / "temp"
+        base.mkdir()
+        old, fresh = base / (testkit.TEMP_PREFIX + "old"), base / (testkit.TEMP_PREFIX + "fresh")
+        for d in (old, fresh):
+            d.mkdir()
+        old_time = time.time() - testkit.TEMP_MAX_AGE - 60
+        os.utime(old, (old_time, old_time))
+        ids = self.tmp / "ids"
+        ids.write_text("a/alone", encoding="utf-8")
+        sweep = testkit.sweep_temp_dirs
+        with mock.patch.object(testkit, "sweep_temp_dirs", lambda: sweep(base)):
+            code, out = self.face("--run", str(ids), str(self.tmp / "report.json"))
+        self.assertEqual(code, 0, out)
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+
+
+class TempRootTests(TestCase):
+    """The temporary roots testkit hands out, and the sweep of old ones a run leaves behind."""
+    tags = ("cpu-low", "disk-low")
+
+    def test_temp_root_is_named_for_testkit_and_removed_with_read_only_files(self):
+        root = self.temp_root()
+        self.assertTrue(root.is_dir())
+        self.assertTrue(root.name.startswith(testkit.TEMP_PREFIX))
+        read_only = root / "read-only.txt"
+        read_only.write_text("x", encoding="utf-8")
+        os.chmod(read_only, stat.S_IREAD)
+        remove_tree(root)
+        self.assertFalse(root.exists())
+
+    def test_sweep_removes_old_testkit_roots_and_leaves_fresh_and_foreign_ones(self):
+        base = self.temp_root()
+        old, fresh, foreign = (base / (testkit.TEMP_PREFIX + "old"), base / (testkit.TEMP_PREFIX + "fresh"),
+                               base / "other-old")
+        for d in (old, fresh, foreign):
+            d.mkdir()
+            (d / "x.txt").write_text("x", encoding="utf-8")
+        read_only = old / "read-only.txt"
+        read_only.write_text("x", encoding="utf-8")
+        os.chmod(read_only, stat.S_IREAD)
+        old_time = time.time() - testkit.TEMP_MAX_AGE - 60
+        for d in (old, foreign):
+            os.utime(d, (old_time, old_time))
+        self.assertEqual(testkit.sweep_temp_dirs(base), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue(foreign.exists())

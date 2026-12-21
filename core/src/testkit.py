@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -24,6 +25,44 @@ from .host import remove_tree
 from . import units as units_
 
 CLIENT = Path(__file__).resolve().parent / "client.py"
+TEMP_PREFIX = "echo-test-"  # every testkit temporary root; sweep_temp_dirs removes only these
+TEMP_MAX_AGE = 24 * 60 * 60  # a day: old enough that no run still owns it
+
+
+def temp_root() -> Path:
+    """A new temporary directory for a test fixture. Its name marks it as testkit's, so an old one left by a
+    killed run is removed by sweep_temp_dirs; remove it with remove_tree when the test ends."""
+    return Path(tempfile.mkdtemp(prefix=TEMP_PREFIX))
+
+
+def sweep_temp_dirs(root: Path | None = None, max_age: float = TEMP_MAX_AGE) -> int:
+    """Remove testkit's temporary roots older than `max_age` seconds from a previous run. Only directories named
+    with TEMP_PREFIX are touched: a fresh directory of a concurrent run and anything else are left alone.
+    Returns how many were removed."""
+    base = Path(root) if root is not None else Path(tempfile.gettempdir())
+    cutoff = time.time() - max_age
+    removed = 0
+    try:
+        with os.scandir(base) as it:
+            entries = list(it)
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith(TEMP_PREFIX):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
+                continue
+        except OSError:
+            continue
+        try:
+            remove_tree(Path(entry.path))
+        except OSError:
+            continue
+        removed += 1
+    return removed
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -50,7 +89,7 @@ class Project:
         directories built into the project's store and added to its set (fixture units); `local`: the project's
         unit.json beyond its name; `files`: more files of the project, committed with it; `under`: (a set, the store
         layout of its artifacts) in place of the set under test (`echo release` checks its artifacts so)."""
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-test-"))
+        self.tmp = temp_root()
         self.home = self.tmp / "home"
         self.root = self.tmp / "project"
         doc, builds = under or under_test()
@@ -255,6 +294,12 @@ def _stub(name: str, entry: dict, builds: Path):
 
 
 class TestCase(unittest.TestCase):
+    def temp_root(self) -> Path:
+        """A temporary root for this test, removed with remove_tree when it ends."""
+        d = temp_root()
+        self.addCleanup(remove_tree, d)
+        return d
+
     def project(self, **kw) -> Project:
         p = Project(**kw)
         self.addCleanup(p.close)

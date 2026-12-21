@@ -40,6 +40,7 @@ The only module of core a unit imports. Everything a unit gets from core is here
 | `api.run(unit, command, argv, build=None, root=None, **subprocess)` | another unit's command, in a new process on the same set (`ECHO_BUILD` kept), or on `build`; for this worktree, or `root` |
 | `api.command(unit, command, argv, build=None, root=None)` | that command's argv, for a process the unit manages itself (`Popen` with `env(build)`) |
 | `api.python()` | the interpreter and env of the set, for processes the unit starts |
+| `api.python_launcher()` | the Python command a generated launcher runs: `python` on Windows, `python3` elsewhere |
 | `api.env(build=None)` | the environment a child must get to stay on this set, or to run on `build` |
 | `api.detach(argv, cwd=None, log=None)` | a process that outlives the caller and its session (Windows: breakaway, else WMI), on `api.env()`; "" or a warning |
 

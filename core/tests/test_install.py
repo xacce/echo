@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from echo import build, echo1, install, release, stores, testkit, trees, units
+from echo import build, echo1, host, install, release, stores, testkit, trees, units
 from echo.errors import EchoError
 from echo.host import remove_tree
 from echo.testkit import under_test
@@ -366,6 +366,42 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("only the owner makes this change", r.stderr)
         self.assertFalse((self.root / "_echo").exists())
+
+    def test_python_launcher_names_the_interpreter_by_platform(self):
+        with mock.patch.object(host.os, "name", "nt"):
+            self.assertEqual(host.python_launcher(), "python")
+        with mock.patch.object(host.os, "name", "posix"):
+            self.assertEqual(host.python_launcher(), "python3")
+
+    def test_the_hook_stub_and_shim_use_the_platforms_python_launcher(self):
+        self.publish("1.0.0", self.notes("a"))
+        for launcher in ("python", "python3"):
+            with self.subTest(launcher=launcher), \
+                    mock.patch.object(install, "python_launcher", return_value=launcher):
+                root = self.tmp / f"project-{launcher}"
+                root.mkdir()
+                git(root, "init", "-q", "-b", "main")
+                git(root, "config", "user.email", "t@echo")
+                git(root, "config", "user.name", "t")
+                self.yes.init(root, {"release": "1.0.0"}, ["notes"])
+                stub = (root / ".git" / "hooks" / "pre-commit").read_text(encoding="utf-8")
+                self.assertIn(f'exec {launcher} "$root/_echo/client/echo.py" git-hook pre-commit', stub)
+                install.write_shim(self.home, self.core.hash)
+                self.assertIn(f"exec {launcher} -P",
+                              (self.home / "bin" / "echo-install").read_text(encoding="utf-8"))
+                self.assertIn(f"@{launcher} -P",
+                              (self.home / "bin" / "echo-install.cmd").read_text(encoding="utf-8"))
+
+    def test_a_next_attach_rewrites_an_existing_hook_stub(self):
+        self.publish("1.0.0", self.notes("a"))
+        self.yes.init(self.root, {"release": "1.0.0"}, ["notes"])
+        hook = self.root / ".git" / "hooks" / "pre-commit"
+        hook.write_text(f'#!/bin/sh\n{install.STUB_MARK}\n'
+                        'exec python "$root/_echo/client/echo.py" git-hook pre-commit "$@"\n', encoding="utf-8")
+        with mock.patch.object(install, "python_launcher", return_value="python3"):
+            self.yes.attach(self.root)
+        self.assertIn('exec python3 "$root/_echo/client/echo.py" git-hook pre-commit',
+                      hook.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

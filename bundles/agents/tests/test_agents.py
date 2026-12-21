@@ -15,6 +15,7 @@ from echo.testkit import TestCase, module
 client = module("agents.client")
 tools = module("agents.adapters.tools")
 adapters = module("agents.adapters")
+session = module("agents.session")
 
 # A stand-in agent (backend script): commands of the project's own unit.
 STAND = {"requires": {"agents": ">=1"}, "commands": {"job": "stand:job", "echo": "stand:echo"}}
@@ -298,12 +299,25 @@ class SessionTests(Tmp):
         self.assertIn("agents session", (p.root / "AGENTS.md").read_text(encoding="utf-8"))
         hooks = json.loads((p.root / ".claude/settings.local.json").read_text(encoding="utf-8"))["hooks"]
         self.assertEqual(hooks["SessionStart"][0]["matcher"], "startup|resume|clear|compact")
+        launcher = "python" if os.name == "nt" else "python3"
+        self.assertTrue(hooks["SessionStart"][0]["hooks"][0]["command"].startswith(f'{launcher} -c "'))
         self.assertTrue((p.root / ".claude/skills/hello/SKILL.md").is_file())
         self.assertFalse((p.root / ".codex").exists())  # no Codex folder in the project: none made
         self.assertEqual(p.git("status", "--porcelain").strip(), "M CLAUDE.md")
         (p.root / ".codex").mkdir()
         self.assertEqual(p.run("sync").returncode, 0)
         self.assertIn("SessionStart", (p.root / ".codex/hooks.json").read_text(encoding="utf-8"))
+
+    def test_sync_uses_the_platforms_python_launcher_in_the_hook(self):
+        p = self.ctx_project()
+        api = p.api("agents")
+        for launcher in ("python", "python3"):
+            with self.subTest(launcher=launcher), \
+                    mock.patch.object(api, "python_launcher", return_value=launcher):
+                got = session.sync(api, {})
+            fragment = next(f for f in got["fragments"] if f["path"] == ".claude/settings.local.json")
+            command = fragment["value"][0]["hooks"][0]["command"]
+            self.assertTrue(command.startswith(f'{launcher} -c "'), command)
 
     def test_the_hook_runs_the_session_from_a_subfolder_and_never_fails(self):
         import subprocess

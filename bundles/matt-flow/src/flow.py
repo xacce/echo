@@ -191,7 +191,6 @@ import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1385,17 +1384,19 @@ def marks_off(cwd: Path) -> list[str]:
     committed on the chain's branch, so its tests run as plain tests and no mark goes into the dev branch. -> the ids
     that were marked."""
     marks = (tests_info() or {}).get("marks")
-    if not marks or not (cwd / marks).exists():
+    if not marks:
+        return []
+    red = f"{marks}/{tests_engine.MARKS}"  # the store itself (its .format) stays: only the marks go
+    if not (cwd / red).exists():
         return []
     try:
-        marked = sorted(json.loads((cwd / marks / tests_engine.MARKS).read_text(encoding="utf-8-sig")))
+        marked = sorted(json.loads((cwd / red).read_text(encoding="utf-8-sig")))
     except (OSError, ValueError):
         marked = []
-    git("rm", "-r", "-q", "--ignore-unmatch", "--", marks, cwd=cwd)
-    if (cwd / marks).exists():  # never committed: nothing for git to remove
-        shutil.rmtree(cwd / marks)
-    if git("status", "--porcelain", "--", marks, cwd=cwd):
-        git("commit", "-q", "-m", "chain end: the red marks off, every test must pass", "--", marks, cwd=cwd)
+    git("rm", "-q", "--ignore-unmatch", "--", red, cwd=cwd)
+    (cwd / red).unlink(missing_ok=True)  # never committed: nothing for git to remove
+    if git("status", "--porcelain", "--", red, cwd=cwd):
+        git("commit", "-q", "-m", "chain end: the red marks off, every test must pass", "--", red, cwd=cwd)
     return marked
 
 

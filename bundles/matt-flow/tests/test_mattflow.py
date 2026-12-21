@@ -681,7 +681,8 @@ class MarksOffTests(TestCase):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "marks")
         self.assertEqual(self.flow.marks_off(self.repo), ["fake:t1", "fake:t2"])
-        self.assertFalse(marks.exists())
+        self.assertFalse((marks / "red.json").exists())
+        self.assertTrue((marks / ".format").exists())  # the store stays, only its marks go
         self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), "chain end: the red marks off, every test must pass")
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertEqual(self.flow.marks_off(self.repo), [])  # nothing left: no commit
@@ -692,7 +693,7 @@ class MarksOffTests(TestCase):
         marks.mkdir(parents=True)
         (marks / "red.json").write_text(json.dumps({"fake:t1": {"why": "y"}}), encoding="utf-8")
         self.assertEqual(self.flow.marks_off(self.repo), ["fake:t1"])
-        self.assertFalse(marks.exists())
+        self.assertFalse((marks / "red.json").exists())
         self.assertEqual(git(self.repo, "rev-list", "--count", "HEAD"), "1")
         self.flow.tests_info = lambda: None
         self.assertEqual(self.flow.marks_off(self.repo), [])

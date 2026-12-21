@@ -155,8 +155,13 @@ class RunnerTests(RunnerProject, TestCase):
         self.assertNotIn("waiting", [e["event"] for e in log])
 
     def test_a_chain_behind_its_branch_pin_holds_its_finish_too(self):
-        self.slow_type()
-        self.add("A", "--type", "slow", "--field", "chain=chain/alpha")
+        marker = self.tmp / "finish-ran"
+        self.type_script("quick", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "quick", "--field", "chain=chain/alpha")
         self.tasks("release", "1")
         unit, current = self.newer_unit()
         old_api = max(1, current - 1)
@@ -176,18 +181,17 @@ class RunnerTests(RunnerProject, TestCase):
         r.start_finish(task, rid, 0)
         self.assertIn(rid, r.held_finishes)
         self.assertIsNone(r.runs.run(rid)["finish"])
-        self.assertFalse(self.finish_log.exists())
+        self.assertFalse(marker.exists())
         r.store.rebuild(1)
         r.watch_finishes()
         self.assertNotIn(rid, r.held_finishes)
         self.assertIn(rid, r.finishing)
-        self.gate.touch()
         deadline = time.time() + 30
         while r.finishing and time.time() < deadline:
             r.watch_finishes()
             time.sleep(0.05)
         self.assertFalse(r.finishing)
-        self.assertEqual([h["step"] for h in self.holding()], ["finish"])
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
 
     def test_spend_per_run_round_task_model_and_chain(self):
         self.add("A")

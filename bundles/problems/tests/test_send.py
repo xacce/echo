@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from unittest import mock
 
-from echo.testkit import TestCase, module
+from echo.testkit import TestCase, environ, module
 
 problems = module("problems.problems")
 
@@ -42,8 +42,9 @@ class SendTest(TestCase):
         script = self.p.tmp / "gh.py"
         script.write_text(FAKE_GH, encoding="utf-8")
         self.state = self.p.tmp / "gh.json"
+        self.enterContext(environ({"ECHO_GH": str(script), "FAKE_GH_STATE": str(self.state),
+                                   "FAKE_GH_NO_LABEL": None, "FAKE_GH_FAIL": None}))
         self.gh(issues=[])
-        self.enterContext(mock.patch.dict(os.environ, {"ECHO_GH": str(script), "FAKE_GH_STATE": str(self.state)}))
 
     def gh(self, issues=None, **env):
         """Resets the fake gh: the open issues' titles; env: FAKE_GH_NO_LABEL / FAKE_GH_FAIL for what follows."""

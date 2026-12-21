@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import build, sets, trees
@@ -39,6 +40,28 @@ def under_test() -> tuple[dict, Path]:
     if not s or not b:
         raise RuntimeError("not under `echo test`: ECHO_TEST_SET and ECHO_TEST_BUILDS are not set")
     return json.loads(Path(s).read_text(encoding="utf-8")), Path(b)
+
+
+@contextmanager
+def environ(changes: dict[str, str | None]):
+    """Set the named environment variables (`None`: unset them) for the block, and on exit restore only those names.
+
+    Never clear and refill os.environ: on Windows that drops a variable whose value is empty, and every later git in
+    the process fails."""
+    saved = {k: os.environ.get(k) for k in changes}
+    try:
+        for k, v in changes.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 class Project:

@@ -16,7 +16,7 @@ from unittest import mock
 from echo import build, echo1, host, install, release, stores, testkit, trees, units
 from echo.errors import EchoError
 from echo.host import remove_tree
-from echo.testkit import under_test
+from echo.testkit import environ, under_test
 
 NOTES = {"name": "notes", "description": "notes.", "api": 1, "commands": {"add": "cli:add", "show": "cli:show"},
          "data": {"n": {"scope": "git", "format": 1}}}
@@ -175,16 +175,16 @@ class InstallTests(unittest.TestCase):
         stdin = sys.stdin
         sys.stdin = open(os.devnull)
         self.addCleanup(lambda: (sys.stdin.close(), setattr(sys, "stdin", stdin)))
-        with mock.patch.dict(os.environ, {"ECHO_OWNER": ""}), self.assertRaisesRegex(EchoError, "only the owner"):
+        with environ({"ECHO_OWNER": ""}), self.assertRaisesRegex(EchoError, "only the owner"):
             install.owner_confirm(["x"])
-        with mock.patch.dict(os.environ, {"ECHO_OWNER": "1"}), contextlib.redirect_stdout(io.StringIO()) as out:
+        with environ({"ECHO_OWNER": "1"}), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertTrue(install.owner_confirm(["x"]))  # an agent the owner told to
         self.assertIn("ECHO_OWNER=1: the owner said so", out.getvalue())
 
     def test_the_owners_word_never_reaches_a_child(self):
         p = testkit.Project(["core"])
         self.addCleanup(p.close)
-        with mock.patch.dict(os.environ, {"ECHO_OWNER": "1"}):
+        with environ({"ECHO_OWNER": "1"}):
             self.assertNotIn("ECHO_OWNER", p.api("core").env())
 
     def test_use_migrates_the_data_and_moves_the_pin(self):

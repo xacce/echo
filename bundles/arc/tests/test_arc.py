@@ -921,7 +921,8 @@ class ArcTests(TestCase):
                 self.assertIn("discovery broke", self.blocked_reason(tid))
                 self.assertNotIn("request", t["fields"])
                 self.assertNotIn("errors", t["fields"])
-                self.echo("tasks", "move", str(tid), "work")  # opened again once the cause is fixed: a new series
+                self.echo("tasks", "move", str(tid), "open")  # opened again once the cause is fixed: a new series
+                self.echo("tasks", "move", str(tid), "work")
                 self.step("prepare", tid)
                 self.assertEqual(self.task(tid)["fields"]["request"], n + arc_.REQUESTS + 1)
                 self.assertNotIn("errors", self.task(tid)["fields"])

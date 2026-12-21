@@ -16,7 +16,7 @@
               "isolate": {"enum": ["group", "test"], "default": "group",
                           "description": "a process per group (tests sharing setUpClass) or per test"},
               "jobs": {"type": "integer", "minimum": 0, "default": 0,
-                       "description": "processes at once (0: the CPU count shared over the slots the run borrowed, up to 16)"}
+                       "description": "processes at once (0: the CPU count up to 16)"}
              }},
   "machine": ["jobs"]
  }

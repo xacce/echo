@@ -352,7 +352,7 @@ def _in_process(args: tuple[str, ...], where: Path, env: dict):
     if scope is None:
         return None
     try:
-        out_file, err_file = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+        out_file, err_file = tempfile.TemporaryFile(buffering=0), tempfile.TemporaryFile(buffering=0)
     except OSError:
         return None
     out_wrap = err_wrap = None
@@ -368,8 +368,10 @@ def _in_process(args: tuple[str, ...], where: Path, env: dict):
             except Exception:
                 pass
         refused, error = API.Refused, API.EchoError
-        out_wrap = io.TextIOWrapper(out_file, encoding="utf-8", errors="replace", newline="\n", write_through=True)
-        err_wrap = io.TextIOWrapper(err_file, encoding="utf-8", errors="replace", newline="\n", write_through=True)
+        out_wrap = io.TextIOWrapper(out_file, encoding="utf-8", errors="replace", newline="\n",
+                                    line_buffering=bool(getattr(saved_out, "line_buffering", False)))
+        err_wrap = io.TextIOWrapper(err_file, encoding="utf-8", errors="replace", newline="\n",
+                                    line_buffering=bool(getattr(saved_err, "line_buffering", False)))
         for fd, target in ((1, out_file), (2, err_file)):  # children inherit the capture too
             try:
                 saved = os.dup(fd)

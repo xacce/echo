@@ -26,6 +26,13 @@ def adapter(api, argv):
         return 1
     return 0
 """
+BAD_UTF8 = """import sys
+def adapter(api, argv):
+    if argv[0] == "list":
+        sys.stdout.buffer.write(b'[{"id": "caf\\xe9", "file": "base.fake"}]')
+        return 0
+    return 0
+"""
 
 
 def git_status(repo) -> str:
@@ -329,6 +336,20 @@ class OwnersCatalogTests(TestsProject, TestCase):
         r = self.run_tests("owners", "base")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.owners_file("base"), {"tests": []})
+
+    def test_adapter_list_stdout_must_be_strict_utf8(self):
+        """A CP1252 byte is not decoded with replacement into a different id that looks gone and new."""
+        self.seed_owners()
+        self.local(adapters={"broken": "broken:adapter"}, files={"_echo/local/src/broken.py": BAD_UTF8})
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("stdout is not UTF-8", r.stderr)
+        self.assertNotIn("no longer listed", r.stdout)
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("stdout is not UTF-8", r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        self.assertEqual(git_status(self.repo), "")
 
     def test_incomplete_discovery_refuses_owners_marking_and_pruning(self):
         """A module that failed to import is still listed and runnable, but no missing id is known to be gone."""

@@ -192,7 +192,8 @@ echo calls `<unit> C ...` on its set, in the folder (the worktree or a borrowed 
                             stays a runnable failing test); the object form needs WHY (true or a nonblank string);
                             owners/base/record refuse to mark or drop ids on an incomplete listing
                             id: unique in the adapter; file: the test's file from FOLDER, forward slashes
-                            ("tests/test_x.py"); group: optional, a name of the group inside the adapter
+                            ("tests/test_x.py"); group: optional, a name of the group inside the adapter;
+                            stdout is strict UTF-8 (invalid bytes are bad list output, never replaced)
   C run FOLDER IDS REPORT   IDS: a file, one ID per line, in the order to run them (as far as the framework can
                             order tests: the filler's order is shuffled). Writes REPORT: JSON {ID: {"result":
                             "passed" | "failed" | "skipped", "seconds": N}}. A test missing from the report did not
@@ -558,11 +559,15 @@ def discover() -> list[Test]:
     tests = Discovered()
     reasons: list[str] = []
     for a in adapters():
-        r = subprocess.run(a.argv("list", ROOT), cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", env=API.env())
+        r = subprocess.run(a.argv("list", ROOT), cwd=ROOT, capture_output=True, env=API.env())
         if r.returncode != 0:
-            raise TestsError(f"adapter {a.name} ({a.cid}): list failed: {(r.stderr or r.stdout).strip()}")
-        items, why = parse_list(a, r.stdout)
+            detail = (r.stderr or r.stdout).decode("utf-8", errors="replace").strip()
+            raise TestsError(f"adapter {a.name} ({a.cid}): list failed: {detail}")
+        try:
+            listed = r.stdout.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise TestsError(f"adapter {a.name} ({a.cid}): bad list output: stdout is not UTF-8: {e}")
+        items, why = parse_list(a, listed)
         reasons += [f"adapter {a.name}: {w}" for w in why]
         tests += [Test(f"{a.name}:{t['id']}", a.name, t["file"], frozenset(t.get("tags", [])),
                        group=str(t.get("group") or "")) for t in items]

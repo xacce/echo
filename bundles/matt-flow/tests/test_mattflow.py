@@ -743,6 +743,15 @@ class EchoInProcessTests(TestCase):
         self.api = self.p.api("matt-flow")
         self.flow.bind(self.api)
 
+    def normalized(self, text: str) -> str:
+        """The crash output with the artifact roots normalized: the test process and the client use different roots."""
+        roots = [str((self.p.home / "store").resolve())]
+        if os.environ.get("ECHO_TEST_BUILDS"):
+            roots.append(str(Path(os.environ["ECHO_TEST_BUILDS"]).resolve()))
+        for root in roots:
+            text = text.replace(root, "<store>")
+        return text
+
     def assert_client_same(self, args, **kw):
         """The flow's echo and the project's client give the same output and exit code."""
         client = self.p.run(*args, **kw)
@@ -778,12 +787,9 @@ class EchoInProcessTests(TestCase):
         self.assertEqual(str(e.exception), "local probe: echo: local:probe refused:\nlocal:no: not allowed")
         crash_client = self.p.run("local", "probe", "crash")
         crash = self.flow.echo("local", "probe", "crash", check=False)
-        core_store = next((self.p.home / "store" / "core").iterdir()) / "py"
-        core_here = Path(sys.modules["echo"].__file__).resolve().parent.parent
         self.assertEqual((crash.returncode, crash.stdout),
                          (crash_client.returncode, crash_client.stdout))
-        self.assertEqual(crash.stderr.replace(str(core_here), "<core>"),
-                         crash_client.stderr.replace(str(core_store), "<core>"))
+        self.assertEqual(self.normalized(crash.stderr), self.normalized(crash_client.stderr))
         self.assertIn("RuntimeError: broken", crash.stderr)
         bad = self.p.tmp / "bad-ids"
         bad.write_bytes(b"\xff\xfe\xfd")
@@ -791,8 +797,7 @@ class EchoInProcessTests(TestCase):
         client = self.p.run(*args)
         got = self.flow.echo(*args, check=False)
         self.assertEqual((got.returncode, got.stdout), (client.returncode, client.stdout))
-        self.assertEqual(got.stderr.replace(str(core_here), "<core>"),
-                         client.stderr.replace(str(core_store), "<core>"))
+        self.assertEqual(self.normalized(got.stderr), self.normalized(client.stderr))
 
     def test_a_unit_missing_from_the_set_falls_back_to_the_client(self):
         client = self.p.run("nosuch", "cmd")

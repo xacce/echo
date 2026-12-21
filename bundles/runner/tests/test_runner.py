@@ -1309,6 +1309,24 @@ class SuspendPriorityFinishProblemTests(RunnerTestCase):
         self.doCleanups()
         self.wait(lambda: loop.client.process.birth(child) is None, "the fake finish child to be gone", seconds=10)
 
+    def test_bg_cleanup_stops_a_finish_that_had_not_logged_its_pid(self):
+        self.finish_start_delay = 0.5
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.tasks("release", "1")
+        p = self.bg()
+        if os.name != "nt":  # the adapter's process group kills it when a run runs out of budget
+            self.assertEqual(os.getpgid(p.pid), os.getpgid(0))
+        self.wait(lambda: "finishing" in self.events_now(1), "the finishing event")
+        p.kill()
+        p.wait()
+        self.assertEqual(self.holding(), [])  # the runner died before the local step logged its pid
+        self.kill_tree(p)
+        held = self.holding()
+        self.assertEqual(len(held), 1)
+        self.assertIsNone(loop.client.process.birth(held[0]["pid"]))
+        self.assertEqual([a["run"] for a in self._acks()], [held[0]["run"]])
+
     def test_the_slow_fake_exits_by_itself_past_its_deadline(self):
         self.finish_deadline = 0.5
         self.slow_type()

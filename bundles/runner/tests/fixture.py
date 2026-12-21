@@ -144,12 +144,30 @@ SLOW_TYPE = f"""import json, os, subprocess, sys, time
 step, data = sys.argv[1], json.loads(sys.stdin.read())
 tid = str(data["task"]["id"])
 if step == data["task"]["fields"].get("hold", "finish"):
+    delay = float(os.environ.get("FINISH_START_DELAY", "0"))
+    if delay > 0:
+        time.sleep(delay)
     with open(os.environ["FINISH_LOG"], "a", encoding="utf-8") as f:
-        f.write(json.dumps({{"task": int(tid), "step": step, "pid": os.getpid()}}) + "\\n")
+        f.write(json.dumps({{"task": int(tid), "step": step, "pid": os.getpid(),
+                            "run": data.get("run", {{}}).get("id")}}) + "\\n")
+    stop = os.environ.get("FINISH_STOP")
+    def stopped():
+        return bool(stop) and os.path.exists(stop)
+    def acknowledge():
+        with open(os.environ["FINISH_ACK"], "a", encoding="utf-8") as f:
+            f.write(json.dumps({{"task": int(tid), "step": step, "pid": os.getpid(),
+                                "run": data.get("run", {{}}).get("id")}}) + "\\n")
+    if stopped():
+        acknowledge()
+        sys.exit(5)
     seconds = float(os.environ.get("FINISH_DEADLINE", "60"))
     deadline = time.monotonic() + seconds
-    while not os.path.exists(os.environ["FINISH_GATE"]) and time.monotonic() < deadline:
+    while (not os.path.exists(os.environ["FINISH_GATE"]) and not stopped()
+           and time.monotonic() < deadline):
         time.sleep(0.1)
+    if stopped():
+        acknowledge()
+        sys.exit(5)
     if not os.path.exists(os.environ["FINISH_GATE"]):
         print(f"slow fake: FINISH_GATE did not open in {{seconds:g}}s", file=sys.stderr)
         sys.exit(4)
@@ -167,6 +185,7 @@ class RunnerProject:
     """Mixed into an echo.testkit TestCase: `self.p`, the project, and its helpers."""
 
     finish_deadline = 60  # seconds the slow fake waits for its gate
+    finish_start_delay = 0  # seconds the slow fake takes to start, before it logs its pid
 
     def setUp(self):
         super().setUp()
@@ -186,6 +205,7 @@ class RunnerProject:
         stand_registry(self.p, {"medium": self.agent, "low": self.agent, "fail": self.fail_agent})
         self.agent_log = self.tmp / "agent.jsonl"
         self.finish_log, self.gate = self.tmp / "finish.jsonl", self.tmp / "gate"
+        self.finish_stop, self.finish_ack = self.tmp / "finish.stop", self.tmp / "finish.ack.jsonl"
         self._held: dict[int, str | None] = {}  # the fake finishes' pids and birth identities
         for name in self.scripts:
             self.p.write(f"_echo/local/types/{name}.py", self.scripts[name])
@@ -223,7 +243,9 @@ class RunnerProject:
 
     def env(self, **extra) -> dict:
         return self.p.env(AGENT_LOG=str(self.agent_log), FINISH_LOG=str(self.finish_log),
-                          FINISH_GATE=str(self.gate), FINISH_DEADLINE=str(self.finish_deadline), **extra)
+                          FINISH_GATE=str(self.gate), FINISH_DEADLINE=str(self.finish_deadline),
+                          FINISH_START_DELAY=str(self.finish_start_delay),
+                          FINISH_STOP=str(self.finish_stop), FINISH_ACK=str(self.finish_ack), **extra)
 
     def echo(self, *args, check=True, env=None, timeout=60, input=None) -> subprocess.CompletedProcess:
         r = subprocess.run([sys.executable, CLIENT, *args], cwd=self.p.root, input=input, capture_output=True,
@@ -248,24 +270,22 @@ class RunnerProject:
 
     def bg(self, *args) -> subprocess.Popen:
         p = subprocess.Popen([sys.executable, CLIENT, "runner", "start", *args], cwd=self.p.root,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env(),
-                             start_new_session=os.name != "nt")
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env())
         self.addCleanup(self.kill_tree, p)
         return p
 
     def kill_tree(self, p: subprocess.Popen) -> None:
         """Stop the runner, its process tree, and any fake finish held from its test."""
-        self.holding()  # remember the identities of held finishes not seen yet
+        initial = self.holding()  # remember the identities of held finishes not seen yet
+        initial_runs = {h.get("run") for h in initial}
+        self.finish_stop.touch()
+        runner_alive = p.poll() is None
         try:
             if os.name == "nt":
-                if p.poll() is None:
+                if runner_alive:
                     subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
             else:
                 _stop_descendants(p.pid)
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except OSError:
-                    pass
         finally:
             p.wait()
         for pid, ident in list(self._held.items()):
@@ -282,12 +302,45 @@ class RunnerProject:
                 except ProcessLookupError:
                     pass
             self._wait_gone(pid, ident)
+        if not runner_alive:
+            self._settle_finishes(initial_runs)
 
     def _wait_gone(self, pid: int, ident: str) -> None:
         def gone():
             current = _birth(pid)
             return current is None or (ident != "unknown" and current not in (ident, "unknown"))
         self.wait(gone, f"process {pid} to exit cleanup", seconds=10)
+
+    def _acks(self) -> list[dict]:
+        if not self.finish_ack.exists():
+            return []
+        return [json.loads(x) for x in self.finish_ack.read_text(encoding="utf-8").splitlines()]
+
+    def _settle_finishes(self, initial_runs: set) -> None:
+        """Wait for slow finishes of a dead runner: late ones check the stop signal and acknowledge exit."""
+        if not self.db_path.exists():
+            return
+        try:
+            runs = [r[0] for r in self.sql(
+                "SELECT DISTINCT e.run FROM runner_events e JOIN tasks t ON t.id=e.task "
+                "WHERE e.event='finishing' AND e.run IS NOT NULL AND t.type='slow' "
+                "AND NOT EXISTS (SELECT 1 FROM fields f WHERE f.task=e.task AND f.key='hold' "
+                "AND f.value!=?)", (json.dumps("finish"),))]
+        except sqlite3.OperationalError:
+            return
+        for rid in runs:
+            need_ack = rid not in initial_runs
+            deadline = time.monotonic() + 10
+            while True:
+                logs = [h for h in self.holding() if h.get("run") == rid]
+                acks = [a for a in self._acks() if a.get("run") == rid]
+                logs_gone = bool(logs) and all(_birth(h["pid"]) is None for h in logs)
+                acks_gone = bool(acks) and all(_birth(a["pid"]) is None for a in acks)
+                if (acks_gone and (need_ack or logs_gone)) or (logs_gone and not need_ack):
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail(f"slow finish of run {rid} did not exit cleanup")
+                time.sleep(0.05)
 
     def stop(self, p: subprocess.Popen) -> None:
         self.echo("runner", "stop")

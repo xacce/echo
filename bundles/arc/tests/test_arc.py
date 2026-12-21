@@ -1063,7 +1063,7 @@ class ArcTests(TestCase):
             with self.assertRaisesRegex(arc_.ArcError, "hold"):
                 arc_.request(self.api, self.head, ["fake:t1"], hold=bad)
         n = arc_.request(self.api, self.head, ["fake:t1"])
-        self.put(n, state="done", ended=self.LONG_AGO, holds={f"task:{2 ** 63}": None})  # stored before the check
+        self.put(n, state="done", ended=self.LONG_AGO, holds={f"task:{2 ** 63}": None}, kept=False)  # before the check
         arc_.request(self.api, self.head, ["fake:t2"])  # a newer one: request n is not the newest
         arc_.tick(self.api)
         self.assertIsNone(self.req(n))

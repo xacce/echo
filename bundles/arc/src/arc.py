@@ -86,12 +86,12 @@ ECHO_TESTS_NOT (the ids are the selection); a test it names on a `RESULT: ID` li
 missing) has that result, every other one passed; a run that fails naming none of them is the request's error. The
 slot is freed at the end, only while it still holds the request's reservation.
 
-Task type `arc` (agent tag arc): fields `tests` (ids), `commit`, `callback` (a command `[unit, command,
-args...]`). Its prepare queues the request (field `request`; a foreground one, held `task:ID`) and answers `wait`
-while it is not done; bad fields or a commit that is none answer `block`. Then a script agent runs (`arc show N`: the request into the run's log) and the
-finish hands the results to the callback, JSON {task, request} on stdin: it passes, its output and the summary are the
-task's result and the task is done; it fails, or the request has an error, the task is blocked (the callback is not
-called then). Opened again after an error, the task queues a new request."""
+Task type `arc` (agent tag arc): fields `tests` (ids), `commit`, `callback` (a command `[unit, command, args...]`). Its
+prepare queues the request (field `request`; a foreground one, held `task:ID`) and answers `wait` while it is not done;
+bad fields or a commit that is none answer `block`. Then a script agent runs (`arc show N`: the request into the run's
+log) and the finish hands the results to the callback, JSON {task, request} on stdin: it passes, its output and the
+summary are the task's result and the task is done; it fails, or the request has an error, the task is blocked (the
+callback is not called then). Opened again after an error, the task queues a new request."""
 import contextlib
 import hashlib
 import io

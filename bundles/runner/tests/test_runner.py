@@ -1150,6 +1150,136 @@ if step == "finish":
         ]) + "\n", encoding="utf-8")
         self.assertEqual(loop.pending_calls(transcript), [])
 
+    def test_codex_process_status_reads_only_the_header_and_exit_wins(self):
+        transcript = self.tmp / "codex-status.jsonl"
+        rows = [
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:00+00:00",
+             "payload": {"type": "function_call", "name": "exec_command",
+                         "arguments": json.dumps({"cmd": "cargo test --release"}), "call_id": "cargo"}},
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:01+00:00",
+             "payload": {"type": "function_call_output", "call_id": "cargo",
+                         "output": "Process running with session ID 12345\nOutput:\ncompiling"}},
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:02+00:00",
+             "payload": {"type": "function_call", "name": "exec_command",
+                         "arguments": json.dumps({"cmd": "git grep runner tests"}), "call_id": "grep"}},
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:03+00:00",
+             "payload": {"type": "function_call_output", "call_id": "grep",
+                         "output": "Process exited with code 0\nOutput:\nfixture Process running with session ID "
+                                   "12345\nProcess exited with code 0"}},
+        ]
+        transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+        self.assertEqual(loop.pending_command(transcript), "cargo test --release")
+        self.assertEqual([(c.key, c.command, c.background) for c in loop.pending_calls(transcript)],
+                         [("process:12345", "cargo test --release", True)])
+        only_grep = [
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:02+00:00",
+             "payload": {"type": "function_call", "name": "exec_command",
+                         "arguments": json.dumps({"cmd": "git grep runner tests"}), "call_id": "grep"}},
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:03+00:00",
+             "payload": {"type": "function_call_output", "call_id": "grep",
+                         "output": "Process exited with code 0\nOutput:\nProcess running with session ID 12345"}},
+        ]
+        transcript.write_text("\n".join(json.dumps(row) for row in only_grep) + "\n", encoding="utf-8")
+        self.assertEqual(loop.pending_calls(transcript), [])
+        both = rows + [
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:04+00:00",
+             "payload": {"type": "function_call", "name": "exec_command",
+                         "arguments": json.dumps({"cmd": "echo"}), "call_id": "both"}},
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:05+00:00",
+             "payload": {"type": "function_call_output", "call_id": "both",
+                         "output": "Process exited with code 0\nProcess running with session ID 99999\nOutput:\n"}},
+        ]
+        transcript.write_text("\n".join(json.dumps(row) for row in both) + "\n", encoding="utf-8")
+        self.assertNotIn("99999", str(loop.pending_calls(transcript)))
+
+    def test_pending_calls_follow_claude_background_bash_and_task_output(self):
+        transcript = self.tmp / "claude-background.jsonl"
+
+        def write(rows):
+            transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+        def call(key, name, args, timestamp="2026-01-01T00:00:00+00:00"):
+            return {"type": "assistant", "timestamp": timestamp, "message": {"content": [
+                {"type": "tool_use", "id": key, "name": name, "input": args}]}}
+
+        def result(key, content, timestamp="2026-01-01T00:00:01+00:00"):
+            return {"type": "user", "timestamp": timestamp, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": key, "content": content}]}}
+
+        rows = [
+            call("bash", "Bash", {"command": "cargo test --release", "run_in_background": True}),
+            result("bash", "Command running in background with ID: b123abc. Output is being written to: /tmp/x"),
+        ]
+        write(rows)
+        self.assertEqual(loop.pending_command(transcript), "cargo test --release")
+        self.assertTrue(loop.pending_calls(transcript)[0].background)
+        rows.append(call("wait1", "TaskOutput", {"task_id": "b123abc", "block": True},
+                         timestamp="2026-01-01T00:00:02+00:00"))
+        write(rows)
+        calls = loop.pending_calls(transcript)
+        self.assertEqual([(c.key, c.command, c.session, c.background) for c in calls],
+                         [("wait1", "cargo test --release", "b123abc", False)])
+        rows.append(result("wait1", "<retrieval_status>success</retrieval_status>\n<task_id>b123abc</task_id>\n"
+                                    "<status>running</status>\n<output>compiling</output>",
+                           timestamp="2026-01-01T00:00:03+00:00"))
+        write(rows)
+        self.assertEqual(loop.pending_command(transcript), "cargo test --release")
+        self.assertTrue(loop.pending_calls(transcript)[0].background)
+        rows.append(call("wait2", "TaskOutput", {"task_id": "b123abc", "block": True},
+                         timestamp="2026-01-01T00:00:04+00:00"))
+        rows.append(result("wait2", "<retrieval_status>success</retrieval_status>\n<task_id>b123abc</task_id>\n"
+                                    "<status>completed</status>\n<exit_code>0</exit_code>",
+                           timestamp="2026-01-01T00:00:05+00:00"))
+        write(rows)
+        self.assertEqual(loop.pending_calls(transcript), [])
+        self.assertIsNone(loop.pending_command(transcript))
+
+        cancelled = [
+            call("bash", "Bash", {"command": "cargo test", "run_in_background": True}),
+            result("bash", "Background task ID: b999"),
+            call("wait", "TaskOutput", {"task_id": "b999"}),
+            result("wait", "<status>cancelled</status>"),
+        ]
+        write(cancelled)
+        self.assertEqual(loop.pending_calls(transcript), [])
+        aborted = cancelled[:2] + [{"type": "event_msg", "payload": {"type": "turn_aborted"}}]
+        write(aborted)
+        self.assertEqual(loop.pending_calls(transcript), [])
+
+    def test_claude_background_task_is_named_on_inactivity_stop(self):
+        self.configure(stuck_minutes=10)
+        self.add("A")
+        self.tasks("release", "1")
+        r = self.runner()
+        r.store.move(1, "work")
+        log = r.logs / "1.log"
+        log.write_text("", encoding="utf-8")
+        rid = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="claude",
+                             model="medium", request="{}")
+        started = (datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat(timespec="seconds")
+        r.runs.update_run(rid, started=started)
+        transcript = self.tmp / "claude-background-stuck.jsonl"
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "assistant", "timestamp": started, "message": {"content": [
+                {"type": "tool_use", "id": "bash", "name": "Bash",
+                 "input": {"command": "cargo test --release", "run_in_background": True}}]}},
+            {"type": "user", "timestamp": started, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "bash",
+                 "content": "Command running in background with ID: b123abc"}]}},
+        ]) + "\n", encoding="utf-8")
+        old = (datetime.now(timezone.utc) - timedelta(minutes=15)).timestamp()
+        os.utime(transcript, (old, old))
+        os.utime(log, (old, old))
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.returncode = 0
+        r.active[rid] = loop.Active(rid, 1, proc, {"log": str(log)}, r.logs / "1.client.jsonl", {})
+        with mock.patch.object(loop.client, "activity", return_value=(str(transcript), None)):
+            stuck = r.stuck(r.active[rid])
+        self.assertIsNotNone(stuck)
+        self.assertIn("no activity for 15 min", stuck.why)
+        self.assertEqual((stuck.command, stuck.last), ("cargo test --release", None))
+
     def test_stuck_ignores_calls_and_fallback_before_the_run_started(self):
         self.configure(command_hours=0.5, stuck_minutes=10)
         self.add("A")

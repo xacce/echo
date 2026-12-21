@@ -162,6 +162,28 @@ SHELL_TOOLS = frozenset({"bash", "shell", "shell_command", "exec_command", "loca
                          "run_shell_command", "powershell", "cmd", "sh"})
 COMMAND_CHARS = 1000
 PROCESS_RUNNING = re.compile(r"Process running with session ID\s+([A-Za-z0-9_-]+)", re.IGNORECASE)
+CODEX_EXITED = re.compile(r"Process\s+(?:exited|terminated|killed|cancelled|canceled|stopped)\b", re.IGNORECASE)
+CODEX_PROCESS_TOOLS = frozenset({"exec_command", "write_stdin"})
+STOP_TOOLS = frozenset({"taskstop", "task_stop", "task-stop", "killshell", "kill_shell", "kill_bash", "killbash"})
+BACKGROUND_ID = (
+    re.compile(r"background[^\n]{0,60}?\b(?:ID|Id|id)\b\s*[:=]\s*[\"']?([A-Za-z0-9_-]+)", re.IGNORECASE),
+    re.compile(r"\b(?:task_id|taskId|shell_id|shellId|backgroundTaskId|background_task_id)\b[\"']?\s*[:=]\s*[\"']?"
+               r"([A-Za-z0-9_-]+)", re.IGNORECASE),
+    re.compile(r"\b(?:task|shell)\s+(?:ID|Id|id)\s*[:=]\s*[\"']?([A-Za-z0-9_-]+)", re.IGNORECASE),
+)
+TASK_STATUS = re.compile(
+    r"(?:<status>\s*([A-Za-z_-]+)\s*</status>|(?:^|[{,:])\s*\"status\"\s*:\s*\"([A-Za-z_-]+)\"|"
+    r"(?<![A-Za-z_])status\s*[:=]\s*[\"']?([A-Za-z_-]+))", re.IGNORECASE | re.MULTILINE)
+TASK_RUNNING_STATES = frozenset({"running", "in_progress", "pending", "started", "active", "timeout"})
+TASK_DONE_STATES = frozenset({"completed", "complete", "success", "succeeded", "failed", "error", "cancelled",
+                              "canceled", "killed", "stopped", "terminated", "exited", "done"})
+TASK_DONE_TEXT = re.compile(
+    r"(?im)^\s*(?:status\s*[:=]\s*)?(?:completed|complete|failed|error|cancelled|canceled|killed|terminated|"
+    r"stopped|exited)\b|\b(?:task|command|process|background task)\s+(?:has\s+)?(?:completed|finished|failed|"
+    r"exited|was\s+(?:cancelled|canceled|killed|terminated|stopped))\b|exit[ _]?code\s*[:=]?\s*-?\d+")
+TASK_RUNNING_TEXT = re.compile(
+    r"\b(?:still running|is running|task is running|process is running|running in background|retrieval_status[^\n]*"
+    r"timeout)\b", re.IGNORECASE)
 CALL_KINDS = ("function_call", "custom_tool_call", "local_shell_call")
 OUTPUT_KINDS = tuple(kind + "_output" for kind in CALL_KINDS)
 
@@ -173,7 +195,9 @@ class PendingCall:
     timestamp: str | None
     command: str | None
     session: str | None = None
-    background: bool = False  # a Codex process still running between write_stdin polls
+    tool: str | None = None
+    run_in_background: bool = False
+    background: bool = False  # a Codex/Claude background process still running between polls
 
 
 def parsed_time(value: str | None) -> datetime | None:
@@ -224,7 +248,8 @@ def session_arg(args) -> str | None:
     args = parsed_args(args)
     if args is None:
         return None
-    for key in ("session_id", "sessionId", "session"):
+    for key in ("session_id", "sessionId", "session", "task_id", "taskId", "shell_id", "shellId",
+                "background_task_id", "backgroundTaskId"):
         value = args.get(key)
         if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
             return str(value)
@@ -240,6 +265,63 @@ def output_text(output) -> str:
         return json.dumps(output, ensure_ascii=False)
     except TypeError:
         return str(output)
+
+
+def result_text(output) -> str:
+    if isinstance(output, list):
+        parts = []
+        for part in output:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+            else:
+                parts.append(output_text(part))
+        return "\n".join(parts)
+    if isinstance(output, dict) and isinstance(output.get("text"), str):
+        return output["text"]
+    return output_text(output)
+
+
+def background_id(text: str) -> str | None:
+    for pattern in BACKGROUND_ID:
+        match = pattern.search(text)
+        if match:
+            return match.group(1)
+    return None
+
+
+def codex_status(tool: str | None, text: str) -> tuple[str, str | None] | None:
+    """The Codex exec_command/write_stdin status header, before its Output body."""
+    if str(tool or "").lower() not in CODEX_PROCESS_TOOLS:
+        return None
+    header = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == "Output" or stripped.startswith("Output:"):
+            break
+        header.append(line)
+    head = "\n".join(header)
+    if CODEX_EXITED.search(head):
+        return "exited", None
+    running = PROCESS_RUNNING.search(head)
+    return ("running", running.group(1)) if running else None
+
+
+def task_status(text: str) -> str | None:
+    """Whether a Claude TaskOutput result reports its background task still running or finished."""
+    match = TASK_STATUS.search(text)
+    if match:
+        state = next((value for value in match.groups() if value), "").lower()
+        if state in TASK_RUNNING_STATES:
+            return "running"
+        if state in TASK_DONE_STATES:
+            return "done"
+    if TASK_DONE_TEXT.search(text):
+        return "done"
+    if TASK_RUNNING_TEXT.search(text):
+        return "running"
+    return None
 
 
 def turn_boundary(entry: dict) -> bool:
@@ -310,16 +392,33 @@ def pending_calls(transcript: Path | None) -> list[PendingCall] | None:
         call = pending.pop(key, None)
         if call is None:
             return
-        running = PROCESS_RUNNING.search(output_text(output))
-        if running:
-            session = running.group(1)
-            if call.command and session not in processes:
-                processes[session] = (call.command, call.timestamp or timestamp)
-            elif call.command:
-                old_command, old_started = processes[session]
-                processes[session] = (call.command or old_command, old_started or call.timestamp or timestamp)
-        elif call.session in processes:
-            processes.pop(call.session, None)
+        text = result_text(output)
+        tool = (call.tool or "").lower()
+        if tool in CODEX_PROCESS_TOOLS:
+            status = codex_status(call.tool, text)
+            if status:
+                state, session = status
+                if state == "exited":
+                    if call.session:
+                        processes.pop(call.session, None)
+                elif call.command and session not in processes:
+                    processes[session] = (call.command, call.timestamp or timestamp)
+                elif call.command:
+                    old_command, old_started = processes[session]
+                    processes[session] = (call.command or old_command, old_started or call.timestamp or timestamp)
+            return
+        if tool in STOP_TOOLS:
+            if call.session:
+                processes.pop(call.session, None)
+            return
+        if tool.startswith("taskoutput") or tool.startswith("task_output"):
+            if call.session and task_status(text) == "done":
+                processes.pop(call.session, None)
+            return
+        if call.run_in_background and call.command:
+            task = background_id(text)
+            if task and task not in processes:
+                processes[task] = (call.command, call.timestamp or timestamp)
 
     def aborted(entry: dict) -> bool:
         if entry.get("type") != "event_msg":
@@ -343,8 +442,18 @@ def pending_calls(transcript: Path | None) -> list[PendingCall] | None:
                     continue
                 if part.get("type") == "tool_use" and part.get("id"):
                     key = str(part["id"])
-                    pending[key] = PendingCall(key, entry.get("timestamp"),
-                                               command_text(part.get("name"), part.get("input")))
+                    args = part.get("input")
+                    tool = str(part.get("name") or "")
+                    session = session_arg(args)
+                    command = command_text(tool, args)
+                    timestamp = entry.get("timestamp")
+                    if command is None and session in processes and tool.lower() not in STOP_TOOLS:
+                        command, started = processes[session]
+                        timestamp = started or timestamp
+                    args_dict = parsed_args(args)
+                    flag = args_dict.get("run_in_background") if args_dict else None
+                    detached = flag is True or (isinstance(flag, str) and flag.lower() == "true")
+                    pending[key] = PendingCall(key, timestamp, command, session, tool, detached)
                 elif part.get("type") == "tool_result" and part.get("tool_use_id"):
                     result(str(part["tool_use_id"]), part.get("content"), entry.get("timestamp"))
         elif entry.get("type") == "response_item":
@@ -356,16 +465,17 @@ def pending_calls(transcript: Path | None) -> list[PendingCall] | None:
             if kind in CALL_KINDS and (item.get("call_id") or item.get("id")):
                 key = str(item.get("call_id") or item.get("id"))
                 args = item.get("arguments", item.get("input", item.get("action")))
-                command = command_text(item.get("name") or kind, args)
+                tool = str(item.get("name") or kind)
+                command = command_text(tool, args)
                 session = session_arg(args)
-                if command is None and session in processes:
+                if command is None and session in processes and tool.lower() not in STOP_TOOLS:
                     command, started = processes[session]
                     timestamp = started or timestamp
-                pending[key] = PendingCall(key, timestamp, command, session)
+                pending[key] = PendingCall(key, timestamp, command, session, tool)
             elif kind in OUTPUT_KINDS and item.get("call_id"):
                 result(str(item["call_id"]), item.get("output", item.get("result")), timestamp)
     calls = list(pending.values())
-    represented = {call.session for call in calls if call.session}
+    represented = {call.session for call in calls if call.session and call.command}
     for session, (command, started) in processes.items():
         if session not in represented:
             calls.append(PendingCall(f"process:{session}", started, command, session, background=True))

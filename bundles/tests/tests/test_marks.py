@@ -61,6 +61,29 @@ class RedMarkTests(TestsProject, TestCase):
         self.assertNotIn("already passed on this code", r.stdout)
         self.assertIn("timeout: fake:t1 (marked red but timed out", r.stdout)
 
+    def test_a_marked_test_the_budget_never_started_gets_no_test_timeout_advice(self):
+        """A budget-killed timeout is not test_timeout: the marked test that never started says so, not to fail faster."""
+        self.commit("more.fake", "t1\nt2 exclusive\n")
+        self.mark("fake:t2")
+        r = self.run_tests("run", "--id", "fake:t1", "--id", "fake:t2", "--budget", "2", FAKE_SLEEP="t1=60")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("over budget: the run spent its 2s of budget and was killed", r.stdout)
+        self.assertIn("timeout: fake:t2 (the run's budget ran out before it started; marked red)", r.stdout)
+        self.assertNotIn("make it fail within test_timeout", r.stdout)
+
+    def test_no_marked_leaves_out_marked_tests_and_a_direct_id_still_runs_them(self):
+        self.mark("fake:t1")
+        r = self.run_tests("run", "--no-marked")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(" ".join(self.ran()).split()), ["b1", "t2"])
+        r = self.run_tests("run", "--no-marked", "--id", "fake:t1", "--force")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(" ".join(self.ran()).split()), ["b1", "t2"])  # even a named marked id is left out
+        r = self.run_tests("run", "--id", "fake:t1", "--force", FAKE_FAIL="t1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("red as marked: fake:t1", r.stdout)
+        self.assertEqual(self.ran()[-1], "t1")  # a direct --id without --no-marked still runs it
+
     def test_a_cleared_mark_makes_it_a_plain_test_again(self):
         self.mark("fake:t1", "fake:t2")
         self.assertEqual([r["id"] for r in json.loads(self.run_tests("red", "--json").stdout)],
@@ -166,3 +189,15 @@ class RedMarkTaskRoundTests(TestsProject, TestCase):
         self.assertIn("timeout: fake:x1 (marked red but timed out: it proves nothing; make it fail within "
                       "test_timeout)", r.stdout)
         self.assertIn("1 failed or not run", r.stdout)
+
+    def test_a_chain_branch_has_no_task_owned_marks(self):
+        """During sync, --task on chain/c leaves every merged task's mark out (even one now passing would fail the
+        chain's run); only the chain end, with the marks off, runs them all."""
+        self.task_one_chain()
+        git(self.repo, "switch", "-q", "chain/c")
+        git(self.repo, "merge", "-q", "task/1")
+        before = len(self.ran())
+        r = self.run_tests("run", "--task", "--base", "main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran()[before:], [])
+        self.assertIn("1 marked test(s) left out", r.stdout)

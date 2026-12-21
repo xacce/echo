@@ -1,7 +1,7 @@
 {
  "name": "tests",
  "description": "Tests by tag and measured speed, run in borrowed slots within a budget; the journal proves the code at HEAD passed them; the owner catalog says whose a test is; a PR needs its task's tests passed.",
- "api": 5,
+ "api": 6,
  "requires": {"catalog": ">=1", "pr": ">=1", "problems": ">=1", "slots": ">=1", "tasks": ">=2", "versions": ">=1"},
  "exports": {"modules": ["machine_load", "engine"]},
  "commands": {"list": "cli:list_", "groups": "cli:groups_", "run": "cli:run_", "check": "cli:check_",

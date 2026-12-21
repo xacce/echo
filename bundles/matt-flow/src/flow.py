@@ -51,7 +51,9 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
 - tests: no model; the session (`matt-flow session`) runs as the agent in the work's slot: the work's own tests
   (`tests run --task`: those its chain owns in the owner catalog and its new ones, every speed), within the
   budget (5 min); then the project's tests but slow and very-slow (measured; an unmeasured test counts as very-slow
-  outside its task), within the budget too; a work with given tests (`repair_tests`) runs only its own. Every
+  outside its task), within the budget too; a work with given tests (`repair_tests`) runs only its own. The project's
+  follow-up selection (the fast and medium run or the picked tests) leaves marked red tests out (`--no-marked`): they
+  ran in the task's own round, if at all. Every
   test also has the time limit of its measured speed (the tests unit). It runs after the owner check, on the commit
   the check read (prepare waits for the work and the check to be done). The work's own tests over the budget: a
   failure (make them faster). The project's tests over the budget are not the agent's fault: it chooses the tests that
@@ -918,9 +920,9 @@ def tests_failed(work: dict, cwd: Path) -> str | Arc:
         return ""
     clock = Clean(budget_pick if picked else budget)
     if picked:
-        rc, out = clock.run(cwd, *(a for i in picked for a in ("--id", i)), whole=True)
+        rc, out = clock.run(cwd, "--no-marked", *(a for i in picked for a in ("--id", i)), whole=True)
     else:
-        rc, out = clock.run(cwd, *FAST, base=base, never=(), whole=True)
+        rc, out = clock.run(cwd, "--no-marked", *FAST, base=base, never=(), whole=True)
     bad = bad_tests(out) if rc and rc != OVER else {}
     if bad:
         rc, out, bad = slow_again(cwd, base, rc, out, bad, clock)

@@ -53,11 +53,13 @@
   red add ID ... --why TEXT mark them red (store tests:marks, _echo/data/tests/marks/, in git; not committed): a
                             run and a check expect them red: failed is as expected, passed or skipped is a failure
                             (`failed: ID (marked red, but it passed)`), and a timeout is a failure too (`marked red but
-                            timed out: it proves nothing; make it fail within test_timeout`); the filler never picks
-                            them. Under --task a marked test runs only in its owner task's round: its owner catalog
-                            file's task, or a new unrecorded test of the branch; other tasks' rounds leave it out and
-                            say how many. matt-flow's chain end takes every mark off before its tests: there only
-                            green passes
+                            timed out: it proves nothing; make it fail within test_timeout`) unless the run's budget
+                            killed it or stopped it before it started; the filler never picks them. Under --task a
+                            marked test runs only in its owner task's round: its owner catalog file's task on branch
+                            task/N, or a new unrecorded test of the branch; other tasks' rounds and chain branches
+                            leave it out and say how many. --no-marked leaves every marked test out of a selection
+                            (even a named --id), for an ordinary project run. matt-flow's chain end takes every mark
+                            off before its tests: there only green passes
   red clear ID ...          take the mark off (not committed)
   flaky [--json]            the flaky tests: each with the records the journal keeps of it
   flaky add ID ... --passed COMMIT [--red COMMIT] --source TEXT
@@ -67,7 +69,8 @@
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (the task's tests by the owner catalog
 below: its chain's and its new ones not recorded yet; a test it only edited that another task or base.json owns is
-not the task's; without base.json it says so on stderr), --id ID (only these tests, NAME:ID as `list` prints them;
+not the task's; without base.json it says so on stderr), --no-marked (leave out every test marked red, even one
+named with --id: for a caller that runs an ordinary project selection where a mark must not count), --id ID (only these tests, NAME:ID as `list` prints them;
 --ids-file FILE reads a long selection off the command line, one id a line; --allow-missing leaves ids discovery does
 not list out and `run` reports them `missing` instead of refusing the batch; an unknown id is an error otherwise),
 --base REF (where the branch's own changes start, for --task: the PR's base; default the dev branch),
@@ -577,15 +580,14 @@ def task_tests(tests: list[Test]) -> set[str]:
 
 
 def task_round_owned(cat: dict[str, dict]) -> set[str]:
-    """The test ids owned by this task's round. A branch `task/N` (matt-flow's work branch) names its task; elsewhere
-    the catalog files the branch changed since its base do."""
+    """The test ids owned by this task's round: the catalog files of the task whose branch this is (`task/N`,
+    matt-flow's work branch). Another branch (a chain branch during sync, a refresh or release branch) has no
+    task-owned marks: a merged task's marked test does not become the chain's."""
     cur = current_task()
-    if cur is not None:
-        return {tid for name, rec in cat.items() if name != BASE
-                and (name == cur or str(rec.get("task")) == cur) for tid in rec["tests"]}
-    own = {Path(f).stem for f in task_files()
-           if f.startswith(rel(owners_dir()) + "/") and f.endswith(".json")} - {BASE}
-    return {tid for name in own & set(cat) for tid in cat[name]["tests"]}
+    if cur is None:
+        return set()
+    return {tid for name, rec in cat.items() if name != BASE
+            and (name == cur or str(rec.get("task")) == cur) for tid in rec["tests"]}
 
 
 def left_out_marked(picked: list[Test], new: set[str]) -> tuple[list[Test], list[Test]]:
@@ -1662,11 +1664,14 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
             print(f"failed: {tid} (marked red, but it {r['result']}: make it catch what it is for, or take the mark "
                   f"off: `{CMD} red clear {tid}`)")
             continue
-        if tid in marks and r["result"] == TIMEOUT:
+        if tid in marks and r["result"] == TIMEOUT and r.get("hard"):
             print(f"timeout: {tid} (marked red but timed out: it proves nothing; make it fail within test_timeout)")
             continue
-        print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}"
-              + (" (marked red)" if tid in marks else ""))
+        suffix = " (marked red)" if tid in marks else ""
+        if r["result"] == TIMEOUT and not r.get("hard"):  # the run's budget, not test_timeout
+            suffix = (" (the run's budget ran out before it started" if r.get("started") is False
+                      else " (the run's budget killed it") + ("; marked red)" if tid in marks else ")")
+        print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}{suffix}")
     if any(r["result"] == TOO_SLOW for r in bad.values()):
         print("note: too-slow is over the limit of the speed after the test's measured one. One run over it can be "
               "noise (the speed did not move): run it again. When it stays over, make the test (or the code it "
@@ -2272,11 +2277,11 @@ def resolve_ids(tests: list[Test], ids: list[str], allow_missing: bool = False) 
 
 
 def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str] | None, unmeasured: bool,
-           allow_missing: bool = False) -> Chosen:
+           allow_missing: bool = False, no_marked: bool = False) -> Chosen:
     """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id (None: no id
     filter; an explicit empty selection selects nothing; --allow-missing: ids discovery does not list are left out and
-    returned as missing), --unmeasured. A new test a selection hides is said, never silent: a fresh clone would
-    otherwise select nothing and pass."""
+    returned as missing), --unmeasured, --no-marked (every test marked red is left out, even one named with --id).
+    A new test a selection hides is said, never silent: a fresh clone would otherwise select nothing and pass."""
     tests = discover()
     if not KNOWN:
         print(NO_ADAPTERS, file=sys.stderr)
@@ -2297,6 +2302,9 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
     wanted = None if ids is None else [i for i in known_ids if i in present]
     picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma)
     hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma)
+    if no_marked:
+        marks = marked_red()
+        picked = [t for t in picked if t.id not in marks]
     if task:
         picked, left = left_out_marked(picked, new)
         if left:

@@ -823,7 +823,7 @@ class TestsStepTests(TestCase):
         self.step(0, 0)
         self.assertEqual(self.suites, [
             (("--task",), {"base": "origin/chain/x", "budget": 300.0, "never": ()}),  # every speed, its own
-            (("--not", "slow", "--not", "very-slow"),  # FAST: the rest; nothing added by the files it edited
+            (("--no-marked", "--not", "slow", "--not", "very-slow"),  # FAST: the rest, no marks; nothing added by the files it edited
              {"base": "origin/chain/x", "budget": 300.0, "never": (), "whole": True})])
         self.assertEqual((self.backs, len(self.prs), self.accepted), ([], 1, [7]))
 
@@ -846,7 +846,8 @@ class TestsStepTests(TestCase):
         self.work["fields"]["tests_pick"] = ["fake:b1", "fake:b2"]
         self.suites, self.backs = [], []
         self.step(0, 0)
-        self.assertEqual(self.suites[1], (("--id", "fake:b1", "--id", "fake:b2"), {"budget": 180.0, "whole": True}))
+        self.assertEqual(self.suites[1], (("--no-marked", "--id", "fake:b1", "--id", "fake:b2"),
+                                           {"budget": 180.0, "whole": True}))
         self.assertEqual(self.backs, [])
 
     def test_other_tests_red_go_to_an_arc_task_with_an_arc_unit(self):

@@ -236,7 +236,7 @@ class GateTest(TestCase):
         self.assertNotIn("not trusted", r.stderr)
 
     def test_a_timeout_refuses_and_is_not_run_again(self):
-        p = self.proj(timeout=2)
+        p = self.proj(timeout=10)  # under the agent's 60 s hang, over its start (client, stand CLI) under load
         self.change(p, CODE.replace("return 1;", "return 2;"))
         starts = p.tmp / "hang"
         r = self.open(p, FAKE_HANG=str(starts))

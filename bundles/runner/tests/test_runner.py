@@ -693,7 +693,9 @@ class ClaimRecoveryPrepareTests(RunnerTestCase):
         self.assertEqual([x["task"] for x in self.calls()], [2, 1])
 
     def test_a_task_held_by_a_full_instance_shows_the_instance_and_its_limit(self):
-        self.configure(threads=2, poll_seconds=0.05, wait_seconds=5)
+        # the busy wait has no release time: the runner asks again after wait_seconds, which must outlast the
+        # CLI reads below on a loaded machine (a retry under way is a run, not the wait they read)
+        self.configure(threads=2, poll_seconds=0.05, wait_seconds=60)
         settings = self.p.home / "settings.json"
         doc = json.loads(settings.read_text(encoding="utf-8"))
         doc["agents"]["instances"]["stand"]["max_parallel"] = 1

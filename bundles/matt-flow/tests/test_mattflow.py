@@ -374,6 +374,17 @@ class EndToEnd(TestCase):
         finally:
             store.close()
 
+    def runner_logs(self, tail: int = 3000) -> str:
+        """The runner's client records and finish logs of this project, each's tail: a failed session's cause, which
+        the temporary project takes with it once the test ends."""
+        logs = self.repo / ".git" / "echo" / "data" / "runner" / "logs"
+        parts = []
+        for path in sorted(logs.glob("*.client.jsonl")) + sorted(logs.glob("*.finish.log")):
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                parts.append(f"--- {path.name}\n{text[-tail:]}")
+        return "\n".join(parts)
+
     def ancestor(self, where: Path, ref: str, commit: str) -> bool:
         return subprocess.run(["git", "-C", str(where), "merge-base", "--is-ancestor", commit, ref]).returncode == 0
 
@@ -453,6 +464,8 @@ class MattFlowTests(EndToEnd):
 
         got = self.tasks(range(1, 11))
         statuses = {t: got[t]["status"] for t in got}
+        if statuses != dict.fromkeys(range(1, 11), "done"):
+            log += "\n" + self.runner_logs()  # a session that failed says why
         self.assertEqual(statuses, dict.fromkeys(range(1, 11), "done"), log)
         for tid in (1, 7):  # the incident (2026-12-10): a work and the chain's end are done only after their finish
             events = [e["event"] for e in json.loads(self.run_echo("runner", "log", "--task", str(tid), "--json"))]

@@ -139,6 +139,21 @@ class SlotsTest(TestCase):
     def created_count(self) -> int:
         return sum(e["point"] == "created" for e in self.log())
 
+    def started(self, p, *argv, **env) -> subprocess.Popen:
+        """A slots command running beside the test."""
+        return subprocess.Popen([sys.executable, str(p.root / "_echo" / "client" / "echo.py"), "slots", *argv],
+                                cwd=p.root, env=p.env(**self.env(**env)), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8")
+
+    def wait_for_preparation(self, p, run: subprocess.Popen) -> None:
+        """Until RUN's preparation of slot 1 has begun: its attempt is recorded as one that did not finish."""
+        def began():
+            return self.refusals(p, 1).exists() and "did not finish" in self.refusal(p, 1)["reason"]
+        start = time.monotonic()
+        while not began() and run.poll() is None and time.monotonic() - start < 60:
+            time.sleep(0.05)
+        self.assertTrue(began(), "the preparation never began")
+
     def lock(self, p, n: int):
         state = module("slots.state")
         return state.slot(p.api("slots"), n).locked()
@@ -407,15 +422,8 @@ class SlotsTest(TestCase):
         """init claims a preparation as prepare does: a slot reserved and being prepared is not prepared beside it, so
         a refusal that comes later is never hidden by a ready mark."""
         p = self.proj(slots={"count": 1}, origin=False)
-        env = p.env(**self.env(SLOT_FAIL="created", SLOT_SLOW="3"))
-        run = subprocess.Popen([sys.executable, str(p.root / "_echo" / "client" / "echo.py"), "slots", "reserve", "t1"],
-                               cwd=p.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                               encoding="utf-8")
-        marker = self.holder(p, 1).with_name("1.preparing")
-        began = time.monotonic()
-        while not marker.exists() and run.poll() is None and time.monotonic() - began < 60:
-            time.sleep(0.05)
-        self.assertTrue(marker.exists(), "the reserve never began preparing")
+        run = self.started(p, "reserve", "t1", SLOT_FAIL="created", SLOT_SLOW="3")
+        self.wait_for_preparation(p, run)
         r = self.slots_cmd(p, "init")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("(reserved, skipped)", r.stdout)
@@ -477,6 +485,69 @@ class SlotsTest(TestCase):
         self.assertFalse(self.holder(p, 1).exists())  # never claimed
         self.assertEqual(out(slot_dir, "rev-parse", "HEAD"), head)  # never switched
         self.assertNotIn("reserved", [x["point"] for x in self.log()])
+
+    def test_a_killed_preparation_keeps_nobody_off_the_slot(self):
+        """Its lock goes with its process; its record says it did not finish. reserve waits out that pause, a
+        preparation by hand runs at once."""
+        p = self.proj(slots={"count": 1}, origin=False)
+        self.assertEqual(self.slots_cmd(p, "init", SLOT_FAIL="created").returncode, 1)
+        run = self.started(p, "prepare", "--slot", "1", SLOT_SLOW="120")
+        self.addCleanup(lambda: run.poll() is None and run.kill())
+        self.wait_for_preparation(p, run)
+        self.assertIn("slot 1: free, being prepared", self.slots_cmd(p, "status").stdout)
+        r = self.slots_cmd(p, "prepare", "--slot", "1")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "slot 1: being prepared, skipped"), r.stderr)
+        run.kill()
+        run.communicate(timeout=60)
+        events = self.log()
+
+        self.assertIn("slot 1: free, not prepared (the preparation started at ", self.slots_cmd(p, "status").stdout)
+        self.assertEqual(self.refusal(p, 1)["attempts"], 2)
+        r = self.slots_cmd(p, "reserve", "t1")  # within the pause of the attempt that did not finish
+        self.assertIn("no slot is free now, the task waits: slot 1 is not prepared (the preparation started at ",
+                      r.stderr)
+        self.assertEqual(self.log(), events)
+        r = self.slots_cmd(p, "prepare", "--slot", "1")  # by hand: at once
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "slot 1: prepared"), r.stderr)
+        self.assertFalse(self.refusals(p, 1).exists())
+        self.assertIn("reserved slot 1 for t1", self.slots_cmd(p, "reserve", "t1").stdout)
+
+    def test_a_preparation_by_hand_runs_at_the_dev_base(self):
+        """prepare and init prepare the slot where reserve does, detached at the dev branch: never on the tip a
+        released task left, nor on the older base a refused preparation left."""
+        p = self.proj(slots={"count": 1})
+        self.assertEqual(self.slots_cmd(p, "init").returncode, 0)
+        slot = self.slots / "1"
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1").returncode, 0)
+        self.commit(slot, "deps-of-t1.txt")  # the task's own dependencies, not dev's
+        self.assertEqual(self.slots_cmd(p, "release", cwd=slot).returncode, 0)
+        self.assertTrue((slot / "deps-of-t1.txt").exists())  # its tip stays checked out
+        r = self.slots_cmd(p, "prepare", "--slot", "1", SLOT_HEAD="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log()[-1]["head"], out(p.root, "rev-parse", "origin/main"))
+        self.assertFalse((slot / "deps-of-t1.txt").exists())
+
+        p.git("commit", "-q", "--allow-empty", "-m", "dev moves on")
+        p.git("push", "-q", "origin", "main")
+        self.assertEqual(self.slots_cmd(p, "prepare", "--slot", "1", SLOT_FAIL="created").returncode, 1)
+        r = self.slots_cmd(p, "init", SLOT_HEAD="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log()[-1]["head"], out(p.root, "rev-parse", "main"))
+        self.assertFalse(self.refusals(p, 1).exists())
+
+    def test_a_preparation_by_hand_leaves_uncommitted_changes(self):
+        p = self.proj(slots={"count": 1})
+        self.assertEqual(self.slots_cmd(p, "init").returncode, 0)
+        slot = self.slots / "1"
+        tracked = out(slot, "ls-files").splitlines()[0]
+        (slot / tracked).write_text("changed by hand\n", encoding="utf-8")
+        events = self.log()
+        r = self.slots_cmd(p, "prepare", "--slot", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("slot 1 has uncommitted changes", r.stderr)
+        self.assertEqual(self.log(), events)  # slots:created not asked
+        self.assertEqual((slot / tracked).read_text(encoding="utf-8"), "changed by hand\n")
+        self.assertFalse(self.refusals(p, 1).exists())
 
     def test_the_pause_doubles_up_to_an_hour(self):
         slots = module("slots.slots")

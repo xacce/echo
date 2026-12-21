@@ -28,6 +28,7 @@ branch and reservation on reserve and release; they run where the slots command 
   slots:released  on every release (by hand or after a PR). A refusal is a warning; the slot is freed.
 A handler that starts a process writing the slot passes it the reservation (ECHO_SLOT_EXPECT is set for it).
 """
+import contextlib
 import json
 import os
 import re
@@ -141,8 +142,25 @@ class Slots:
     def ready(self, n: int) -> Path:
         return self.store.path / f"{n}.ready"
 
-    def preparing(self, n: int) -> Path:
-        return self.store.path / f"{n}.preparing"
+    def preparation(self, n: int):
+        """The lock a running preparation of slot n holds: taken under the slot's guard when it is claimed, held by
+        its process until its outcome (ready, or the record) is written. The OS frees it with that process, so a
+        preparation killed midway keeps nobody off the slot; its record says it did not finish, and reserve waits out
+        that pause."""
+        return self.store.lock(key=f"prepare-{n}", wait=0)
+
+    def take_preparation(self, n: int, stack: contextlib.ExitStack) -> bool:
+        """Under the slot's guard: the preparation lock into STACK (held until it closes); False: one runs."""
+        try:
+            stack.enter_context(self.preparation(n))
+        except echo_api.Busy:
+            return False
+        return True
+
+    def being_prepared(self, n: int) -> bool:
+        """Under the slot's guard: a preparation of the slot runs now."""
+        with contextlib.ExitStack() as stack:
+            return not self.take_preparation(n, stack)
 
     def refusals(self, n: int) -> Path:
         return self.store.path / f"{n}.refused.json"
@@ -251,28 +269,38 @@ class Slots:
                 else:
                     os.environ[k] = v
 
+    def clean(self, n: int) -> None:
+        """The free slot without anybody's leftovers (tidy); one with uncommitted changes is refused (Unprepared)."""
+        self.tidy(n)
+        if self.dirty(n):
+            raise Unprepared(f"slot {n} has uncommitted changes")
+
+    def prepare_at(self, n: int, base: str) -> None:
+        """slots:created on the slot's own checkout at BASE (detached, cleaned), never on whatever its last holder
+        left: every preparer's way. The caller holds the slot's preparation (`preparation`) and does not hold its
+        guard."""
+        self.clean(n)
+        self.git("switch", "-q", "--detach", base, cwd=self.path(n))
+        self.tidy(n)
+        self.prepare(n)
+
     def prepare(self, n: int) -> None:
-        """slots:created on the slot as it stands; the `preparing` marker keeps a reserve or a second prepare off the
-        slot while it runs. The attempt is recorded first, under the slot's guard, as one that did not finish: a
-        reserver that reads the record waits out its pause even when this one never comes back. A refusal records
-        its reason; a success clears the record. The marker goes only after the outcome (ready, or the record) is
-        written. The caller owns the slot (its reservation, or the marker `claim_preparation` wrote) and does not
-        hold its guard."""
+        """slots:created on the slot as it stands (prepare_at moves it first). The attempt is recorded first, under
+        the slot's guard, as one that did not finish: a reserver that reads the record waits out its pause even when
+        this one never comes back. A refusal records its reason; a success clears the record."""
         self.ready(n).unlink(missing_ok=True)
-        marker = self.preparing(n)
-        marker.write_text("", encoding="utf-8")
-        try:
-            with self.slot(n).locked():
-                attempts = ((self.refused(n) or {}).get("attempts") or 0) + 1
-                self.record(n, f"the preparation started at {now()} did not finish", attempts)
-            errors = self.veto("created", self.payload(n, self.path(n)))
-            if errors:
-                self.record(n, "\n".join(errors), attempts)
-                raise Unprepared(f"slot {n} is not prepared, slots:created refused:\n" + "\n".join(errors))
-            self.ready(n).write_text("", encoding="utf-8")
-            self.refusals(n).unlink(missing_ok=True)
-        finally:
-            marker.unlink(missing_ok=True)
+        # slots before api 4 marked a preparation with this file, left for good by one killed midway; the lock
+        # (preparation) replaces it
+        (self.store.path / f"{n}.preparing").unlink(missing_ok=True)
+        with self.slot(n).locked():
+            attempts = ((self.refused(n) or {}).get("attempts") or 0) + 1
+            self.record(n, f"the preparation started at {now()} did not finish", attempts)
+        errors = self.veto("created", self.payload(n, self.path(n)))
+        if errors:
+            self.record(n, "\n".join(errors), attempts)
+            raise Unprepared(f"slot {n} is not prepared, slots:created refused:\n" + "\n".join(errors))
+        self.ready(n).write_text("", encoding="utf-8")
+        self.refusals(n).unlink(missing_ok=True)
 
     def unprepared(self, n: int) -> str:
         """What `status` and `reserve` say of an unprepared slot: its last refusal and the next try."""
@@ -299,24 +327,24 @@ def prepare_worktree(api, path: Path) -> None:
 
 # commands' work ------------------------------------------------------------------------------------------------------
 
-def claim_preparation(s: Slots, n: int, again: bool, strict: bool = False) -> str | None:
-    """Claim slot n's preparation by hand (`init`, `prepare`): under its guard, the `preparing` marker, which keeps
-    reserve, borrow and every other preparer off the slot until the outcome is written. None: claimed; else why the
-    slot is left (reserved, being prepared, busy, unreadable; prepared already unless AGAIN). STRICT (one slot named):
-    a reserved or unreadable slot is an error."""
-    slot = s.slot(n)
+def claim_preparation(s: Slots, n: int, again: bool, strict: bool = False) -> contextlib.ExitStack | str:
+    """Claim slot n's preparation by hand (`init`, `prepare`), at once whatever its pause: under its guard, the
+    preparation lock, which keeps reserve, borrow and every other preparer off the slot until it is released. -> the
+    held lock (close it after the preparation), or why the slot is left (reserved, being prepared, busy, unreadable;
+    prepared already unless AGAIN). STRICT (one slot named): a reserved or unreadable slot is an error."""
+    slot, stack = s.slot(n), contextlib.ExitStack()
     try:
         with slot.locked(wait=0):  # a handler writes the slot under its own guard
             if slot.read() is not None:
                 if strict:
                     raise SlotError(f"slot {n} is reserved; prepare it when it is free")
                 return "reserved, skipped"
-            if s.preparing(n).exists():
+            if not s.take_preparation(n, stack):
                 return "being prepared, skipped"
             if not again and s.ready(n).exists():
+                stack.close()
                 return "prepared"
-            s.preparing(n).write_text("", encoding="utf-8")
-            return None
+            return stack
     except state.Unverifiable as e:
         msg = f"{e}; `{CMD} release --slot {n} --force` recovers it"
         if strict:
@@ -324,6 +352,20 @@ def claim_preparation(s: Slots, n: int, again: bool, strict: bool = False) -> st
         return msg
     except echo_api.Busy:
         return "busy, skipped"
+    except BaseException:
+        stack.close()
+        raise
+
+
+def by_hand(s: Slots, n: int, claim: contextlib.ExitStack, base: str, failed: list[str]) -> bool:
+    """A claimed preparation by hand, at the base; a refusal (or uncommitted changes) goes to FAILED."""
+    with claim:
+        try:
+            s.prepare_at(n, base)
+            return True
+        except Unprepared as e:
+            failed.append(str(e))
+            return False
 
 
 def init(s: Slots) -> None:
@@ -331,33 +373,26 @@ def init(s: Slots) -> None:
     failed = []
     for n in range(1, s.count + 1):
         path = s.make(n, base)
-        left = "prepared" if s.ready(n).exists() else claim_preparation(s, n, again=False)
-        if left is None:
-            try:
-                s.prepare(n)
-            except Unprepared as e:
-                failed.append(str(e))
-                continue
-        print(f"slot {n}: {path}" + (f" ({left})" if left and left != "prepared" else ""))
+        claim = "prepared" if s.ready(n).exists() else claim_preparation(s, n, again=False)
+        if not isinstance(claim, str) and not by_hand(s, n, claim, base, failed):
+            continue
+        print(f"slot {n}: {path}" + (f" ({claim})" if isinstance(claim, str) and claim != "prepared" else ""))
     if failed:
         raise SlotError("\n".join(failed))
 
 
 def prepare(s: Slots, only: int | None) -> None:
+    base = branches.base(s.api)
     failed = []
     for n in [only] if only else range(1, s.count + 1):
         if not s.made(n):
             print(f"slot {n}: not created, `init` makes it")
             continue
-        left = claim_preparation(s, n, again=True, strict=bool(only))
-        if left is not None:
-            print(f"slot {n}: {left}")
-            continue
-        try:
-            s.prepare(n)
+        claim = claim_preparation(s, n, again=True, strict=bool(only))
+        if isinstance(claim, str):
+            print(f"slot {n}: {claim}")
+        elif by_hand(s, n, claim, base, failed):
             print(f"slot {n}: prepared")
-        except Unprepared as e:
-            failed.append(str(e))
     if failed:
         raise SlotError("\n".join(failed))
 
@@ -377,7 +412,12 @@ def status(s: Slots) -> None:
                 if note:
                     who += f", {note}"
         if not s.ready(n).exists():
-            if s.preparing(n).exists():
+            try:
+                with s.slot(n).locked(wait=0):
+                    running = s.being_prepared(n)
+            except echo_api.Busy:
+                running = False
+            if running:
                 who += ", being prepared"
             elif s.path(n).exists() or s.refused(n):
                 who += ", " + s.unprepared(n)
@@ -453,30 +493,32 @@ def reserve(s: Slots, task: str, branch: str | None, base_branch: str | None = N
     for n in numbers:
         slot = s.slot(n)
         info = {"id": state.new_id(), "task": task, "branch": branch, "base": base, "time": now()}
+        preparing = contextlib.ExitStack()  # the slot's preparation lock, held while this reserve prepares it
         try:
             with slot.locked(wait=0):  # a busy candidate is skipped, never waited for while a later one is free
-                if s.preparing(n).exists():
+                if not s.take_preparation(n, preparing):
                     held[n] = f"slot {n} is being prepared"
                     continue
                 fresh = not s.made(n) or not s.ready(n).exists()  # prepared first, if its pause is over
                 if fresh and s.paused(n):  # read under the guard the attempt is recorded under: one per pause
+                    preparing.close()
                     paused.add(n)
                     continue
                 if not slot.claim(info):
+                    preparing.close()
                     held[n] = ""  # reserved: the answer names its holder
                     continue
+                if not fresh:
+                    preparing.close()
         except echo_api.Busy:
             held[n] = f"slot {n} is busy"
             continue
         try:  # outside the guard: a handler that writes the slot takes the guard itself with this id
             path = s.make(n, base)
-            s.tidy(n)
-            if s.dirty(n):
-                raise Unprepared(f"slot {n} has uncommitted changes")
             if fresh:  # on its own checkout at the base: a refusal leaves no task branch to undo
-                s.git("switch", "-q", "--detach", base, cwd=path)
-                s.tidy(n)
-                s.prepare(n)
+                s.prepare_at(n, base)
+            else:
+                s.clean(n)
         except echo_api.EchoError as e:
             _rollback(s, slot, info["id"])
             if not isinstance(e, Unprepared):
@@ -486,6 +528,8 @@ def reserve(s: Slots, task: str, branch: str | None, base_branch: str | None = N
             else:
                 unfit[n] = str(e)
             continue
+        finally:
+            preparing.close()
         try:
             if remote:
                 s.git("switch", "-q", "-C", branch, f"origin/{branch}", cwd=path)
@@ -557,7 +601,7 @@ def borrow_reserved(s: Slots, task: str, commit: str, tag: str = WORK_TAG,
         info = {"id": ident, "task": task, "branch": "", "base": commit, "time": now()}
         try:
             with slot.locked(wait=0):  # what the slot is, read under the guard every preparer writes it under
-                if s.preparing(n).exists():
+                if s.being_prepared(n):
                     held[n] = f"slot {n} is being prepared"
                     continue
                 if not s.made(n) or not s.ready(n).exists():  # a borrow prepares nothing (making one may take long)

@@ -238,15 +238,18 @@ class ProjectTests(Tmp):
 
     def test_handlers_of_a_call_point_run_each_alone(self):
         p = self.greeter(contrib={"greeter:greeted": [{"id": "bad", "run": "obs:bad"},
-                                                      {"id": "good", "run": "obs:good"}]})
+                                                      {"id": "good", "run": "obs:good"},
+                                                      {"id": "gone", "run": "obs:gone"}]})
         p.write("_echo/local/src/obs.py", "def bad(api, payload):\n    raise RuntimeError('broken')\n\n"
                                           "def good(api, payload):\n    return len(payload['names'])\n")
         point = p.api("greeter").point("greeter:greeted")
         handlers = point.handlers()
-        self.assertEqual([cid for cid, _ in handlers], ["local:bad", "local:good"])
+        self.assertEqual([cid for cid, _ in handlers], ["local:bad", "local:good", "local:gone"])
         with self.assertRaisesRegex(RuntimeError, "broken"):
             handlers[0][1]({"names": []})
         self.assertEqual(handlers[1][1]({"names": ["a", "b"]}), 2)  # the other one runs on its own
+        with self.assertRaises(AttributeError):  # loaded by handlers(): one that cannot load fails its own run
+            handlers[2][1]({"names": []})
         with self.assertRaisesRegex(EchoError, "is a data point"):
             p.api("greeter").point("greeter:names").handlers()
 

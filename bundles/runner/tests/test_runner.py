@@ -56,8 +56,9 @@ class RunnerTests(RunnerProject, TestCase):
         self.p.git("checkout", "-q", "-b", branch)
         try:
             edit(self.p.root / "_echo/client/echo.pin")
-            self.p.git("add", "-A", "--", "_echo/client/echo.pin")
-            self.p.git("commit", "-q", "-m", f"pin on {branch}")
+            if self.p.git("status", "--porcelain", "--", "_echo/client/echo.pin"):
+                self.p.git("add", "-A", "--", "_echo/client/echo.pin")
+                self.p.git("commit", "-q", "-m", f"pin on {branch}")
         finally:
             self.p.git("checkout", "-q", "main")
 

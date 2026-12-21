@@ -89,8 +89,7 @@ class Supervisor:
             args += (self.began, datetime.now(timezone.utc).isoformat())
         if self.isolated:
             method = "inspect" if code is None else "report"
-            deadline = self.probe_deadline() if code is None else self.call.deadline
-            return hooks.run(self.inst, method, *args, deadline=deadline)["value"]
+            return hooks.run(self.inst, method, *args, deadline=self.probe_deadline())["value"]
         return hooks.inspect(adapter, self.inst, *args)
 
     def probe_deadline(self):

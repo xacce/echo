@@ -26,9 +26,21 @@ LAUNCHER = ("import os,sys,pathlib as p,subprocess as s;"
             "g=lambda d:next((q for q in (d,*d.parents) if (q/'_echo'/'client'/'echo.py').is_file()),None);"
             "f=[x for x in (g(p.Path(d).resolve()) for d in (os.environ.get('CLAUDE_PROJECT_DIR'),os.getcwd()) if d)"
             " if x];f and s.run([sys.executable,str(f[0]/'_echo'/'client'/'echo.py'),'agents','session'],cwd=str(f[0]))")
-HOOK = 'python -c "' + LAUNCHER + '"'  # no $, backslash or inner double quote: sh, cmd and PowerShell pass it as is
 AGENT_FILES = ("CLAUDE.md", "AGENTS.md")
 HOOK_FILES = (".claude/settings.local.json", ".codex/hooks.json")
+
+
+def hook(python: str) -> str:
+    """The SessionStart command: `python` (api.python_launcher()) runs the launcher that finds the project's client.
+    No $, backslash or inner double quote: sh, cmd and PowerShell pass it as is."""
+    return python + ' -c "' + LAUNCHER + '"'
+
+
+def python_launcher(api) -> str:
+    """The Python command of the SessionStart hook: core's `api.python_launcher()`, or the same platform choice
+    when a bundle-only build runs on a pinned core that predates the method."""
+    method = getattr(api, "python_launcher", None)
+    return method() if method else ("python" if sys.platform.startswith("win") else "python3")
 
 
 def context(api, root=None) -> str:
@@ -68,7 +80,7 @@ def session(api, argv) -> int:
 
 def sync(api, payload) -> dict:
     root = api.project.root
-    group = {"matcher": MATCHER, "hooks": [{"type": "command", "command": HOOK}]}
+    group = {"matcher": MATCHER, "hooks": [{"type": "command", "command": hook(python_launcher(api))}]}
     hook_files = [f for f in HOOK_FILES if f.startswith(".claude/") or (root / ".codex").is_dir()]
     files = [{"path": f".claude/skills/{fid.split('/', 1)[1]}", "text": p.read_text(encoding="utf-8")}
              for fid, p in api.point("agents:skills").files()]

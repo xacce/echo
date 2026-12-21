@@ -57,6 +57,7 @@
   "echo:runner/test_runner.SuspendPriorityFinishProblemTests.test_bg_cleanup_kills_the_fake_finish_child_after_its_runner_died",
   "echo:runner/test_runner.SuspendPriorityFinishProblemTests.test_bg_cleanup_kills_the_runner_and_its_fake_finish_child",
   "echo:runner/test_runner.SuspendPriorityFinishProblemTests.test_bg_cleanup_stops_a_finish_that_had_not_logged_its_pid",
+  "echo:runner/test_runner.SuspendPriorityFinishProblemTests.test_bg_cleanup_stops_a_prepare_that_had_not_logged_its_pid",
   "echo:runner/test_runner.SuspendPriorityFinishProblemTests.test_equal_priorities_go_lowest_id_first",
   "echo:runner/test_runner.SuspendPriorityFinishProblemTests.test_finish_cut_by_a_dead_runner_runs_again",
   "echo:runner/test_runner.SuspendPriorityFinishProblemTests.test_finish_runs_in_the_background",

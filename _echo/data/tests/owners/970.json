@@ -20,6 +20,8 @@
   "echo:agents/test_client.Handoffs.test_completed_note_resume_lingers_and_is_stopped_after_grace",
   "echo:agents/test_client.Handoffs.test_custom_adapter_final_event_is_stopped_within_isolation",
   "echo:agents/test_client.Handoffs.test_custom_popen_start_new_session_group_is_stopped_after_leader_exit",
+  "echo:agents/test_client.Handoffs.test_dead_leader_tool_after_note_timeout_is_not_forced_before_it_finishes",
+  "echo:agents/test_client.Handoffs.test_failing_wrapper_with_lingering_child_keeps_failure_status",
   "echo:agents/test_client.Handoffs.test_final_answer_during_reservation_releases_the_grant",
   "echo:agents/test_client.Handoffs.test_note_deadline_earlier_than_grace_still_times_out",
   "echo:agents/test_client.Handoffs.test_note_inspection_is_bounded_by_the_early_note_deadline",

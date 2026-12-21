@@ -1064,10 +1064,10 @@ class ArcTests(TestCase):
         arc_.request(self.api, self.head, ["fake:t1"])
         self.put(n, state="done", ended=arc_.now(), listed=1)
         arc_.rows_file(self.api, n).write_text(json.dumps([{"id": "fake:t1"}]), encoding="utf-8")
-        real = Path.read_text
+        real, held = Path.read_text, arc_.rows_file(self.api, n)
 
         def read_text(path, *a, **kw):
-            if path == arc_.rows_file(self.api, n):
+            if path == held:
                 raise PermissionError(13, "in use", str(path))
             return real(path, *a, **kw)
         with mock.patch.object(Path, "read_text", read_text):
@@ -1080,7 +1080,7 @@ class ArcTests(TestCase):
         """`arc request --json` prints the request as it was under the enqueue lock, also when a take removes it right
         after; `arc rows N` and `arc rows N --drop` of a request taken meanwhile say no such request."""
         cli = module("arc.cli")
-        real = arc_.ask
+        real = cli.arc.ask
 
         def ask(api, *a, **kw):
             got = real(api, *a, **kw)
@@ -1088,7 +1088,7 @@ class ArcTests(TestCase):
             arc_.rows_file(api, got["id"]).write_text("[]", encoding="utf-8")
             arc_.take(api, got["id"])  # another caller took it before the CLI printed
             return got
-        with mock.patch.object(arc_, "ask", ask), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+        with mock.patch.object(cli.arc, "ask", ask), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             cli.request(self.api, ["--commit", self.head, "--list", "--key", "k1", "--json"])
         printed = json.loads(out.getvalue())
         self.assertEqual((printed["id"], printed["key"], printed["state"]), (1, "k1", "queued"))

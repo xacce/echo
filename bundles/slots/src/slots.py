@@ -26,6 +26,8 @@ branch and reservation on reserve and release; they run where the slots command 
   slots:released  on every release (by hand or after a PR). A refusal is a warning; the slot is freed.
 A handler that starts a process writing the slot passes it the reservation (ECHO_SLOT_EXPECT is set for it).
 """
+import hashlib
+import json
 import os
 import re
 import subprocess
@@ -57,6 +59,43 @@ class Unprepared(SlotError):
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _json_get(doc, key: list[str]):
+    for k in key:
+        if not isinstance(doc, dict) or k not in doc:
+            return None
+        doc = doc[k]
+    return doc
+
+
+def _current_fragment(body: str, key: str) -> str | None:
+    """The fragment as core's sync hashes it (spec/points.md): a JSON key value or a marker block."""
+    if key.startswith("["):
+        try:
+            doc = json.loads(body) if body.strip() else {}
+            ks = json.loads(key)
+        except ValueError:
+            return None
+        if not isinstance(ks, list):
+            return None
+        v = _json_get(doc, ks)
+        return None if v is None else json.dumps(v, sort_keys=True)
+    start = body.find(f"<!-- echo:{key} -->")
+    if start < 0:
+        return None
+    end_mark = f"<!-- /echo:{key} -->"
+    end = body.find(end_mark, start)
+    if end < 0:
+        return None
+    end += len(end_mark)
+    if body[end:end + 1] == "\n":
+        end += 1
+    return body[start:end]
 
 
 class Slots:
@@ -135,11 +174,58 @@ class Slots:
         client = self.path(n) / "_echo" / "client" / "echo.py"
         if not client.is_file():
             raise SlotError(f"{at} has no _echo/client/echo.py: echo cannot run in a slot at it")
+        self.reconcile(n)
         r = subprocess.run([sys.executable, str(client), "sync"], cwd=self.path(n), capture_output=True, text=True,
                            encoding="utf-8", env=self.api.env())
         if r.returncode != 0:
             raise SlotError(f"slot {n} at {at}: sync failed: {(r.stderr or r.stdout).strip()}")
         self.settle(n)
+
+    def reconcile(self, n: int) -> None:
+        """A branch switch restored a tracked echo-generated file from its index (the checked-out branch's own
+        old hook): record the restored hashes in the clone's sync registry, so that checkout's sync does not call
+        it changed since echo wrote it. A local edit differs from the index and stays refused by sync."""
+        p = self.path(n)
+        reg_path = Path(self.git("rev-parse", "--absolute-git-dir", cwd=p)) / "echo" / "sync.json"
+        if not reg_path.is_file():
+            return
+        try:
+            registry = json.loads(reg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(registry, dict):
+            return
+        changed = False
+        for rel, rec in registry.items():
+            if not isinstance(rec, dict):
+                continue
+            file = p / rel
+            if not file.is_file() or not self.git("ls-files", "--", rel, cwd=p):
+                continue  # untracked (ignored) generated file: local content is not Git's restoration
+            if self.git("status", "--porcelain", "--untracked-files=no", "--", rel, cwd=p):
+                continue  # a local or staged edit: sync keeps refusing it
+            try:
+                body = file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "whole" in rec:
+                want = _sha(body)
+                if rec.get("whole") != want:
+                    rec["whole"] = want
+                    changed = True
+            elif isinstance(rec.get("fragments"), dict):
+                for key in list(rec["fragments"]):
+                    cur = _current_fragment(body, key)
+                    if cur is None:
+                        continue
+                    want = _sha(cur)
+                    if rec["fragments"].get(key) != want:
+                        rec["fragments"][key] = want
+                        changed = True
+        if changed:
+            tmp = reg_path.with_name(f".sync.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(registry, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+            os.replace(tmp, reg_path)
 
     def tidy(self, n: int) -> None:
         """A free slot carries nobody's work (release refuses uncommitted files without --force, which drops them):
@@ -155,10 +241,9 @@ class Slots:
         Those entries are refreshed (`add` of the same blob stages nothing), so the slot handed out is clean; a file
         whose blob differs stays a change."""
         p = self.path(n)
-        for line in self.git("status", "--porcelain", "--untracked-files=no", cwd=p).splitlines():
-            if line[:2] != " M":
+        for rel in self.git("diff-files", "--name-only", "-z", cwd=p).split("\0"):
+            if not rel or not (p / rel).is_file():
                 continue
-            rel = line[3:].strip('"')
             if self.git("hash-object", "--", rel, cwd=p) == self.git("rev-parse", f":{rel}", cwd=p, check=False):
                 self.git("add", "--", rel, cwd=p)
 

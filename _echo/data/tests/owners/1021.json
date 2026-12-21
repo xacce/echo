@@ -35,6 +35,7 @@
   "echo:core/test_core.SetTests.test_a_contract_too_old_for_a_dependent_is_refused",
   "echo:core/test_core.SetTests.test_contributing_without_requiring_the_owner_is_refused",
   "echo:core/test_core.SetTests.test_order_follows_requires_then_after_before_then_id",
+  "echo:core/test_core.StandInTests.test_a_stand_in_script_gets_the_local_api_and_can_dispatch_in_process",
   "echo:core/test_core.SyncTests.test_sync_takes_a_file_that_holds_its_text_already",
   "echo:core/test_core.SyncTests.test_sync_takes_no_foreign_json_key_and_excludes_only_untracked_files",
   "echo:core/test_core.SyncTests.test_sync_writes_owned_files_and_fragments_and_refuses_a_changed_one"

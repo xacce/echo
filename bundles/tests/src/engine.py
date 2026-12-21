@@ -1296,12 +1296,11 @@ class Run:
                     got = {}
         if got.pop(ORDERED_KEY, None) is not True:
             self.unordered.add(adapter)
-        walls = {}
+        raw_walls = {}
         for g, w in (got.pop(GROUPS_KEY, None) or {}).items():
             if isinstance(w, dict) and isinstance(w.get("seconds"), (int, float)):
                 setup = float(w["setup"]) if isinstance(w.get("setup"), (int, float)) else None
-                walls[f"{adapter}:{g}"] = {"seconds": float(w["seconds"]), "setup": setup,
-                                           **({"setups": [setup]} if setup is not None else {})}
+                raw_walls[f"{adapter}:{g}"] = {"wall": float(w["seconds"]), "setup": setup}
         out = {}
         for t in tests:
             r = got.get(t.local_id)
@@ -1320,6 +1319,15 @@ class Run:
                 out[t.id] = res
                 continue
             out[t.id] = self.judge(t, r)
+        walls = {}
+        for gid, w in raw_walls.items():
+            test_seconds = sum(float(out[t.id]["seconds"]) for t in tests
+                               if t.group_id == gid and isinstance(out.get(t.id, {}).get("seconds"), (int, float))
+                               and not isinstance(out[t.id]["seconds"], bool))
+            call = {"wall": w["wall"], "tests": round(test_seconds, 3), "setup": w["setup"]}
+            walls[gid] = {"seconds": w["wall"], "setup": w["setup"],
+                          **({"setups": [w["setup"]]} if w["setup"] is not None else {}),
+                          "calls": [call]}
         return out, walls
 
     def judge(self, t: Test, r: dict) -> dict:
@@ -1432,17 +1440,31 @@ def give_back(folders: list[Path]) -> None:
             print(f"tests: slot {f.name} not given back: {e}", file=sys.stderr)
 
 
+def call_entries(w: dict) -> list[dict]:
+    """The per-call records of a group's wall entry: the adapter's calls (or one record made from the entry)."""
+    calls = w.get("calls")
+    if isinstance(calls, list) and calls:
+        return [dict(c) for c in calls if isinstance(c, dict)]
+    return [{"wall": w.get("seconds"), "tests": w.get("tests"), "setup": w.get("setup")}]
+
+
 def add_walls(into: dict[str, dict], more: dict[str, dict]) -> None:
     """A group run in several calls (an exclusive test or another bound is a call of its own) costs the sum of them;
-    setups keeps each call's setup so the cost of one call is not lost."""
+    setups and calls keep each call's setup and wall/test times so a missing setup can be estimated per call."""
     for g, w in more.items():
         old = into.get(g)
         if old is None:
             into[g] = dict(w)
+            if not isinstance(into[g].get("calls"), list) or not into[g].get("calls"):
+                into[g]["calls"] = call_entries(w)
             if w.get("setup") is not None and "setups" not in into[g]:
                 into[g]["setups"] = [w["setup"]]
             continue
+        if not isinstance(old.get("calls"), list) or not old.get("calls"):
+            old["calls"] = call_entries({"seconds": old.get("seconds"), "tests": old.get("tests"),
+                                         "setup": old.get("setup")})
         old["seconds"] += w["seconds"]
+        old["calls"].extend(call_entries(w))
         if w.get("setup") is not None:
             old_setup = old.get("setup")
             old["setup"] = w["setup"] + (old_setup or 0.0)
@@ -1495,15 +1517,17 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
     return results, walls
 
 
-def pick(pool: list[Test], actual: dict[str, float], cost, prep, left: float, rng: random.Random) -> list[Test]:
+def pick(pool: list[Test], actual: dict[str, float], cost, prep, left: float, rng: random.Random,
+         bound=None) -> list[Test]:
     """The filler's tests, in the order picked: the lowest actuality first (ties in random order), then other tests of
     its group, lowest first, while they fit in FILL_GROUP of the time left; the rest of that group is passed over;
     then the next lowest test outside it, and so on while the time lasts. cost(test): its time; prep(test): its
-    group's preparation, counted on the first test picked of a group. Fewer than FILL_MIN picked: the next pick is
-    taken whether it fits or not (the window grows for it); group mates over the cap make up the minimum only when no
-    other test is left."""
+    group's preparation, counted for each call picked (a distinct bound of the group has its own call). Fewer than
+    FILL_MIN picked: the next pick is taken whether it fits or not (the window grows for it); group mates over the
+    cap make up the minimum only when no other test is left."""
+    resolve = bound or (lambda t: None)
     order = sorted(pool, key=lambda t: (actual.get(t.id, 0.0), rng.random()))
-    picked, seen = [], set()
+    picked, seen, calls = [], set(), set()
     for first in order:
         if first.id in seen:
             continue
@@ -1512,16 +1536,20 @@ def pick(pool: list[Test], actual: dict[str, float], cost, prep, left: float, rn
         if need > left and len(picked) >= FILL_MIN:
             continue
         picked.append(first)
+        calls.add((first.group_id, resolve(first)))
         left -= need
         room = FILL_GROUP * max(left, 0.0)
         for t in order:
             if t.group_id != first.group_id or t.id in seen:
                 continue
             seen.add(t.id)
-            if cost(t) <= room:
+            key = (t.group_id, resolve(t))
+            extra = prep(t) if key not in calls else 0.0
+            if cost(t) + extra <= room:
                 picked.append(t)
-                room -= cost(t)
-                left -= cost(t)
+                calls.add(key)
+                room -= cost(t) + extra
+                left -= cost(t) + extra
     taken = {t.id for t in picked}
     picked += [t for t in order if t.id not in taken][:max(0, FILL_MIN - len(picked))]
     return picked
@@ -1542,14 +1570,22 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | 
     test to fill with)."""
     dev = dev_branch()
     cost = lambda t: estimate(t, runs, run.limits)  # noqa: E731
+    bound = getattr(run, "bound", None)
+    if bound is None:
+        timeouts, default = settings().get("test_timeouts") or {}, hard_timeout()
+
+        def bound(t: Test) -> float:
+            own = match_timeout(t.id, timeouts)
+            return default if own is None else own
+    prep = lambda t: per_call_setup(runs.by_group.get(t.group_id))  # noqa: E731
     if run.clock is not None:  # the report after the selected tests is the run's time too, as is the pick below
         run.clock.tick()
     left = run.left() or 0.0
-    picked = pick(pool, runs.actuality.of(dev), cost, lambda t: overhead(t, runs), left, rng)
+    picked = pick(pool, runs.actuality.of(dev), cost, prep, left, rng, bound)
     if not picked:
         print(f"{FILLER}{runs.head}: no test to fill with")
         return None
-    need = sum(map(cost, picked)) + sum(overhead(g[0], runs) for g in by_group(picked))
+    need = sum(map(cost, picked)) + sum(prep(g[0]) * group_calls(g, bound) for g in by_group(picked))
     if run.clock is not None:
         run.clock.tick()
         left = run.left() or 0.0
@@ -1580,11 +1616,14 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | 
 
 def confirmed(first: dict, again: dict | None, ordered: bool) -> dict:
     """A filler test's result in the shuffled window (failed or too-slow) and its run alone (None: the window had
-    ended) -> the result to keep. The run alone counts. A too-slow nothing confirmed alone is dropped like a killed
-    test (a moment of load is no finding); a failure stays a failure, with no verdict on the order. Failed and then
-    passed alone: order-dependent when the adapter kept the shuffled order, else flaky."""
-    if again is None or again["result"] == TIMEOUT:
+    ended, or the run's budget killed it) -> the result to keep. The run alone counts; a solo run stopped at its own
+    bound is kept with that result and its bound. A too-slow nothing confirmed alone is dropped like a killed test (a
+    moment of load is no finding); a failure stays a failure, with no verdict on the order. Failed and then passed
+    alone: order-dependent when the adapter kept the shuffled order, else flaky."""
+    if again is None or (again["result"] == TIMEOUT and not again.get("hard")):
         return {"result": TIMEOUT, "unconfirmed": TOO_SLOW} if first["result"] == TOO_SLOW else first
+    if again["result"] == TIMEOUT:  # the run alone hit its own bound: it counts, with its bound
+        return {**again, "shuffled": first["result"]}
     verdict = {"order_dependent" if ordered else "flaky": True} if first["result"] == "failed" and again[
         "result"] in OK else {}
     return {**again, "shuffled": first["result"], **verdict}
@@ -1634,10 +1673,32 @@ def group_costs(results: dict[str, dict], tests: list[Test], walls: dict[str, di
         rs = [results.get(t.id) or {} for t in ts]
         if not ts or any(r.get("result") not in OK or not isinstance(r.get("seconds"), (int, float)) for r in rs):
             continue
-        cost = {"group": g, "wall": round(w["seconds"], 3), "tests": round(sum(r["seconds"] for r in rs), 3),
-                "count": len(ts), "setup": None if w["setup"] is None else round(w["setup"], 3)}
-        if isinstance(w.get("setups"), list) and w["setups"]:
-            cost["setups"] = [round(float(x), 3) for x in w["setups"] if isinstance(x, (int, float))]
+        wall_seconds, tests_seconds = float(w["seconds"]), sum(r["seconds"] for r in rs)
+        cost = {"group": g, "wall": round(wall_seconds, 3), "tests": round(tests_seconds, 3),
+                "count": len(ts), "setup": None if w.get("setup") is None else round(w["setup"], 3)}
+        calls = w.get("calls")
+        per_call = []
+        if isinstance(calls, list) and calls:
+            n = len(calls)
+            avg_tests, avg_wall = tests_seconds / n, wall_seconds / n
+            for c in calls:
+                if not isinstance(c, dict):
+                    continue
+                setup = c.get("setup")
+                if isinstance(setup, (int, float)) and not isinstance(setup, bool):
+                    per_call.append(float(setup))
+                    continue
+                wall = c.get("wall")
+                if not isinstance(wall, (int, float)) or isinstance(wall, bool):
+                    wall = avg_wall
+                call_tests = c.get("tests")
+                if not isinstance(call_tests, (int, float)) or isinstance(call_tests, bool):
+                    call_tests = avg_tests
+                per_call.append(max(0.0, float(wall) - float(call_tests)))  # a missing setup: wall beyond tests
+        elif isinstance(w.get("setups"), list):
+            per_call = [float(x) for x in w["setups"] if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        if per_call:
+            cost["setups"] = [round(x, 3) for x in per_call]
         costs.append(cost)
     return costs
 

@@ -200,6 +200,15 @@ class ArcTests(TestCase):
         with self.assertRaisesRegex(arc_.ArcError, "wrote no report"):
             arc_.explicit_results(["fake:t1"], 1, "tests: broke", self.p.tmp / "missing.json")
 
+    def test_explicit_results_carry_applied_timeout_bounds(self):
+        report = self.p.tmp / "report.json"
+        report.write_text(json.dumps({"fake:t1": {"result": "timeout", "bound": 2},
+                                      "fake:t2": {"result": "timeout"}}), encoding="utf-8")
+        bounds = {}
+        got = arc_.explicit_results(["fake:t1", "fake:t2"], 1, "", report, bounds)
+        self.assertEqual(got, {"fake:t1": "timeout", "fake:t2": "timeout"})
+        self.assertEqual(bounds, {"fake:t1": 2.0})
+
     def test_an_explicit_request_with_a_hanging_adapter_times_out_bounded(self):
         self.init_slots()
         arc_.request(self.api, self.head, ["fake:t1"], explicit=True)

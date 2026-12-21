@@ -229,6 +229,7 @@ import json
 import math
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -1731,14 +1732,16 @@ def arc_result(data: dict) -> str:
     check = check_of(old, work)
     cwd = Path(work["fields"]["slot"])
     owners = {t: int(o) for t, o in (given.get("owners") or {}).items()}
-    bounds = given.get("bounds") or {}
+    work_bounds = given.get("bounds") or {}
 
-    def with_bounds(bad: dict) -> dict:
-        return {t: Bad(r, bounds.get(t)) if r == "timeout" and isinstance(bounds.get(t), (int, float)) else r
-                for t, r in bad.items()}
-    now, mine = with_bounds(given.get("bad") or {}), with_bounds(given.get("mine") or {})
+    def with_bounds(bad: dict, bounds: dict) -> dict:
+        return {t: Bad(r, bounds.get(t)) if r == "timeout" and isinstance(bounds.get(t), (int, float))
+                and not isinstance(bounds.get(t), bool) else r for t, r in bad.items()}
+    now = with_bounds(given.get("bad") or {}, work_bounds)
+    mine = with_bounds(given.get("mine") or {}, work_bounds)
     error = req.get("error")
-    res = {} if error else req.get("results") or {}
+    raw_res = {} if error else req.get("results") or {}
+    res = with_bounds(raw_res, req.get("bounds") or {})
     start = req["commit"]
     marked = marked_at(cwd, start)
     judged = {t: verdict(res.get(t), t in marked) for t in req["tests"]}
@@ -2122,13 +2125,31 @@ def filler_found(out: str) -> tuple[str, list[str]] | None:
     return commit, lines
 
 
+def filler_test_id(kind: str, rest: str) -> str:
+    """The full id of a filler line's `KIND: ID (...)` rest: strips only the line's own suffix, keeping spaces and
+    parentheses in the test id (as `py:case one (its bound 2 s)`)."""
+    suffix = {"order-dependent": " (failed in the shuffled order, passed alone)",
+              "flaky": " (failed with the others, passed alone; its runner ignores the order)"}.get(kind)
+    if suffix and rest.endswith(suffix):
+        return rest[:-len(suffix)]
+    if kind == "too-slow":
+        i = rest.rfind(" (")
+        if i > 0:
+            return rest[:i]
+    if kind == "timeout":
+        i = rest.rfind(" (its bound ")
+        if i > 0 and rest.endswith(")"):
+            return rest[:i]
+    return rest
+
+
 def filler_task(end: dict, commit: str, line: str) -> str:
     """A draft task for the filler's line `KIND: ID (...)` of a chain's hand-in (labelled with the chain: a label only,
     it is no dependency of the chain, nothing waits for it) or of a tests refresh (`end` has no chain). One task per
     test and kind: when one that is not gone (GONE: done, dropped, closed) has the title, this run's line and commit
     go into its section `seen again`. What was done, a line for the section `filler`."""
     kind, _, rest = line.partition(": ")
-    test = rest.split(" ", 1)[0]
+    test = filler_test_id(kind, rest)
     title = FILLER_TITLES.get(kind, "fix test {}").format(test)
     chain = end["fields"].get("chain")
     source = f"{chain}'s hand-in" if chain else "the tests refresh"
@@ -2142,7 +2163,7 @@ def filler_task(end: dict, commit: str, line: str) -> str:
             return f"{line}: task #{sid} is already there (this commit added to it)"
         body = (f"The filler of {source} (task #{end['id']}) ran test {test} at commit {commit}: {line}. Find "
                 "out whether the code or the test is wrong and fix that cause; never loosen or skip a test, never tag "
-                f"a speed. Run it: `{CLIENT} {tests_unit()} run --id {test}`.")
+                f"a speed. Run it: `{CLIENT} {tests_unit()} run --id {shlex.quote(test)}`.")
         # `tests`: as tests.py's "make test ID faster" drafts; `tasks list --label tests` lists every test to fix
         labels = (*(("--label", f"chain:{chain.split('/', 1)[1]}") if chain else ()), "--label", "tests")
         made = tasks("add", title, "--model-tag", TEST_MAINTENANCE_MODEL_TAG, *labels, "--body", body)

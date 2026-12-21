@@ -1,6 +1,8 @@
 """Per-test hang bounds (setting test_timeouts): matching, splitting adapter calls by bound, list, reporting and
 auto-budget sizing."""
+import io
 import json
+import random
 import tempfile
 import time
 import types
@@ -180,3 +182,62 @@ class TimeoutKillTests(unittest.TestCase):
         self.assertEqual(engine.filler_lines("c0ffee", ["fake:a"], results), [
             "filler at c0ffee: 1 ran, 1 to fix (never red)",
             "  timeout: fake:a (its bound 2 s)"])
+
+    def test_group_costs_estimates_missing_setup_per_call_from_wall_and_test_times(self):
+        tests = [engine.Test(f"fake:{tid}", "fake", "f", frozenset(), engine.Speed("fast", 0.1, 5), "G")
+                 for tid in "abc"]
+        walls = {}
+        for _ in range(3):
+            engine.add_walls(walls, {"fake:G": {
+                "seconds": 41.0, "setup": None,
+                "calls": [{"wall": 41.0, "tests": 1.0, "setup": None}]}})
+        results = {t.id: {"result": "passed", "seconds": 1.0} for t in tests}
+        (cost,) = engine.group_costs(results, tests, walls)
+        self.assertEqual((cost["wall"], cost["tests"], cost["setup"], cost["setups"]),
+                         (123.0, 3.0, None, [40.0, 40.0, 40.0]))
+        cfg = {"test_deep_performance": False, "test_timeout": 300,
+               "test_timeouts": {"fake:a": 2, "fake:b": 3, "fake:c": 4}}
+        runs = types.SimpleNamespace(by_group={"fake:G": cost})
+        with mock.patch.object(engine, "settings", lambda: cfg):
+            self.assertEqual(engine.sized(tests, runs, engine.LIMITS), 189.0)  # not 9 + 3x120 + 60
+
+    def test_pick_charges_setup_for_each_distinct_bound_call_of_a_group(self):
+        tests = [engine.Test("fake:a", "fake", "f", frozenset(), engine.Speed("fast", 0.1, 5), "G"),
+                 engine.Test("fake:b", "fake", "f", frozenset(), engine.Speed("fast", 0.1, 5), "G"),
+                 *[engine.Test(f"fake:{tid}", "fake", "f", frozenset(), engine.Speed("fast", 0.1, 5))
+                   for tid in "xyz"]]
+        bounds = {"fake:a": 2, "fake:b": 3, "fake:x": 1, "fake:y": 1, "fake:z": 1}
+        prep = lambda t: 2.0 if t.group == "G" else 0.0  # noqa: E731
+        actual = {"fake:a": 0.1, "fake:b": 0.15, "fake:x": 0.2, "fake:y": 0.3, "fake:z": 0.4}
+        got = engine.pick(tests, actual, lambda t: 1.0, prep, 6.0, random.Random(0), lambda t: bounds[t.id])
+        self.assertNotIn("fake:b", [t.id for t in got])  # its own bound needs another 2s setup
+        self.assertEqual([t.id for t in got], ["fake:a", "fake:x", "fake:y", "fake:z"])
+
+    def test_fill_window_charges_setup_for_each_bound_call_of_the_picked_group(self):
+        tests = [engine.Test(f"fake:{tid}", "fake", "f", frozenset(), engine.Speed("fast", 0.1, 5), "G")
+                 for tid in "abc"]
+        runs = types.SimpleNamespace(
+            by_group={"fake:G": {"group": "fake:G", "wall": 123.0, "tests": 3.0, "count": 3,
+                                 "setup": 40.0, "setups": [40.0]}},
+            by_test={t.id: [{"seconds": 1.0}] for t in tests}, head="h",
+            actuality=types.SimpleNamespace(of=lambda branch: {}))
+        run = engine.Run(None, dict(engine.LIMITS), timeout=300.0, timeouts={"fake:a": 2, "fake:b": 3, "fake:c": 4})
+        seen = {}
+
+        def execute(picked, r, window, clean):
+            seen["window"] = window
+            return {t.id: {"result": "passed", "seconds": 1.0} for t in picked}, {}
+        with mock.patch.multiple(engine, dev_branch=lambda: "main", pick=lambda *a: tests, execute=execute,
+                                 keep_run=lambda *a: None, filler_lines=lambda *a: []), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            engine.fill([], runs, run, random.Random(0))
+        self.assertEqual(seen["window"].budget, 123.0)  # 3x1s tests + 3 calls x 40s setup, not 43s
+
+    def test_confirmed_keeps_a_solo_hard_timeout_with_its_bound(self):
+        hard = {"result": "timeout", "hard": True, "bound": 2.0}
+        self.assertEqual(engine.confirmed({"result": "failed", "seconds": 1.0}, hard, True),
+                         {**hard, "shuffled": "failed"})
+        too_slow = {"result": "too-slow", "seconds": 9.0, "limit": 5.0, "multiplier": 1.0}
+        self.assertEqual(engine.confirmed(too_slow, hard, True), {**hard, "shuffled": "too-slow"})
+        self.assertEqual(engine.confirmed(too_slow, {"result": "timeout"}, True),
+                         {"result": "timeout", "unconfirmed": "too-slow"})

@@ -1855,7 +1855,7 @@ class ArcStepTests(TestCase):
         self.assertNotIn("explicit=true", next(c for c in self.calls if c[0] == "spawn"))
 
     def result(self, owners=None, bad=None, mine=None, error=None, over=None, out="the run's tail",
-               **results) -> str:
+               bounds=None, work_bounds=None, **results) -> str:
         data = {"work": 7, "tests_task": 8, "out": out}
         if owners is not None:
             data.update(owners=owners, bad=bad or {})
@@ -1863,8 +1863,11 @@ class ArcStepTests(TestCase):
             data["mine"] = mine
         if over is not None:
             data["over"] = over
+        if work_bounds is not None:
+            data["bounds"] = work_bounds
         arc = {"id": 30, "fields": {"data": data}}
-        req = {"commit": "c1ea2c0mmit", "tests": list(results), "results": {} if error else results, "error": error}
+        req = {"commit": "c1ea2c0mmit", "tests": list(results), "results": {} if error else results, "error": error,
+               **({"bounds": bounds} if bounds is not None else {})}
         return self.flow.arc_result({"task": arc, "request": req})
 
     def test_passed_before_the_change_goes_back_to_the_work_failed_before_is_perma_red(self):
@@ -1919,6 +1922,15 @@ class ArcStepTests(TestCase):
         self.assertNotIn(("move", "7", "repeat"), self.calls)
         (finding,) = [c for c in self.calls if c[:2] == ("finding", "7")]
         self.assertIn("Test fake:s1 of #73 is red on the branch of #7 (timed out at test_timeout 300s)", finding[2])
+
+    def test_a_timeout_at_its_own_bound_at_the_start_commit_names_that_bound(self):
+        self.flow.hang_bound = lambda: 300.0
+        said = self.result(owners={"fake:s1": 73}, bad={"fake:s1": "timeout"},
+                           bounds={"fake:s1": 2}, work_bounds={"fake:s1": 2}, **{"fake:s1": "timeout"})
+        self.assertEqual(self.echoes, [])
+        (finding,) = [c for c in self.calls if c[:2] == ("finding", "7")]
+        self.assertIn("Test fake:s1 of #73 is red on the branch of #7 (timed out at its bound 2s)", finding[2])
+        self.assertNotIn("test_timeout 300s", finding[2])
         spawn = next(c for c in self.calls if c[0] == "spawn")
         fields = dict(spawn[i + 1].split("=", 1) for i, x in enumerate(spawn) if x == "--field")
         self.assertEqual(json.loads(fields["chain_red"]), {"commit": "c1ea2c0mmit", "tests": {"fake:s1": 73}})
@@ -3958,6 +3970,16 @@ class TestsRefreshTests(TestCase):
         args = self.filler_run()[0]
         self.assertEqual((args[args.index("--base") + 1], args[args.index("--budget") + 1]),
                          ("origin/develop", "90"))
+
+    def test_a_filler_timeout_line_keeps_the_full_test_id_with_spaces_and_quotes_it(self):
+        self.answers = [(0, "filler at abc123: 1 ran, 1 to fix (never red)\n"
+                          "  timeout: py:case one (its bound 2 s)\n")]
+        self.refresh.run_refresh(12)
+        (add,) = self.adds()
+        self.assertEqual(add[1], "fix test py:case one")
+        body = add[add.index("--body") + 1]
+        self.assertIn("ran test py:case one at commit abc123", body)
+        self.assertIn("run --id 'py:case one'", body)
 
     def test_each_failure_becomes_a_draft_fix_task_with_no_chain(self):
         self.answers = [(0, self.FILLER)]

@@ -277,6 +277,25 @@ class Calls(TestCase):
             self.assertEqual(client.call(self.config, api=api)["outcome"], "done")
         self.assertEqual((self.p.root / "one.poll").read_text().splitlines(), ["poll", "poll"])
 
+    def test_client_result_carries_short_why_for_busy_limit_and_unmatched_tags(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(minute=5, second=0, microsecond=0)
+        limited_api = self.configure({"one": self.instance("one", limits={"resets_at": reset.isoformat()})})
+        limited = client.call(self.config, api=limited_api)
+        self.assertEqual((limited["outcome"], limited["free_at"], limited["why"]),
+                         ("no_candidate", reset.isoformat(), f"limit until {reset.strftime('%H:%M')}"))
+        api = self.configure({"matt-flow": self.instance("matt-flow", 1)})
+        job = client.normalize(self.config, self.p.root)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "holder")
+            self.assertEqual(answer["chosen"], ["matt-flow", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            busy = client.call(self.config, api=api)
+            self.assertEqual((busy["outcome"], busy["free_at"], busy["why"]),
+                             ("no_candidate", None, "busy: matt-flow 1/1 (max_parallel)"))
+        unmatched = client.call(dict(self.config, agent_tags=["matt-flow"]), api=api)
+        self.assertEqual((unmatched["outcome"], unmatched["free_at"], unmatched["why"]),
+                         ("no_candidate", None, "no instance has tags matt-flow"))
+
     def test_health_threshold_reservation_and_first_release(self):
         future = datetime.now(timezone.utc) + timedelta(hours=2)
         first = (future - timedelta(hours=1)).isoformat()

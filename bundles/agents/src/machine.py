@@ -29,9 +29,10 @@ def same_call(item, info):
 
 class Rejected(ValueError):
     """A fixed diagnostic safe for the shared journal."""
-    def __init__(self, reason, free_at=None):
+    def __init__(self, reason, free_at=None, why=None):
         super().__init__(reason)
         self.free_at = free_at
+        self.why = why
 
 
 def same_file(a, b):
@@ -531,7 +532,9 @@ class Machine:
             return {"chosen": None, "free_at": None}
         candidates = list(self.candidates(state, request, registry, problems))
         token = request.get("reservation")
-        options, rows, free = selection.choose(candidates, state, info, when, token, request["filters"])
+        unmatched = registry.unmatched(request["filters"]) if not candidates else None
+        options, rows, free, why = selection.choose(candidates, state, info, when, token, request["filters"],
+                                                    unmatched)
         if token:
             options = [pair for pair in options if state["reservations"].get(pair[0], {}).get("token") == token]
         chosen = options[0] if options else None
@@ -546,10 +549,10 @@ class Machine:
         if request.get("deadline") is not None and time.monotonic() >= request["deadline"]:
             return {"error": "call deadline exceeded"}
         if token and request.get("checking"):
-            self.record(state, "recipient_checked", **info, chosen=chosen, candidates=rows)
+            self.record(state, "recipient_checked", **info, chosen=chosen, candidates=rows, why=None if chosen else why)
             if chosen:
                 return {"chosen": list(chosen)}
-            return {"error": "reservation expired or target unavailable", "free_at": free}
+            return {"error": "reservation expired or target unavailable", "free_at": free, "why": why}
         if chosen and not reserve:
             self.check_log(log)
             if any(same_file(log, a.get("log")) or same_file(log, a.get("prompt_file"))
@@ -566,11 +569,12 @@ class Machine:
         if reserve and any(selection.owns(r, info) for r in state["reservations"].values()):
             reason = "session already has a reservation"
         self.record(state, "selection", **info, broker=broker, candidates=rows, chosen=None if reason else chosen,
-                   free_at=None if chosen else free, reason=reason)
+                   free_at=None if chosen else free, reason=reason, why=None if chosen else why)
         if reason:
-            return {"error": reason, "free_at": free}
+            return {"error": reason, "free_at": free, "why": why}
         answer = {"chosen": list(chosen) if chosen else None, "free_at": None if chosen else free}
         if not chosen:
+            answer["why"] = why
             if request.get("resume") and not reserve:
                 answer.update(redirect=key, generation=request["resume"], session=info["session"], call=info["call"])
                 # Only the store owner knows the account for a limits-only adapter.
@@ -653,8 +657,8 @@ class Machine:
                 self.record(state, "stale_exit", **info, instance=name, reason="account changed")
         free = None
         if kind == "limit":
-            options, _, free = selection.choose((selection.Candidate(**r) for r in active["policy"]),
-                                                state, info, when)
+            options, _, free, _ = selection.choose((selection.Candidate(**r) for r in active["policy"]),
+                                                   state, info, when)
             if options:
                 free = when.isoformat()
         self.record(state, "classification", **info, instance=name, kind=kind,

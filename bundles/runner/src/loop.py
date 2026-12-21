@@ -557,12 +557,14 @@ class Runner:
         self.event("started", tid, rid, **filters, session=session)
         return True
 
-    def defer(self, tid: int, state: str, until: str | None, message: str) -> None:
+    def defer(self, tid: int, state: str, until: str | None, message: str, why: str | None = None) -> None:
         if until:
             self.deadlines[tid] = datetime.fromisoformat(until.replace("Z", "+00:00")).timestamp()
         else:
             self.deadlines[tid] = time.time() + self.cfg["wait_seconds"]
-        self.wait(tid, state + (f" until {until}" if until else " (release time unknown)"), state=state, free_at=until)
+        timing = f"until {until}" if until else "(release time unknown)"
+        text = f"{state}: {why} {timing}" if why else f"{state} {timing}"
+        self.wait(tid, text, state=state, free_at=until, **({"reason": why} if why else {}))
         self.pending.append((tid, message))
 
     def resting(self, tid: int) -> bool:
@@ -784,9 +786,11 @@ class Runner:
                 request = self.runs.request(run)
                 message = MESSAGES["limited"] if outcome == "limited_wait" else request.get("message", "")
                 until = result.get("free_at")
+                why = result.get("why")
+                why = why.strip() if isinstance(why, str) and why.strip() else None
                 self.runs.end_wait(rid, outcome, code, until, message, **cols)
-                self.event(outcome, tid, rid, free_at=until)
-                self.restore_wait(self.runs.run(rid), prepared)
+                self.event(outcome, tid, rid, free_at=until, **({"why": why} if why else {}))
+                self.restore_wait(self.runs.run(rid), prepared, why)
                 return
             reason = result.get("reason") or result.get("error")
             if reason == "network" and not exhausted and self.retries.get(tid, 0) < self.cfg["network_retries"]:
@@ -813,7 +817,7 @@ class Runner:
             self.runs.end_run(rid, "ended", code, **cols)
             self.start_finish(task, rid, code)
 
-    def restore_wait(self, run: dict, prepared: dict | None = None) -> None:
+    def restore_wait(self, run: dict, prepared: dict | None = None, why: str | None = None) -> None:
         tid = run["task"]
         wait = self.runs.wait_info(run)
         request = self.runs.request(run)
@@ -826,7 +830,11 @@ class Runner:
                 prepared = dict(request["prepared"], input=text)
         if prepared is not None:
             self.prepared[tid] = prepared
-        self.defer(tid, run["state"], wait.free_at, wait.message)
+        if why is None and run["state"] in CLIENT_WAITS:
+            saved = read_client(self.logs / f"{run['id']}.client.jsonl")
+            why = saved.get("why")
+            why = why.strip() if isinstance(why, str) and why.strip() else None
+        self.defer(tid, run["state"], wait.free_at, wait.message, why)
 
     # --- finish: in the background, the loop goes on ---
 
@@ -1070,10 +1078,32 @@ class Runner:
         return 0
 
 
+def waiting_reasons(runs: Runs, r, limits: dict[str, str]) -> dict[str, str]:
+    """Short why of each current client wait, from this runner's own waiting events."""
+    if not r or r["pid"] is None or not runs.alive():
+        return {}
+    out = {}
+    for tid, (event, data) in runs.latest_events(None, r["events"]).items():
+        if event != "waiting":
+            continue
+        try:
+            details = json.loads(data)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        why = details.get("reason")
+        if not isinstance(why, str) or not why.strip():
+            continue
+        if details.get("free_at") and str(tid) not in limits:
+            continue
+        out[str(tid)] = why.strip().splitlines()[0]
+    return out
+
+
 def status(store: Store) -> dict:
     """The runner as `status --json` gives it (Studio reads it)."""
     runs = Runs(store)
     r = runs.row()
+    limits = runs.waits()
     out = []
     for run in runs.open_runs():
         t = store.get(run["task"])
@@ -1093,6 +1123,7 @@ def status(store: Store) -> dict:
     return {"alive": runs.alive(), "pid": r["pid"] if r else None, "host": r["host"] if r else None,
             "started": r["started"] if r else None, "heartbeat": r["heartbeat"] if r else None,
             "threads": r["threads"] if r else None, "runs": out, "finishing": finishing,
-            "limits": runs.waits(), "suspended": {str(root): sorted(held) for root, held in store.suspended().items()},
+            "limits": limits, "waiting": waiting_reasons(runs, r, limits),
+            "suspended": {str(root): sorted(held) for root, held in store.suspended().items()},
             "exclusive": store.exclusion().table(),
             "syncs": {str(root): task for root, task in store.syncs().items()}}

@@ -141,3 +141,24 @@ class Registry:
                 for key, model in self.models.items():
                     if tag in model_tags(model) and inst["type"] in model["runs_on"]:
                         yield name, key
+
+    def unmatched(self, config):
+        """Why the hard filters leave no candidate pair, when they do."""
+        required = set(config.get("agent_tags", []))
+        tag = config.get("model_tag")
+        names = [name for name, inst in self.instances.items() if required.issubset(inst["tags"])]
+        if not names:
+            if required:
+                return "no instance has tags " + ", ".join(sorted(required))
+            return "no instance is configured"
+        if tag is not None:
+            models = [key for key, model in self.models.items() if tag in model_tags(model)]
+            if not models:
+                return f"no model has tag {tag}"
+            if not any(self.instances[name]["type"] in self.models[key]["runs_on"]
+                       for name in names for key in models):
+                return f"no instance runs model tag {tag}"
+        elif not any(getattr(self.adapters[name], "modelless", False) for name in names):
+            return ("no instance has tags " + ", ".join(sorted(required)) + " without a model tag"
+                    if required else "no instance can run without a model tag")
+        return "no instance matches the call"

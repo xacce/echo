@@ -307,8 +307,65 @@ def owns(reservation, info):
     return info["task"] is not None
 
 
-def choose(candidates, state, info, when, token=None, filters=None):
-    ranked, rows, times = [], [], []
+def _clock(when):
+    return when.astimezone(timezone.utc).strftime("%H:%M")
+
+
+def _short(text, limit=80):
+    text = str(text or "").strip().splitlines()
+    line = text[0].strip() if text else ""
+    return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
+
+
+def explain(facts, filters=None, unmatched=None):
+    """A short why no candidate could take the call, for people reading a task or runner."""
+    if not facts:
+        if unmatched:
+            return unmatched
+        filters = filters or {}
+        tags = filters.get("agent_tags") or []
+        tag = filters.get("model_tag")
+        if tags:
+            return "no instance has tags " + ", ".join(tags)
+        if tag:
+            return f"no instance has model tag {tag}"
+        return "no instance matches the call"
+    health, limits, busy, reserved = [], [], [], []
+    for fact in facts:
+        name, reasons = fact["name"], fact["reasons"]
+        if "health" in reasons:
+            detail = _short(fact["problem"])
+            health.append(f"{name} ({detail})" if detail else name)
+        if "limit" in reasons:
+            limits.append((name, fact["limit_at"]))
+        if "busy" in reasons and fact["busy"]:
+            busy.append(fact["busy"])
+        if "reserved" in reasons:
+            reserved.append((name, fact["reserved_at"]))
+    parts = []
+    if health:
+        parts.append("health: " + ", ".join(health))
+    if limits:
+        if len(limits) == 1:
+            _, at = limits[0]
+            parts.append(f"limit until {_clock(at)}" if at else "limit")
+        else:
+            parts.append("limit: " + ", ".join(
+                f"{name} until {_clock(at)}" if at else name for name, at in limits))
+    if busy:
+        parts.append("busy: " + ", ".join(busy))
+    if reserved:
+        if len(reserved) == 1:
+            _, at = reserved[0]
+            parts.append(f"reserved until {_clock(at)}" if at else "reserved")
+        else:
+            parts.append("reserved: " + ", ".join(
+                f"{name} until {_clock(at)}" if at else name for name, at in reserved))
+    return "; ".join(parts) or unmatched or "no instance can take the call"
+
+
+def choose(candidates, state, info, when, token=None, filters=None, unmatched=None):
+    ranked, rows, times, facts = [], [], [], []
     for candidate in candidates:
         name, key = candidate.name, candidate.model
         inst, problem = candidate.inst, candidate.problem
@@ -322,19 +379,31 @@ def choose(candidates, state, info, when, token=None, filters=None):
         blocked = limits.get("exhausted") or low(left, inst["handoff_at"])
         retry = limits.get("retry_at") if blocked else None
         trial = bool(retry and not reset and timestamp(retry) <= when)
+        limit_at = None
         if not trial and (blocked or reset):
             reasons.append("limit")
             if reset or retry:
-                waits.append(timestamp(reset or retry))
+                limit_at = timestamp(reset or retry)
+                waits.append(limit_at)
         limit = inst["max_parallel"]
-        if ((limit is not None and len(active) >= limit)
-                or any(a["session"] == info["session"] for a in active)
-                or (trial and any(a.get("trial") and a.get("provider") == candidate.provider
-                                  and a.get("account") == inst.get("_account") for a in active))):
+        parallel_full = limit is not None and len(active) >= limit
+        same_session = any(a["session"] == info["session"] for a in active)
+        trial_active = trial and any(a.get("trial") and a.get("provider") == candidate.provider
+                                     and a.get("account") == inst.get("_account") for a in active)
+        busy = None
+        if parallel_full or same_session or trial_active:
             reasons.append("busy")
+            if parallel_full:
+                busy = f"{name} {len(active)}/{limit} (max_parallel)"
+            elif same_session:
+                busy = f"{name} (session already running)"
+            else:
+                busy = f"{name} (trial already running)"
+        reserved_at = None
         if reservation and not candidate.claims(reservation, info, token, filters):
             reasons.append("reserved")
-            waits.append(timestamp(reservation["expires_at"]))
+            reserved_at = timestamp(reservation["expires_at"])
+            waits.append(reserved_at)
         priority = candidate.model_priority
         row = {"instance": name, "model": key, "remaining": left, "account": inst.get("_account"),
                "model_priority": priority, "priority": inst["priority"], "reasons": reasons, "trial": trial}
@@ -345,7 +414,10 @@ def choose(candidates, state, info, when, token=None, filters=None):
             if not problem:
                 times.append(max(waits))
         rows.append(row)
+        facts.append({"name": name, "reasons": reasons, "problem": problem, "limit_at": limit_at,
+                      "busy": busy, "reserved_at": reserved_at})
         if not reasons:
             ranked.append((priority, -left if left is not None else 1, inst["priority"], name, key))
     options = [(name, key) for *_, name, key in sorted(ranked)]
-    return options, rows, min(times).isoformat() if times else None
+    free = min(times).isoformat() if times else None
+    return options, rows, free, explain(facts, filters, unmatched)

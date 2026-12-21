@@ -15,10 +15,14 @@
   "echo:agents/test_client.FakeCLI.test_final_error_event_that_lingers_still_classifies_as_failed",
   "echo:agents/test_client.FakeCLI.test_opencode_model_of_another_provider_runs_on_the_one_connection_that_opencode_lists_it_for",
   "echo:agents/test_client.FakeCLI.test_opencode_without_tools_runs_as_an_agent_with_every_permission_denied",
+  "echo:agents/test_client.Handoffs.test_answer_timer_is_not_lost_to_a_probe_at_the_grace_boundary",
   "echo:agents/test_client.Handoffs.test_completed_live_notification_lingering_is_stopped_after_grace",
   "echo:agents/test_client.Handoffs.test_completed_note_resume_lingers_and_is_stopped_after_grace",
   "echo:agents/test_client.Handoffs.test_custom_adapter_final_event_is_stopped_within_isolation",
+  "echo:agents/test_client.Handoffs.test_custom_popen_start_new_session_group_is_stopped_after_leader_exit",
   "echo:agents/test_client.Handoffs.test_final_answer_during_reservation_releases_the_grant",
-  "echo:agents/test_client.Handoffs.test_note_deadline_earlier_than_grace_still_times_out"
+  "echo:agents/test_client.Handoffs.test_note_deadline_earlier_than_grace_still_times_out",
+  "echo:agents/test_client.Handoffs.test_note_inspection_is_bounded_by_the_early_note_deadline",
+  "echo:agents/test_client.Handoffs.test_one_off_snapshot_error_does_not_stop_the_running_cli"
  ]
 }

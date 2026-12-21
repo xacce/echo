@@ -1,2 +1,2 @@
 bump: patch
-`tests owners` reads the adapters' list and marks catalog ids no adapter lists any more `(no longer listed)` (`listed: false` in `--json`) instead of showing them as if they existed. `tests owners base` drops base.json's gone ids when it adds the new ones. A failing adapter is an error and drops nothing.
+`tests owners` refuses invalid adapter `list` output and incomplete discovery instead of marking or dropping ids: the adapter contract accepts a list with an item marked `incomplete` (or `{"tests": [...], "incomplete": WHY}`), and `echo test --list` marks a module that failed to import this way while still listing it as the failing test. `tests owners base` and `tests owners record` change nothing when discovery is incomplete.

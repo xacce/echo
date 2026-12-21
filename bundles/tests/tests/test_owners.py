@@ -5,7 +5,7 @@ import subprocess
 import types
 
 from echo.testkit import TestCase, module
-from fixture import TestsProject, git
+from fixture import TestsProject, adapter_source, git
 
 OWNERS = "_echo/data/tests/owners"
 PERMA = "_echo/data/tests/perma/red.json"
@@ -297,6 +297,46 @@ class OwnersCatalogTests(TestsProject, TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("adapter broken", r.stderr)
         self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        self.assertEqual(git_status(self.repo), "")
+
+    def test_invalid_adapter_list_output_is_refused_before_writing(self):
+        """Bad JSON shape, a non-list and a row without a nonblank id are errors, never an empty or bogus listing."""
+        self.seed_owners()
+        for listing in ("json.dumps({})", 'json.dumps("")', 'json.dumps([{"id": null, "file": "base.fake"}])',
+                        'json.dumps([{"id": "d"}])'):
+            with self.subTest(listing=listing):
+                self.local(adapters={"broken": "broken:adapter"},
+                           files={"_echo/local/src/broken.py": adapter_source(listing)})
+                r = self.run_tests("owners")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("bad list output", r.stderr)
+                self.assertNotIn("no longer listed", r.stdout)
+                r = self.run_tests("owners", "base")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("bad list output", r.stderr)
+                self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        self.assertEqual(git_status(self.repo), "")
+
+    def test_incomplete_discovery_refuses_owners_marking_and_pruning(self):
+        """A module that failed to import is still listed and runnable, but no missing id is known to be gone."""
+        self.seed_owners()
+        listing = ('json.dumps([{"id": "broken", "file": "base.fake", '
+                   '"incomplete": "module did not import"}])')
+        self.local(adapters={"fake": "contract:adapter"},
+                   files={"_echo/local/src/contract.py": adapter_source(listing)})
+        self.assertIn("fake:broken", self.run_tests("list").stdout)  # normal discovery keeps the runnable failure
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("incomplete test discovery", r.stderr)
+        self.assertNotIn("no longer listed", r.stdout)
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("incomplete test discovery", r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        r = self.run_tests("owners", "record", "--task", "7")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("incomplete test discovery", r.stderr)
+        self.assertFalse((self.repo / OWNERS / "7.json").exists())
         self.assertEqual(git_status(self.repo), "")
 
     def test_a_torn_catalog_file_is_named(self):

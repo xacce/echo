@@ -184,6 +184,9 @@ NAME, "command": C}, C a command of the contributing unit (tests-python, tests-d
 local unit). A name is one adapter's: two contributions of one name are an error naming both. Test ids are NAME:ID.
 echo calls `<unit> C ...` on its set, in the folder (the worktree or a borrowed slot) it names:
   C list FOLDER             stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": G}, ...]
+                            or {"tests": [...], "incomplete": WHY}: a listing that could not discover every test
+                            says so (an item may carry `"incomplete": true|WHY`, e.g. a module that failed to import
+                            stays a runnable failing test); owner commands refuse to mark or drop ids on it
                             id: unique in the adapter; file: the test's file from FOLDER, forward slashes
                             ("tests/test_x.py"); group: optional, a name of the group inside the adapter
   C run FOLDER IDS REPORT   IDS: a file, one ID per line, in the order to run them (as far as the framework can
@@ -210,9 +213,10 @@ echo commits there; it travels with the branch into dev like any change. Any oth
 that failed, a branch from before the catalog) is not this task's: it stays unowned, named in the output (`owners:
 unowned ...`), until `owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter
 only lists an id and its file. `owners` reads the adapters' list to mark catalog ids they no longer list `(no longer
-listed)` (`listed: false` in --json); a failing adapter fails the command, its ids are not gone. `owners base` also
-drops base.json's ids no longer listed. Without base.json `record` refuses (every test would be new): `owners base` on
-the dev branch first. --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the
+listed)` (`listed: false` in --json); invalid adapter output and a failing adapter fail the command, and an incomplete
+listing (an adapter says some tests could not be discovered) is refused: no id is known to be gone. `owners base` also
+drops base.json's ids no longer listed when discovery is complete. Without base.json `record` refuses (every test
+would be new): `owners base` on the dev branch first. --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the
 dev branch and HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into
 the chain's branch before it), plus the new tests `record` would take now. Areas are recorded only; no selection
 reads them. Without base.json every test is unrecorded, so only that new-test rule decides: --task is then the tests
@@ -467,25 +471,94 @@ def adapters() -> list[Adapter]:
     return [found[k] for k in sorted(found)]
 
 
+class Discovered(list):
+    """The tests discovery lists, and the reasons an adapter's listing was incomplete (a module that failed to
+    import): a list, so callers that only run tests keep working; owner commands refuse to mark or prune on it."""
+
+    def __init__(self, tests=(), incomplete=()):
+        super().__init__(tests)
+        self.incomplete = list(incomplete)
+
+
+def parse_list(a: Adapter, text: str) -> tuple[list[dict], list[str]]:
+    """An adapter's `list` stdout validated: (the test objects, the reasons the listing is incomplete). The JSON is
+    a list of tests, or {"tests": [TEST, ...], "incomplete": WHY}; each TEST has a nonblank string id and file, tags a
+    list of strings and group a string; an id names one test. A test marked `incomplete` (true or WHY) says some tests
+    could not be discovered; the test itself stays runnable (a module that failed to import)."""
+    where = f"adapter {a.name} ({a.cid})"
+    try:
+        printed = json.loads(text)
+    except ValueError as e:
+        raise TestsError(f"{where}: bad list output: {e}")
+    reasons: list[str] = []
+    if isinstance(printed, dict):
+        if not isinstance(printed.get("tests"), list):
+            raise TestsError(f"{where}: bad list output: JSON object with no tests list")
+        items, reason = printed["tests"], printed.get("incomplete")
+        if reason is not None and reason is not False:
+            if not (reason is True or (isinstance(reason, str) and reason.strip())):
+                raise TestsError(f"{where}: bad list output: incomplete is not true or a nonempty string")
+            reasons.append("listing incomplete" if reason is True else reason)
+    elif isinstance(printed, list):
+        items = printed
+    else:
+        raise TestsError(f"{where}: bad list output: JSON is {type(printed).__name__}, not a list of tests")
+    seen: set[str] = set()
+    out = []
+    for i, it in enumerate(items):
+        if not isinstance(it, dict):
+            raise TestsError(f"{where}: bad list output: item {i} is not an object")
+        tid = it.get("id")
+        if not isinstance(tid, str) or not tid.strip():
+            raise TestsError(f"{where}: bad list output: item {i} has no id")
+        if tid in seen:
+            raise TestsError(f"{where}: bad list output: id {tid} is listed more than once")
+        seen.add(tid)
+        f = it.get("file")
+        if not isinstance(f, str) or not f.strip():
+            raise TestsError(f"{where}: bad list output: {tid}: no file")
+        if Path(f).is_absolute() or f.startswith("/") or "\\" in f or Path(f).as_posix() != f:
+            raise TestsError(f"{where}: bad list output: {tid}: file {f!r} is not repo-relative with forward slashes")
+        if "tags" in it and not (isinstance(it["tags"], list) and all(isinstance(t, str) for t in it["tags"])):
+            raise TestsError(f"{where}: bad list output: {tid}: tags must be a list of strings")
+        if "group" in it and not isinstance(it["group"], str):
+            raise TestsError(f"{where}: bad list output: {tid}: group must be a string")
+        inc = it.get("incomplete")
+        if inc is not None and inc is not False:
+            if not (inc is True or (isinstance(inc, str) and inc.strip())):
+                raise TestsError(f"{where}: bad list output: {tid}: incomplete is not true or a nonempty string")
+            reasons.append(f"{tid}: {'incomplete' if inc is True else inc}")
+        out.append(it)
+    return out, reasons
+
+
 def discover() -> list[Test]:
-    tests = []
+    tests = Discovered()
+    reasons: list[str] = []
     for a in adapters():
         r = subprocess.run(a.argv("list", ROOT), cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
                            errors="replace", env=API.env())
         if r.returncode != 0:
             raise TestsError(f"adapter {a.name} ({a.cid}): list failed: {(r.stderr or r.stdout).strip()}")
-        try:
-            items = json.loads(r.stdout)
-            tests += [Test(f"{a.name}:{t['id']}", a.name, t["file"], frozenset(t.get("tags", [])),
-                           group=str(t.get("group") or "")) for t in items]
-        except (ValueError, KeyError, TypeError) as e:
-            raise TestsError(f"adapter {a.name} ({a.cid}): bad list output: {e}")
+        items, why = parse_list(a, r.stdout)
+        reasons += [f"adapter {a.name}: {w}" for w in why]
+        tests += [Test(f"{a.name}:{t['id']}", a.name, t["file"], frozenset(t.get("tags", [])),
+                       group=str(t.get("group") or "")) for t in items]
     sizes: dict[str, int] = {}
     for t in tests:
         sizes[t.group_id] = sizes.get(t.group_id, 0) + 1
     for t in tests:
         t.group_size = sizes[t.group_id]
+    tests.incomplete = reasons
     return tests
+
+
+def require_complete_discovery(tests: list[Test]) -> None:
+    """Owner commands act on the listed ids: an incomplete listing (a module that failed to import) cannot tell a
+    missing test from one not discovered, so refuse before marking or dropping any id."""
+    incomplete = getattr(tests, "incomplete", [])
+    if incomplete:
+        raise TestsError("incomplete test discovery; no id is known to be gone: " + "; ".join(incomplete))
 
 
 def journal():
@@ -2108,6 +2181,7 @@ def cmd_flaky(tests: list[Test] | None, ids: list[str], passed: str | None, red:
 
 def cmd_owners_bind(tests: list[Test], task: int, chain: str | None, ids: list[str]) -> int:
     """These listed tests are the task's from its start: into its file, committed on the current branch."""
+    require_complete_discovery(tests)
     unknown = set(ids) - {t.id for t in tests}
     if unknown:
         raise TestsError(f"no such tests: {', '.join(sorted(unknown))} (`{CMD} list` shows the ids)")
@@ -2126,6 +2200,7 @@ def cmd_owners_bind(tests: list[Test], task: int, chain: str | None, ids: list[s
 def cmd_owners(tests: list[Test], task: int | None, chain: str | None, areas: list[str], as_json: bool) -> int:
     """Each test's owner as the catalog holds it, marked when adapters no longer list the id; a filter (all of them
     together) leaves base.json's tests out."""
+    require_complete_discovery(tests)
     listed = {t.id for t in tests}
     rows = []
     for name, rec in catalog().items():
@@ -2156,6 +2231,7 @@ def cmd_owners(tests: list[Test], task: int | None, chain: str | None, areas: li
 def cmd_owners_base(tests: list[Test]) -> int:
     """Every listed test in no catalog file into base.json: no owner; base.json ids no adapter lists any more leave it.
     Not committed: run on the dev branch, by hand."""
+    require_complete_discovery(tests)
     cat = catalog()
     listed = {t.id for t in tests}
     new = listed - owned(cat)
@@ -2174,6 +2250,7 @@ def cmd_owners_base(tests: list[Test]) -> int:
 def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: list[str]) -> int:
     """The listed tests in no catalog file whose file the branch changed since its base are the task's: into its file,
     committed on the current branch. Any other id in no catalog file is not the task's: it stays unowned, named."""
+    require_complete_discovery(tests)
     cat = catalog()
     if BASE not in cat:
         raise TestsError(f"no {rel(owners_dir())}/{BASE}.json: every test would be new; run `{CMD} owners base` on "

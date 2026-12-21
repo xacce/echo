@@ -2,7 +2,9 @@
 
   test [unit ...]            the named units and every unit that requires them (all units when core is named or none
                              is): a line per unit, the output of what failed; exit 1 when something failed
-  test --list [unit ...]     the tests:adapters `list`: JSON [{id, file, tags, group}]
+  test --list [unit ...]     the tests:adapters `list`: JSON [{id, file, tags, group, incomplete?}]; an item
+                             `incomplete` (a module that failed to import) says the listing is partial and still
+                             runs as the failing test
   test --run IDS REPORT      the tests:adapters `run`: the ids (a file, one a line); REPORT {id: {result, seconds},
                              "$ordered": true, "$groups": {group: {seconds, setup}}}
 
@@ -98,7 +100,10 @@ class Tree:
                 file = rel(file)
             except ValueError:
                 file = rel(tests)
-            out.append({"id": f"{unit}/{t['id']}", "file": file, "tags": [], "group": f"{unit}/{t['group']}"})
+            row = {"id": f"{unit}/{t['id']}", "file": file, "tags": [], "group": f"{unit}/{t['group']}"}
+            if t.get("incomplete"):
+                row["incomplete"] = t["incomplete"]  # e.g. a module that failed to import: discovery is partial
+            out.append(row)
         return out
 
     def list(self, names: list[str]) -> list[dict]:
@@ -213,14 +218,15 @@ def _cases(suite):
 
 
 def child_list() -> int:
-    """Discovery in the current directory (a unit's tests/): JSON [{id, file, group}]; a module that does not import
-    is one test, named by the module, that fails when run."""
+    """Discovery in the current directory (a unit's tests/): JSON [{id, file, group, incomplete?}]; a module that
+    does not import is one test, named by the module, that fails when run and marks the listing incomplete."""
     sys.path.insert(0, os.getcwd())
     found = []
     for t in _cases(unittest.TestLoader().discover(".", top_level_dir=".")):
         if type(t).__name__ == "_FailedTest":
             name = t.id().rsplit(".", 1)[-1]
-            found.append({"id": name, "file": str(Path(name.replace(".", "/") + ".py").resolve()), "group": name})
+            found.append({"id": name, "file": str(Path(name.replace(".", "/") + ".py").resolve()), "group": name,
+                          "incomplete": "module did not import"})
             continue
         try:
             file = inspect.getsourcefile(type(t)) or ""

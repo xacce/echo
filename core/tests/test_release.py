@@ -6,11 +6,10 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from unittest import mock
 
 from echo import build, install, release, trees, units
 from echo.errors import EchoError
-from echo.testkit import TestCase, under_test
+from echo.testkit import TestCase, environ, under_test
 
 FAKE_GH = """import json, os, shutil, sys
 from pathlib import Path
@@ -54,10 +53,8 @@ class ReleaseTests(TestCase):
         self.releases = self.tmp / "releases"
         self.releases.mkdir()
         self.log = self.tmp / "gh.log"
-        env = mock.patch.dict(os.environ, {"ECHO_GH": str(self.tmp / "gh.py"), "FAKE_GH_LOG": str(self.log),
-                                           "FAKE_GH_RELEASES": str(self.releases)})
-        env.start()
-        self.addCleanup(env.stop)
+        self.enterContext(environ({"ECHO_GH": str(self.tmp / "gh.py"), "FAKE_GH_LOG": str(self.log),
+                                   "FAKE_GH_RELEASES": str(self.releases)}))
         self.p = p = self.project(units=["pr"], local={"configure": {"pr": {"staging": "main"}}})
         doc, builds = under_test()
         core = trees.installed("core", doc["core"], [builds])
@@ -178,7 +175,7 @@ class ReleaseTests(TestCase):
         with self.assertRaisesRegex(EchoError, "the push of v0.1.0 failed"):
             self.release()
         self.p.git("config", "--unset", "remote.origin.pushurl")
-        with mock.patch.dict(os.environ, {"FAKE_GH_FAIL": "1"}):
+        with environ({"FAKE_GH_FAIL": "1"}):
             with self.assertRaisesRegex(EchoError, "v0.1.0 is on origin, the GitHub Release failed"):
                 self.release()
         self.assertTrue(self.on_origin("v0.1.0"))

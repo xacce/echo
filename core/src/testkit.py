@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import build, sets, trees
@@ -113,6 +114,49 @@ def under_test() -> tuple[dict, Path]:
     if not s or not b:
         raise RuntimeError("not under `echo test`: ECHO_TEST_SET and ECHO_TEST_BUILDS are not set")
     return json.loads(Path(s).read_text(encoding="utf-8")), Path(b)
+
+
+def _windows_set_env(name: str, value: str | None) -> None:
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.SetEnvironmentVariableW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+    kernel.SetEnvironmentVariableW.restype = wintypes.BOOL
+    if not kernel.SetEnvironmentVariableW(name, value):
+        err = ctypes.get_last_error()
+        if value is None and err == 203:  # ERROR_ENVVAR_NOT_FOUND
+            return
+        raise ctypes.WinError(err)
+
+
+def _set_env(name: str, value: str | None) -> None:
+    if value is None:
+        os.environ.pop(name, None)
+        if os.name == "nt":
+            # os.environ.pop leaves a native variable that SetEnvironmentVariableW created for an empty value.
+            _windows_set_env(name, None)
+        return
+    os.environ[name] = value
+    if value == "" and os.name == "nt":
+        # os.environ[name] = "" leaves the key in Python's mapping but removes it from the Windows process environment;
+        # an empty inherited process variable (GIT_CONFIG_VALUE_0) must stay there for child git processes.
+        _windows_set_env(name, "")
+
+
+@contextmanager
+def environ(changes: dict[str, str | None]):
+    """Set the named environment variables (`None`: unset them) for the block, and on exit restore only those names.
+
+    Never clear and refill os.environ: on Windows that drops a variable whose value is empty, and every later git in
+    the process fails."""
+    saved = {k: os.environ.get(k) for k in changes}
+    try:
+        for k, v in changes.items():
+            _set_env(k, v)
+        yield
+    finally:
+        for k, v in saved.items():
+            _set_env(k, v)
 
 
 class Project:

@@ -296,7 +296,7 @@ class Calls(TestCase):
         self.assertEqual((unmatched["outcome"], unmatched["free_at"], unmatched["why"]),
                          ("no_candidate", None, "no instance has tags matt-flow"))
         hit = {"kind": "limit", "resets_at": reset.isoformat()}
-        limited_api = self.configure({"one": self.instance("one", .9, classification=hit)})
+        limited_api = self.configure({"hit": self.instance("hit", .9, classification=hit)})
         waited = client.call(self.config, api=limited_api)
         self.assertEqual((waited["outcome"], waited["free_at"], waited["why"]),
                          ("limited_wait", reset.isoformat(), f"limit until {reset.strftime('%H:%M')}"))

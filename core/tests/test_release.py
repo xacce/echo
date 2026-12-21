@@ -137,6 +137,16 @@ class ReleaseTests(TestCase):
         with self.assertRaisesRegex(EchoError, "bad.md: the first line is `bump: major|minor|patch`"):
             api.release_notes()
 
+    def test_release_check_lists_the_notes_it_checks(self):
+        self.tag("0.1.0")
+        self.p.write("bundles/notes/src/cli.py", CLI.replace("'notes'", "'notes 2'"))
+        self.p.write("bundles/notes/changes/two.md", "bump: patch\nShows notes 2.\n")
+        self.commit("notes 2")
+        r = self.p.run("release", "check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("release check: releasable, changed: notes", r.stdout)
+        self.assertIn("  note bundles/notes/changes/two.md: Shows notes 2. (patch)", r.stdout)
+
     def test_a_branchs_change_needs_a_note_over_its_base(self):
         self.p.git("branch", "dev")
         self.p.git("checkout", "-q", "-b", "work")

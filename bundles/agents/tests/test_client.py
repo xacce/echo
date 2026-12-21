@@ -664,7 +664,9 @@ def start(inst, model, call):
         info = {"call": name, "session": name, "task": 7, "unit": None,
                 "project": str(api.project.common_dir)}
         channel = client.Channel(api, info)
-        _, answer = client.decide(channel, dict(job, log=str(self.p.root / (name + ".log"))))
+        log = str(self.p.root / (name + ".log"))
+        channel.event("call", config={"log": log})
+        _, answer = client.decide(channel, dict(job, log=log))
         return channel, answer
 
     def test_dead_socket_with_live_pid_cannot_discard_offline_preparation(self):
@@ -1381,8 +1383,7 @@ print("ran-" + name)
             channel, answer = self.decide_call(api, job, "third")
             self.assertIsNone(answer["chosen"])
             self.assertIsNone(answer["free_at"])
-        event = self.events(1)[0]
-        self.assertEqual(event["event"], "selection")
+        event = next(e for e in self.events(1) if e["event"] == "selection")
         self.assertEqual([row["reasons"] for row in event["candidates"]], [["busy"]])
 
     def test_model_instance_without_max_parallel_still_admits_one(self):
@@ -1395,8 +1396,7 @@ print("ran-" + name)
             channel, answer = self.decide_call(api, job, "second")
             self.assertIsNone(answer["chosen"])
             self.assertIsNone(answer["free_at"])
-        event = self.events(1)[0]
-        self.assertEqual(event["event"], "selection")
+        event = next(e for e in self.events(1) if e["event"] == "selection")
         self.assertEqual([row["reasons"] for row in event["candidates"]], [["busy"]])
 
 

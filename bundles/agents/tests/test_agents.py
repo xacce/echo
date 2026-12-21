@@ -96,6 +96,23 @@ class AgentsTest(Tmp):
                 self.assertTrue(adapter.final_event({}, log))
         self.assertFalse(hasattr(adapters.script, "final_event"))
 
+    def test_claude_start_disallows_tools_that_defer_work(self):
+        prompt = self.tmpdir() / "prompt"
+        prompt.write_text("PROMPT", encoding="utf-8")
+        for tools in (False, True):
+            seen = []
+
+            def launch(inst, call, env, argv, stdin, native, resume):
+                seen.extend(argv)
+                return mock.Mock(), native
+
+            with self.subTest(tools=tools), mock.patch.object(adapters.claude, "launch", side_effect=launch):
+                adapters.claude.start({"home": str(self.tmpdir())}, {"model": "claude-test"},
+                                      {"tools": tools, "log": str(self.tmpdir() / "log"),
+                                       "prompt_file": str(prompt)})
+            denied = seen[seen.index("--disallowedTools") + 1:]
+            self.assertEqual(denied, ["ScheduleWakeup", "CronCreate", "CronDelete", "Monitor", "RemoteTrigger"])
+
     def test_spend_of_a_claude_run_counts_each_message_once_within_the_run(self):
         chat = self.tmpdir() / "s.jsonl"
         usage = {"input_tokens": 2, "output_tokens": 10, "cache_read_input_tokens": 100,

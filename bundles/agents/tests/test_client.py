@@ -3444,6 +3444,11 @@ def check_session(initial_flag, resume_flag):
 def emit(**event):
     print(json.dumps(event), flush=True)
 
+
+def after_answer():
+    if delay := os.environ.get("FAKE_CLI_LINGER"):
+        time.sleep(float(delay))
+
 if args[0] == "auth":
     if kind == "claude":
         print(os.environ.get("FAKE_AUTH") or json.dumps({"loggedIn": True, "email": "a@example.org"}))
@@ -3496,7 +3501,8 @@ elif os.environ.get("FAKE_CLI_ERROR"):
     print(os.environ["FAKE_CLI_ERROR"])
     sys.exit(1)
 elif os.environ.get("FAKE_CLI_EVENT"):
-    print(os.environ["FAKE_CLI_EVENT"])
+    print(os.environ["FAKE_CLI_EVENT"], flush=True)
+    after_answer()
 elif kind == "claude":
     check_session("--session-id", "--resume")
     if "--tools" in args:
@@ -3509,8 +3515,7 @@ elif kind == "claude":
     emit(type="rate_limit_event", rate_limit_info={"status": "allowed", "utilization": .4,
                                                  "resetsAt": int(time.time()) + 1800})
     emit(type="result", result=sys.stdin.read().strip())
-    if os.environ.get("FAKE_CLI_LINGER"):
-        time.sleep(30)
+    after_answer()
 elif kind == "codex":
     assert "--json" in args and "native" in args
     tools = "--dangerously-bypass-approvals-and-sandbox" in args
@@ -3526,8 +3531,7 @@ elif kind == "codex":
     emit(type="thread.started", thread_id="server-thread")
     emit(type="item.completed", item={"type": "agent_message", "text": sys.stdin.read().strip()})
     emit(type="turn.completed")
-    if os.environ.get("FAKE_CLI_LINGER"):
-        time.sleep(30)
+    after_answer()
 else:
     check_session("--session", "--session")
     assert "--standalone" in args and args[args.index("-m") + 1] in ("native#high", "test/native#high", "go/native#high")
@@ -3539,8 +3543,7 @@ else:
         print(agent or "-", file=out)
     emit(type="text", part={"text": Path(args[args.index("-f") + 1]).read_text()})
     emit(type="step_finish", part={"reason": "stop"})
-    if os.environ.get("FAKE_CLI_LINGER"):
-        time.sleep(30)
+    after_answer()
 """
 
 
@@ -3772,13 +3775,35 @@ class FakeCLI(TestCase):
                 with self.subTest(kind=kind):
                     api = self.account(kind)
                     started = time.monotonic()
-                    result = client.call(dict(self.job, env={"FAKE_CLI_LINGER": "1"}), api=api)
+                    result = client.call(dict(self.job, env={"FAKE_CLI_LINGER": "30"}), api=api)
                     self.assertLess(time.monotonic() - started, 8)
                     self.assertEqual((result["outcome"], result["code"]), ("done", 0), result)
                     self.assertEqual(self.answer(result), "private prompt")
                     events = client.Machine(api).journal(None, None, 1)
                     self.assertEqual([e["instance"] for e in events
                                       if e["event"] == "lingered_after_answer"], [kind])
+
+    def test_cli_that_exits_after_its_final_event_is_not_stopped(self):
+        with mock.patch.object(supervision, "LINGER_SECONDS", 2):
+            for kind in ("claude", "codex", "opencode"):
+                with self.subTest(kind=kind):
+                    api = self.account(kind)
+                    result = client.call(dict(self.job, env={"FAKE_CLI_LINGER": ".7"}), api=api)
+                    self.assertEqual((result["outcome"], self.answer(result)), ("done", "private prompt"))
+                    events = client.Machine(api).journal(None, None, 1)
+                    self.assertNotIn("lingered_after_answer", [e["event"] for e in events])
+
+    def test_final_error_event_that_lingers_still_classifies_as_failed(self):
+        api = self.account("claude")
+        event = json.dumps({"type": "result", "is_error": True, "result": "invalid argument"})
+        plain = client.call(dict(self.job, env={"FAKE_CLI_EVENT": event}), api=api)
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            lingering = client.call(dict(self.job, env={"FAKE_CLI_EVENT": event, "FAKE_CLI_LINGER": "30"}),
+                                    api=api)
+        self.assertEqual((lingering["outcome"], lingering["code"]), (plain["outcome"], plain["code"]))
+        self.assertEqual((lingering["outcome"], lingering["code"]), ("failed", 1))
+        events = client.Machine(api).journal(None, None, 1)
+        self.assertIn("lingered_after_answer", [e["event"] for e in events])
 
     def test_claude_requires_explicit_login_but_email_is_optional(self):
         api = self.account("claude")

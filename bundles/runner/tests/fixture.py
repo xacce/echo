@@ -146,11 +146,12 @@ tid = str(data["task"]["id"])
 if step == data["task"]["fields"].get("hold", "finish"):
     with open(os.environ["FINISH_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps({{"task": int(tid), "step": step, "pid": os.getpid()}}) + "\\n")
-    deadline = time.monotonic() + 60
+    seconds = float(os.environ.get("FINISH_DEADLINE", "60"))
+    deadline = time.monotonic() + seconds
     while not os.path.exists(os.environ["FINISH_GATE"]) and time.monotonic() < deadline:
         time.sleep(0.1)
     if not os.path.exists(os.environ["FINISH_GATE"]):
-        print("slow fake: FINISH_GATE did not open in 60s", file=sys.stderr)
+        print(f"slow fake: FINISH_GATE did not open in {{seconds:g}}s", file=sys.stderr)
         sys.exit(4)
 if step == "finish":
     a = ("field", tid, "finished", str(data["task"]["fields"].get("finished", 0) + 1))
@@ -164,6 +165,8 @@ RUN_SECONDS = 90  # a `start --once` of a handful of tasks: each session and ste
 
 class RunnerProject:
     """Mixed into an echo.testkit TestCase: `self.p`, the project, and its helpers."""
+
+    finish_deadline = 60  # seconds the slow fake waits for its gate
 
     def setUp(self):
         super().setUp()
@@ -219,11 +222,11 @@ class RunnerProject:
 
     def env(self, **extra) -> dict:
         return self.p.env(AGENT_LOG=str(self.agent_log), FINISH_LOG=str(self.finish_log),
-                          FINISH_GATE=str(self.gate), **extra)
+                          FINISH_GATE=str(self.gate), FINISH_DEADLINE=str(self.finish_deadline), **extra)
 
-    def echo(self, *args, check=True, env=None, timeout=60) -> subprocess.CompletedProcess:
-        r = subprocess.run([sys.executable, CLIENT, *args], cwd=self.p.root, capture_output=True, text=True,
-                           encoding="utf-8", env=self.env(**(env or {})), timeout=timeout)
+    def echo(self, *args, check=True, env=None, timeout=60, input=None) -> subprocess.CompletedProcess:
+        r = subprocess.run([sys.executable, CLIENT, *args], cwd=self.p.root, input=input, capture_output=True,
+                           text=True, encoding="utf-8", env=self.env(**(env or {})), timeout=timeout)
         if check and r.returncode != 0:
             self.fail(f"{args}: {r.stdout}{r.stderr}")
         return r
@@ -256,13 +259,11 @@ class RunnerProject:
             if p.poll() is None:
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
         else:
+            _stop_descendants(p.pid)
             try:
                 os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
             except OSError:
-                if p.poll() is None:
-                    p.kill()
+                pass
         if p.poll() is None:
             p.wait()
 
@@ -331,6 +332,25 @@ class RunnerProject:
         except ProcessLookupError:
             return False
         return True
+
+
+def _stop_descendants(pid: int) -> None:
+    """Kill a process and its children by parentage, even those in a session of their own (a finish step's)."""
+    try:
+        os.kill(pid, signal.SIGSTOP)
+    except ProcessLookupError:
+        return
+    try:
+        rows = subprocess.check_output(["ps", "-A", "-o", "pid=,ppid="], text=True)
+        for row in rows.splitlines():
+            parts = row.split()
+            if len(parts) == 2 and int(parts[1]) == pid:
+                _stop_descendants(int(parts[0]))
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def unit_dir(root: Path, doc: dict, files: dict) -> Path:

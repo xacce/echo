@@ -1280,6 +1280,37 @@ class SuspendPriorityFinishProblemTests(RunnerTestCase):
         self.assertIsNone(live.slot_note(api, {"slot": 1, "task": "release", "branch": "b"}))
         self.tasks("chain", "2", "resume")
         self.assertIsNone(live.slot_note(api, {"slot": 1, "task": "1", "branch": "b"}))
+
+    def test_bg_cleanup_kills_the_runner_and_its_fake_finish_child(self):
+        self.slow_type()
+        self.add("A", "--type", "slow")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.holding(), "the finish to start")
+        runner, child = self.status()["pid"], self.holding()[0]["pid"]
+        self.assertTrue(self.alive(runner))
+        self.assertTrue(self.alive(child))
+        self.doCleanups()  # the bg cleanup, before the project is removed
+        self.assertIsNotNone(p.poll())
+        self.assertFalse(self.alive(runner))
+        self.wait(lambda: not self.alive(child), "the fake finish child to be gone", seconds=10)
+
+    def test_the_slow_fake_exits_by_itself_past_its_deadline(self):
+        self.finish_deadline = 0.5
+        self.slow_type()
+        payload = json.dumps({"task": {"id": 1, "type": "slow", "fields": {}}})
+        began = time.monotonic()
+        r = self.echo("local", "step", "finish", check=False, input=payload, timeout=10)
+        elapsed = time.monotonic() - began
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("FINISH_GATE did not open in 0.5s", r.stdout + r.stderr)
+        self.assertGreaterEqual(elapsed, 0.4)
+        self.assertFalse(self.gate.exists())
+        held = self.holding()
+        self.assertEqual(len(held), 1)
+        self.assertFalse(self.alive(held[0]["pid"]))
+
+
 class HandInTests(RunnerProject, TestCase):
     """Done only after the finish of a hand-in; a stop never loses one; survivors of a run are killed."""
 

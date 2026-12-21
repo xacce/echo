@@ -10,3 +10,8 @@
 {"time": "2026-12-21T11:33:24.397656+00:00", "sha": "63158e3efd9bca36e864ec0d771cf33391ac4a50", "areas": ["tasks"], "tags": ["merge"], "served": [["*", "merge"], ["tasks", null]], "missing": []}
 {"time": "2026-12-21T11:33:31.887766+00:00", "sha": "63158e3efd9bca36e864ec0d771cf33391ac4a50", "areas": ["tasks.runner"], "tags": ["merge"], "served": [["*", "merge"], ["tasks.runner", null]], "missing": []}
 {"time": "2026-12-21T11:33:32.351932+00:00", "sha": "63158e3efd9bca36e864ec0d771cf33391ac4a50", "areas": ["tasks.runner"], "tags": ["merge"], "served": [["*", "merge"], ["tasks.runner", null]], "missing": []}
+{"time": "2026-12-21T11:39:10.635240+00:00", "sha": "0125340fe38a3c16ab17965d18276c7b5603433a", "areas": ["tasks"], "tags": ["merge", "tests"], "served": [["*", "merge"], ["*", "tests"], ["tasks", null]], "missing": []}
+{"time": "2026-12-21T11:39:16.870311+00:00", "sha": "0125340fe38a3c16ab17965d18276c7b5603433a", "areas": ["tasks.runner"], "tags": ["merge", "tests"], "served": [["*", "merge"], ["*", "tests"], ["tasks.runner", null]], "missing": []}
+{"time": "2026-12-21T11:39:40.970684+00:00", "sha": "0125340fe38a3c16ab17965d18276c7b5603433a", "areas": ["tasks"], "tags": ["merge"], "served": [["*", "merge"], ["tasks", null]], "missing": []}
+{"time": "2026-12-21T11:39:48.720685+00:00", "sha": "0125340fe38a3c16ab17965d18276c7b5603433a", "areas": ["tasks"], "tags": [], "served": [["tasks", null]], "missing": []}
+{"time": "2026-12-21T11:39:53.266423+00:00", "sha": "0125340fe38a3c16ab17965d18276c7b5603433a", "areas": ["tasks.runner"], "tags": ["merge"], "served": [["*", "merge"], ["tasks.runner", null]], "missing": []}

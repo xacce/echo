@@ -283,17 +283,8 @@ def health(inst):
     return True
 
 
-def start(inst, model, call, session=None):
-    inst["command"] = model["model"]
-    parts = inst["command"].split()
-    if len(parts) != 3 or parts[:2] != ["local", "stand"]:
-        return script.start(inst, model, call, session)
-    unit, command, name = parts
+def _run(inst, call, session, native, argv, body):
     folder = Path(call["cwd"])
-    path = folder / "_echo" / "local" / "stand" / (name + ".py")
-    if not path.is_file() or inst.get("_api") is None:
-        return script.start(inst, model, call, session)
-    native = session or uuid.uuid4().hex
     env = {**common.environment(inst, {}), "ECHO_AGENT_SESSION": native,
            "ECHO_AGENT_RESUME": session or ""}
     saved_env = {k: os.environ.get(k) for k in env}
@@ -303,13 +294,14 @@ def start(inst, model, call, session=None):
     try:
         os.environ.update(env)
         os.chdir(folder)
-        sys.argv = [str(path)]
+        if argv is not None:
+            sys.argv = [argv]
         with open(call["log"], "w", encoding="utf-8") as out:
             sys.stdin = io.StringIO(common.prompt(inst, call, session))
             sys.stdout = out
             sys.stderr = out
             try:
-                runpy.run_path(str(path), init_globals={"api": inst.get("_api")}, run_name="__main__")
+                body(folder)
             except SystemExit as e:
                 if e.code is None:
                     code = 0
@@ -334,7 +326,43 @@ def start(inst, model, call, session=None):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-    return Done(code, [sys.executable, str(path)]), native
+    return code
+
+
+def start(inst, model, call, session=None):
+    if model is not None:
+        inst["command"] = model["model"]
+    parts = inst["command"].split()
+    api = inst.get("_api")
+    folder = Path(call["cwd"])
+    native = session or uuid.uuid4().hex
+    if api is not None and len(parts) == 3 and parts[:2] == ["local", "stand"]:
+        path = folder / "_echo" / "local" / "stand" / (parts[2] + ".py")
+        if not path.is_file():
+            root = Path(api.project.root)
+            alt = root / "_echo" / "local" / "stand" / (parts[2] + ".py")
+            if alt.is_file():
+                path = alt
+        if path.is_file():
+            def body(where):
+                runpy.run_path(str(path), init_globals={"api": api}, run_name="__main__")
+            code = _run(inst, call, session, native, str(path), body)
+            return Done(code, [sys.executable, str(path)]), native
+    if api is not None and len(parts) >= 2 and parts[:2] != ["local", "stand"]:
+        def body(where):
+            rt = api._rt
+            same = os.path.normcase(str(where.resolve())) == os.path.normcase(str(Path(rt.root).resolve()))
+            scope = None if same else api.scope(where)
+            try:
+                code = api.dispatch(list(parts), runtime=scope or rt)
+                if code:
+                    raise SystemExit(code)
+            finally:
+                if scope is not None:
+                    scope.close()
+        code = _run(inst, call, session, native, None, body)
+        return Done(code, [sys.executable, *parts]), native
+    return script.start(inst, model, call, session)
 
 
 resume = common.resume_with(start)
@@ -350,7 +378,11 @@ def stand_registry(p: Project, models: dict, scripts=(), in_process: bool = Fals
     model adapter runs the stand script in the agent client process instead of spawning its command."""
     path = p.home / "stand.py"
     path.write_text(IN_PROCESS_STAND_ADAPTER if in_process else STAND_ADAPTER, encoding="utf-8")
-    instances = {unit: {"home": str(p.home), "type": "script", "tags": [unit],
+    script_path = p.home / "script_stand.py"
+    if in_process:
+        script_path.write_text("modelless = True\n\n" + IN_PROCESS_STAND_ADAPTER, encoding="utf-8")
+    instances = {unit: {"home": str(p.home), "type": "stand" if in_process else "script", "tags": [unit],
+                        **({"adapter": str(script_path)} if in_process else {}),
                         "command": unit + " session", "max_parallel": 16} for unit in scripts}
     if models:
         instances["stand"] = {"home": str(p.home), "type": "stand", "adapter": str(path),

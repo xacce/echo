@@ -991,6 +991,8 @@ if step == "finish":
         rid = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="opencode",
                              model="medium", request="{}")
         since = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat(timespec="seconds")
+        started = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat(timespec="seconds")
+        r.runs.update_run(rid, started=started)
         proc = mock.Mock()
         proc.poll.return_value = None
         proc.returncode = 0
@@ -1037,6 +1039,8 @@ if step == "finish":
         rid = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="claude",
                              model="medium", request="{}")
         old = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat(timespec="seconds")
+        started = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat(timespec="seconds")
+        r.runs.update_run(rid, started=started)
         transcript = self.tmp / "big-native.jsonl"
         transcript.write_text("\n".join(json.dumps(row) for row in [
             {"type": "user", "timestamp": old, "message": {"role": "user", "content": "run the tests"}},
@@ -1070,20 +1074,160 @@ if step == "finish":
             {"type": "response_item", "timestamp": "2026-01-01T00:00:01+00:00",
              "payload": {"type": "function_call_output", "call_id": "start",
                          "output": "Process running with session ID 12345\nwaiting"}},
-            {"type": "response_item", "timestamp": "2026-01-01T00:00:02+00:00",
-             "payload": {"type": "function_call", "name": "write_stdin",
-                         "arguments": json.dumps({"session_id": 12345, "chars": ""}), "call_id": "poll"}},
         ]
+        transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+        self.assertEqual(loop.pending_command(transcript), "cargo test --release")
+        self.assertTrue(loop.pending_calls(transcript)[0].background)
+        rows.append({"type": "response_item", "timestamp": "2026-01-01T00:00:02+00:00",
+                     "payload": {"type": "function_call", "name": "write_stdin",
+                                 "arguments": json.dumps({"session_id": 12345, "chars": ""}), "call_id": "poll"}})
         transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
         calls = loop.pending_calls(transcript)
         self.assertEqual([(c.key, c.command, c.timestamp, c.session) for c in calls],
                          [("poll", "cargo test --release", "2026-01-01T00:00:00+00:00", "12345")])
         rows.append({"type": "response_item", "timestamp": "2026-01-01T00:00:03+00:00",
                      "payload": {"type": "function_call_output", "call_id": "poll",
+                                 "output": "Process running with session ID 12345\nstill working"}})
+        transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+        self.assertEqual(loop.pending_command(transcript), "cargo test --release")
+        self.assertTrue(loop.pending_calls(transcript)[0].background)
+        rows.append({"type": "response_item", "timestamp": "2026-01-01T00:00:04+00:00",
+                     "payload": {"type": "function_call", "name": "write_stdin",
+                                 "arguments": json.dumps({"session_id": 12345, "chars": ""}), "call_id": "poll2"}})
+        rows.append({"type": "response_item", "timestamp": "2026-01-01T00:00:05+00:00",
+                     "payload": {"type": "function_call_output", "call_id": "poll2",
                                  "output": "Process exited with code 0"}})
         transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
         self.assertEqual(loop.pending_calls(transcript), [])
         self.assertIsNone(loop.pending_command(transcript))
+
+    def test_pending_calls_keep_a_running_codex_process_for_inactivity(self):
+        self.configure(stuck_minutes=10)
+        self.add("A")
+        self.tasks("release", "1")
+        r = self.runner()
+        r.store.move(1, "work")
+        log = r.logs / "1.log"
+        log.write_text("", encoding="utf-8")
+        rid = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="codex",
+                             model="medium", request="{}")
+        started = (datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat(timespec="seconds")
+        r.runs.update_run(rid, started=started)
+        transcript = self.tmp / "process-stuck.jsonl"
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "response_item", "timestamp": started,
+             "payload": {"type": "function_call", "name": "exec_command",
+                         "arguments": json.dumps({"cmd": "cargo test --release"}), "call_id": "start"}},
+            {"type": "response_item", "timestamp": started,
+             "payload": {"type": "function_call_output", "call_id": "start",
+                         "output": "Process running with session ID 12345\nwaiting"}},
+        ]) + "\n", encoding="utf-8")
+        old = (datetime.now(timezone.utc) - timedelta(minutes=15)).timestamp()
+        os.utime(transcript, (old, old))
+        os.utime(log, (old, old))
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.returncode = 0
+        r.active[rid] = loop.Active(rid, 1, proc, {"log": str(log)}, r.logs / "1.client.jsonl", {})
+        with mock.patch.object(loop.client, "activity", return_value=(str(transcript), None)):
+            stuck = r.stuck(r.active[rid])
+        self.assertIsNotNone(stuck)
+        self.assertIn("no activity for 15 min", stuck.why)
+        self.assertEqual((stuck.command, stuck.last), ("cargo test --release", None))
+        self.assertIn("    cargo test --release", loop.stuck_message(stuck))
+
+    def test_pending_calls_forget_a_running_codex_process_on_abort(self):
+        transcript = self.tmp / "aborted-process.jsonl"
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:00+00:00",
+             "payload": {"type": "function_call", "name": "exec_command",
+                         "arguments": json.dumps({"cmd": "cargo test"}), "call_id": "start"}},
+            {"type": "response_item", "timestamp": "2026-01-01T00:00:01+00:00",
+             "payload": {"type": "function_call_output", "call_id": "start",
+                         "output": "Process running with session ID 12345"}},
+            {"type": "event_msg", "timestamp": "2026-01-01T00:00:02+00:00",
+             "payload": {"type": "turn_aborted"}},
+        ]) + "\n", encoding="utf-8")
+        self.assertEqual(loop.pending_calls(transcript), [])
+
+    def test_stuck_ignores_calls_and_fallback_before_the_run_started(self):
+        self.configure(command_hours=0.5, stuck_minutes=10)
+        self.add("A")
+        self.tasks("release", "1")
+        r = self.runner()
+        r.store.move(1, "work")
+        log = r.logs / "1.log"
+        log.write_text("", encoding="utf-8")
+        rid = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="codex",
+                             model="medium", request="{}")
+        old = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat(timespec="seconds")
+        transcript = self.tmp / "previous-hang.jsonl"
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "user", "timestamp": old, "message": {"role": "user", "content": "old turn"}},
+            {"type": "assistant", "timestamp": old, "message": {"content": [
+                {"type": "tool_use", "id": "cargo", "name": "Bash",
+                 "input": {"command": "cargo test --release"}}]}},
+        ]) + "\n", encoding="utf-8")
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.returncode = 0
+        r.active[rid] = loop.Active(rid, 1, proc, {"log": str(log)}, r.logs / "1.client.jsonl", {})
+        with mock.patch.object(loop.client, "activity", return_value=(str(transcript), old)):
+            self.assertIsNone(r.stuck(r.active[rid]))
+        with mock.patch.object(loop.client, "activity", return_value=(None, old)):
+            self.assertIsNone(r.stuck(r.active[rid]))
+
+    def test_a_new_hang_after_a_resume_still_blocks_on_the_second_stuck(self):
+        self.configure(command_hours=0.5)
+        self.add("A")
+        self.tasks("release", "1")
+        r = self.runner()
+        r.store.move(1, "work")
+        log = r.logs / "1.log"
+        log.write_text("", encoding="utf-8")
+        transcript = self.tmp / "second-hang.jsonl"
+        old = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat(timespec="seconds")
+        started = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat(timespec="seconds")
+        hung = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat(timespec="seconds")
+
+        def active(rid):
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            proc.returncode = 0
+            r.active[rid] = loop.Active(rid, 1, proc, {"log": str(log)}, r.logs / f"{rid}.client.jsonl", {})
+
+        rid1 = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="claude",
+                              model="medium", request="{}")
+        r.runs.update_run(rid1, started=started)
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "assistant", "timestamp": hung, "message": {"content": [
+                {"type": "tool_use", "id": "first", "name": "Bash", "input": {"command": "cargo test"}}]}},
+        ]) + "\n", encoding="utf-8")
+        active(rid1)
+        with mock.patch.object(loop.client, "activity", return_value=(str(transcript), None)), \
+                mock.patch.object(loop.client, "cancel"):
+            r.watch()
+        self.assertEqual(self.task(1)["status"], "work")
+        self.assertEqual(r.runs.recent(1, 2), ["stuck"])
+        rid2 = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="claude",
+                              model="medium", request="{}")
+        r.runs.update_run(rid2, started=started)
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "user", "timestamp": old, "message": {"role": "user", "content": "old hang"}},
+            {"type": "assistant", "timestamp": old, "message": {"content": [
+                {"type": "tool_use", "id": "old", "name": "Bash", "input": {"command": "old command"}}]}},
+            {"type": "user", "timestamp": started, "message": {"role": "user", "content": "resumed"}},
+            {"type": "assistant", "timestamp": hung, "message": {"content": [
+                {"type": "tool_use", "id": "new", "name": "Bash", "input": {"command": "new hung command"}}]}},
+        ]) + "\n", encoding="utf-8")
+        active(rid2)
+        with mock.patch.object(loop.client, "activity", return_value=(str(transcript), old)), \
+                mock.patch.object(loop.client, "cancel"):
+            r.watch()
+        self.assertEqual(self.task(1)["status"], "blocked")
+        blocked = [e for e in r.runs.events(1) if e["event"] == "blocked"]
+        self.assertTrue(blocked)
+        self.assertIn("stuck twice", blocked[-1]["reason"])
 
     def test_pending_calls_discard_aborted_turns(self):
         transcript = self.tmp / "aborted.jsonl"
@@ -1111,6 +1255,8 @@ if step == "finish":
         rid = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="claude",
                              model="medium", request="{}")
         old = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat(timespec="seconds")
+        started = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat(timespec="seconds")
+        r.runs.update_run(rid, started=started)
         fresh = datetime.now(timezone.utc).isoformat(timespec="seconds")
         transcript = self.tmp / "parallel.jsonl"
         transcript.write_text("\n".join(json.dumps(row) for row in [

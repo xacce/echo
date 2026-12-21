@@ -173,6 +173,23 @@ class PendingCall:
     timestamp: str | None
     command: str | None
     session: str | None = None
+    background: bool = False  # a Codex process still running between write_stdin polls
+
+
+def parsed_time(value: str | None) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def before(timestamp: str | None, started: str | None) -> bool:
+    """Whether `timestamp` is earlier than the run's start (a call left from a previous run of the same session)."""
+    left, right = parsed_time(timestamp), parsed_time(started)
+    return left is not None and right is not None and left < right
 
 
 def command_text(name, args) -> str | None:
@@ -314,6 +331,7 @@ def pending_calls(transcript: Path | None) -> list[PendingCall] | None:
     for entry in entries:
         if aborted(entry):
             pending.clear()
+            processes.clear()
             continue
         if entry.get("type") in ("assistant", "user"):
             message = entry.get("message")
@@ -346,7 +364,13 @@ def pending_calls(transcript: Path | None) -> list[PendingCall] | None:
                 pending[key] = PendingCall(key, timestamp, command, session)
             elif kind in OUTPUT_KINDS and item.get("call_id"):
                 result(str(item["call_id"]), item.get("output", item.get("result")), timestamp)
-    return list(pending.values())
+    calls = list(pending.values())
+    represented = {call.session for call in calls if call.session}
+    for session, (command, started) in processes.items():
+        if session not in represented:
+            calls.append(PendingCall(f"process:{session}", started, command, session, background=True))
+    calls.sort(key=lambda call: call.timestamp or "")
+    return calls
 
 
 def pending_command(transcript: Path | None) -> str | None:
@@ -917,24 +941,27 @@ class Runner:
 
     def stuck(self, a: Active) -> Stuck | None:
         run = self.runs.run(a.rid)
+        started = run["started"]
         transcript, since_cmd = client.activity(self.api, a.task, run["session"])
         if transcript and transcript != run["chat"]:
             self.runs.update_run(a.rid, chat=transcript)
         chat = Path(transcript or a.job["log"])
         calls = pending_calls(Path(transcript) if transcript else None)
+        fallback = since_cmd if since_cmd and not before(since_cmd, started) else None
         if calls is None:  # no native transcript: the adapter's timestamp is all there is
-            calls, since = [], since_cmd
+            calls, since = [], fallback
         else:
-            timed = [call for call in calls if call.timestamp]
+            calls = [call for call in calls if not before(call.timestamp, started)]
+            timed = [call for call in calls if call.timestamp and not call.background]
             since = min((call.timestamp for call in timed), default=None)
             if calls and not since:
-                since = since_cmd
+                since = fallback
         if since:
             minutes = ago(since) / 60
             hours = minutes / 60
             if hours <= self.cfg["command_hours"]:
                 return None
-            timed = [call for call in calls if call.timestamp]
+            timed = [call for call in calls if call.timestamp and not call.background]
             oldest = min(timed, key=lambda call: call.timestamp) if timed else None
             exceeded = oldest.command if oldest else None
             last = next((call.command for call in reversed(calls) if call.command), None)

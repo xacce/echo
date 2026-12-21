@@ -27,7 +27,7 @@ HOOK = {"name": "hook", "description": "the project's slot steps.", "api": 1, "r
                     "slots:reserved": [{"id": "reserved", "run": "hook:reserved"}],
                     "slots:released": [{"id": "released", "run": "hook:released"}],
                     "slots:note": [{"id": "note", "run": "hook:note"}]}}
-HOOK_PY = """import json, os, subprocess
+HOOK_PY = """import json, os, subprocess, time
 from pathlib import Path
 from echo_ext.slots import state
 
@@ -45,6 +45,8 @@ def created(api, p):
         def git(*a):
             return subprocess.run(["git", "-C", p["path"], *a], capture_output=True, text=True).stdout.strip()
         p = {**p, "head": git("symbolic-ref", "-q", "--short", "HEAD") or git("rev-parse", "HEAD")}
+    if os.environ.get("SLOT_SLOW"):  # a slow preparation: other reservers come while it runs
+        time.sleep(float(os.environ["SLOT_SLOW"]))
     _log(api, "created", p)
 
 
@@ -357,11 +359,20 @@ class SlotsTest(TestCase):
         self.assertEqual((r["attempts"], r["reason"]), (1, "hook:created: failed on purpose"))
         took = datetime.fromisoformat(r["next"]) - datetime.fromisoformat(r["time"])
         self.assertEqual(took, timedelta(minutes=5))
-        for task in ("t1", "t2"):  # the pause is not over: no second attempt, whoever asks
+        slot = self.slots / "1"
+        head, events = out(slot, "rev-parse", "HEAD"), self.log()
+        synced = slot / ".claude" / "settings.local.json"  # what a sync writes
+        self.assertFalse(synced.exists())
+        for task in ("t1", "t2"):  # the pause is not over: nobody touches the slot, whoever asks
             r = self.slots_cmd(p, "reserve", task)
             self.assertEqual(r.returncode, 1)
             self.assertIn(f"next try at {self.refusal(p, 1)['next']}", r.stderr)
-        self.assertEqual(self.created_count(), 1)
+            self.assertEqual(self.log(), events)  # no handler called: neither created nor reserved
+            self.assertEqual(out(slot, "branch", "--show-current"), "")  # not switched: still detached
+            self.assertEqual(out(slot, "rev-parse", "HEAD"), head)
+            self.assertEqual(out(slot, "branch", "--list", f"task/{task}"), "")
+            self.assertFalse(synced.exists())  # not synced
+        self.assertEqual(self.refusal(p, 1)["attempts"], 1)
 
         self.pause_over(p, 1)
         self.assertEqual(self.slots_cmd(p, "reserve", "t1", SLOT_FAIL="created").returncode, 1)
@@ -375,6 +386,22 @@ class SlotsTest(TestCase):
         self.assertIn("reserved slot 1 for t1", r.stdout, r.stderr)
         self.assertFalse(self.refusals(p, 1).exists())
         self.assertEqual(self.created_count(), 3)
+
+    def test_after_the_pause_exactly_one_reserver_tries(self):
+        """Reservers that come together once the pause is over: one asks slots:created again, the others wait."""
+        p = self.proj(slots={"count": 1}, origin=False)  # no origin: no fetches racing for the same ref
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1", SLOT_FAIL="created").returncode, 1)
+        self.pause_over(p, 1)
+        env = p.env(**self.env(SLOT_FAIL="created", SLOT_SLOW="1.5"))
+        client = [sys.executable, str(p.root / "_echo" / "client" / "echo.py"), "slots", "reserve"]
+        runs = [subprocess.Popen([*client, f"t{k}"], cwd=p.root, env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, encoding="utf-8") for k in (2, 3, 4)]
+        answers = [r.communicate(timeout=120) for r in runs]
+        self.assertEqual([r.returncode for r in runs], [1, 1, 1], answers)
+        self.assertEqual(self.created_count(), 2)  # the first refusal and one more, not one per reserver
+        self.assertEqual(self.refusal(p, 1)["attempts"], 2)
+        for _, err in answers:  # each one is told to wait (the slot held, being prepared or paused)
+            self.assertIsNotNone(module("slots.slots").wait_reason(err), err)
 
     def test_the_pause_doubles_up_to_an_hour(self):
         slots = module("slots.slots")

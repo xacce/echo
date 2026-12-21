@@ -370,9 +370,13 @@ def actualize(task: dict) -> dict | None:
     """The reds run through ARC at the dev branch's head SHA now, like the arc task type's prepare: the request is
     the field `request`; {"wait": why} while it is not done, {"block": why} on its error or a refused stored request
     (the field goes, opened again the task asks anew); a dev that moved since the request restarts actualization at
-    its new head (unless a publication is already published/recovered); None when it is done and still at its commit,
-    or when there is no red to run."""
+    its new head; None when it is done and still at its commit, or when there is no red to run, or when the task's
+    plan is already published (recovered from the remote branch head too): that one resumes in the session with or
+    without its request (ARC's backstop may have removed it meanwhile), never from a new one."""
     tid, fields = str(task["id"]), task["fields"]
+    state = state_of(task)
+    if state is not None and recover_published(tid, state).get("published"):
+        return None
     while True:
         req = arc_request(fields.get("request"))
         if req is not None:
@@ -405,12 +409,8 @@ def actualize(task: dict) -> dict | None:
         if req.get("error"):
             forget_request(tid, fields)
             return {"block": f"ARC request {req['id']} at {req['commit'][:10]}: {req['error']}"}
-        if dev_commit() != req["commit"]:
+        if dev_commit() != req["commit"]:  # a published plan returned above: dev moving on is the chain's merge's
             state = state_of(task)
-            if state is not None:
-                state = recover_published(tid, state)
-            if state is not None and state.get("commit") == req["commit"] and state.get("published"):
-                return None  # a published plan resumes; dev moving on is handled by the chain's merge
             if state is not None:
                 reconcile_drop(state, tid)
             cleanup(tid, fields)
@@ -920,17 +920,16 @@ def run(tid: int) -> None:
     state = state_of(task)
     if state is not None:
         state = recover_published(tid, state)
-    published = state is not None and bool(state.get("published"))
-    if req is None:  # ARC no longer has it (its backstop: the task waited a day): a published plan needs it no more
-        if not published:
-            return restart(tid, cwd, "", "", task, state, why=f"ARC request {fields['request']} is gone (removed by "
-                                                              "ARC's backstop?): actualizing again.")
-        commit = state["commit"]
+    if state is not None and state.get("published"):
+        commit = state["commit"]  # a published plan finishes at its commit, its request needed no more (or gone)
+    elif req is None:  # ARC no longer has it (its backstop: the task waited a day)
+        return restart(tid, cwd, "", "", task, state, why=f"ARC request {fields['request']} is gone (removed by "
+                                                          "ARC's backstop?): actualizing again.")
     else:
         check_request(task, req)
         commit = req["commit"]
         why = stale(task, req)
-        if why and not published:  # a published plan finishes as published
+        if why:
             return restart(tid, cwd, commit, commit, task, state, why=f"{why}: actualizing again.")
     if state is not None and state.get("commit") != commit:
         return restart(tid, cwd, state.get("commit") or commit, commit, task, state,

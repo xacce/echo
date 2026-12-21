@@ -69,9 +69,9 @@ def request(api, argv) -> int:
                     if line.strip()]
         except OSError as e:
             raise arc.ArcError(f"--ids-file: {e}") from None
-    n = arc.request(api, a.commit, ids, explicit=a.explicit, background=a.background, budget=a.budget,
-                    key=a.key, listing=a.list)
-    print(json.dumps(arc.load(api, n), ensure_ascii=False) if a.json else n)
+    req = arc.ask(api, a.commit, ids, explicit=a.explicit, background=a.background, budget=a.budget, key=a.key,
+                  listing=a.list)  # as it was made or found: a take right after never leaves the caller without it
+    print(json.dumps(req, ensure_ascii=False) if a.json else req["id"])
     return 0
 
 

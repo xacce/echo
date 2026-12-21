@@ -1,5 +1,6 @@
 """arc: the queue in the clone's store, serve's tick on the slots tagged ARC, a run of the tests unit in the borrowed
 slot's worktree and its results, a lost run, and the task type arc through its steps and through the runner."""
+import io
 import json
 import os
 import threading
@@ -810,9 +811,26 @@ class ArcTests(TestCase):
         self.put(1, started="2000-01-01T00:00:00+00:00")
         arc_.tick(self.api)
         one = self.req(1)
-        self.assertEqual((one["state"], one["slot"]), ("done", None))
+        self.assertEqual((one["state"], one["slot"], one["cleanup"]), ("done", None, None))
         self.assertIn("the run was lost 3 times", one["error"])
         self.assertIn("slot 2 [ARC Work]: free", self.echo("slots", "status"))
+
+    def test_a_run_lost_for_the_last_time_is_not_finished_before_its_slot_is_given_back(self):
+        """The request turns done in the same change that saves the slot it still has to give back: until the slot is
+        given back it is no finished request (no take, no backstop), and a release that fails is retried."""
+        self.init_slots()
+        arc_.request(self.api, "HEAD", ["fake:t1"])
+        self.put(1, state="running", tries=arc_.TRIES - 1, slot=2, reservation="r1")
+        with mock.patch.object(arc_, "release_owned", return_value=False):
+            arc_.lost(self.api, 1)
+        one = self.req(1)
+        self.assertEqual((one["state"], one["cleanup"]), ("done", {"slot": 2, "reservation": "r1"}))
+        with self.assertRaisesRegex(arc_.ArcError, "not finished"):
+            arc_.take(self.api, 1)
+        self.assertEqual(arc_.remove(self.api, 1), "live")
+        arc_.tick(self.api)  # the slot holds another reservation (none): no longer ours, the cleanup goes
+        self.assertIsNone(self.req(1)["cleanup"])
+        self.assertEqual(arc_.take(self.api, 1)["id"], 1)
 
     def test_a_run_started_after_its_request_was_declared_lost_does_nothing(self):
         arc_.request(self.api, "HEAD", ["fake:t1"])
@@ -923,8 +941,9 @@ class ArcTests(TestCase):
         self.assertFalse((root / f"{n}.json").exists())
 
     def test_a_finished_request_nobody_took_goes_after_the_setting_untaken(self):
-        """The backstop: a finished request whose end is longer than `untaken` ago goes with its files and key; a
-        young one, a queued one and the newest stay; untaken 0 keeps them."""
+        """The backstop: a finished request whose end is longer than `untaken` ago goes with its files and key, the
+        newest too (its marker stays until a newer number); a young one and a queued one stay; untaken 0 keeps
+        them."""
         root = arc_.store(self.api).path
         old = arc_.request(self.api, self.head, ["fake:t1"], key="ko")
         young = arc_.request(self.api, self.head, ["fake:t2"])
@@ -940,9 +959,38 @@ class ArcTests(TestCase):
         self.assertEqual(arc_.numbers(self.api), [old, young, queued, older, newest])
         with mock.patch.object(arc_, "PRUNE", 0), mock.patch.object(arc_, "untaken", return_value=3600.0):
             arc_.tick(self.api)
-        self.assertEqual(arc_.numbers(self.api), [young, queued, newest])
-        self.assertFalse((root / f"{old}.log").exists())
-        self.assertIsNone(arc_.by_key(self.api, "ko"))
+            self.assertEqual(arc_.numbers(self.api), [young, queued, newest])  # newest: its marker
+            self.assertFalse((root / f"{old}.log").exists())
+            self.assertIsNone(arc_.by_key(self.api, "ko"))
+            self.assertIsNone(self.req(newest))
+            self.assertEqual(json.loads((root / f"{newest}.json").read_text(encoding="utf-8"))["queue"], arc_.GONE)
+            arc_.tick(self.api)  # still the newest: the marker stays
+            self.assertTrue((root / f"{newest}.json").exists())
+            self.assertEqual(arc_.request(self.api, self.head, ["fake:t2"]), newest + 1)
+            arc_.tick(self.api)
+        self.assertFalse((root / f"{newest}.json").exists())
+        self.assertEqual((root / arc_.REMNANTS).read_text(encoding="utf-8"), "")
+
+    def test_a_backstop_pass_reads_no_record_it_does_not_remove(self):
+        """finished.log's line times choose what the pass removes: a young request's record is never read, nor any
+        with untaken 0; so a pass's cost is what it removes, never the history kept."""
+        for _ in range(6):
+            n = arc_.request(self.api, self.head, ["fake:t1"])
+            self.put(n, state="done", ended=arc_.now())
+        arc_.tick(self.api)
+        self.assertEqual(len(arc_.finished_lines(
+            (arc_.store(self.api).path / arc_.FINISHED).read_text(encoding="utf-8"))), 6)
+        real, read = arc_.load, []
+
+        def load(api, n):
+            read.append(n)
+            return real(api, n)
+        for keep in (3600.0, None):
+            with mock.patch.object(arc_, "PRUNE", 0), mock.patch.object(arc_, "untaken", return_value=keep), \
+                    mock.patch.object(arc_, "load", load):
+                arc_.tick(self.api)
+            self.assertEqual(read, [])
+        self.assertEqual(len(arc_.numbers(self.api)), 6)
 
     def test_a_take_waits_for_an_ask_with_the_key_so_the_ask_never_answers_a_half_removed_request(self):
         n = arc_.request(self.api, self.head, ["fake:t1"], key="k1")
@@ -970,36 +1018,83 @@ class ArcTests(TestCase):
         self.assertEqual((asked, answers), ([n], [n]))  # the ask came first, with the request whole
         self.assertIsNone(arc_.by_key(self.api, "k1"))
 
-    def test_a_file_held_open_leaves_the_request_whole_and_a_key_left_behind_goes_at_the_next_pass(self):
-        """Its log held open (Windows refuses to delete it): the take answers, the request stays whole, its record
-        and its key, until the backstop removes it. A removal stopped before its key's entry went leaves the entry,
-        cleared at the next pass from finished.log's line."""
+    def test_a_file_held_open_leaves_the_request_whole_or_unreadable_never_half_and_the_next_pass_ends_it(self):
+        """Windows refusing to delete a file: the record held open leaves the request whole (a listing's rows still
+        delivered, its key still answering); once the record went, the request is unreadable whatever is left (its
+        key's entry, its log): no number or key gives a half request. Either is noted in taken.log, and the
+        backstop's next pass removes what is left."""
         root, real = arc_.store(self.api).path, Path.unlink
-        a = arc_.request(self.api, self.head, ["fake:t1"], key="ka")
-        b = arc_.request(self.api, self.head, ["fake:t2"], key="kb")
-        arc_.request(self.api, self.head, ["fake:t3"])  # the newest stays
-        for n in (a, b):
-            self.put(n, state="done", ended=self.LONG_AGO)
+        whole = arc_.request(self.api, self.head, [], listing=True, key="kw")
+        keyed = arc_.request(self.api, self.head, ["fake:t1"], key="kb")
+        logged = arc_.request(self.api, self.head, ["fake:t2"])
+        arc_.request(self.api, self.head, ["fake:t3"])  # the newest
+        self.put(whole, state="done", ended=arc_.now(), listed=1)
+        arc_.rows_file(self.api, whole).write_text(json.dumps([{"id": "fake:t1"}]), encoding="utf-8")
+        for n in (keyed, logged):
+            self.put(n, state="done", ended=arc_.now())
             (root / f"{n}.log").write_text("out", encoding="utf-8")
-        refused = {f"{a}.log", Path(arc_.key_file("kb")).name}
+        refused = {(arc_.BUDGETED, f"{whole}.json"), (arc_.KEYS, Path(arc_.key_file("kb")).name),
+                   (root.name, f"{logged}.log")}
 
         def unlink(path, missing_ok=False):
-            if path.name in refused:
+            if (path.parent.name, path.name) in refused:
                 raise PermissionError(13, "in use", str(path))
             return real(path, missing_ok=missing_ok)
         with mock.patch.object(Path, "unlink", unlink):
-            self.assertEqual((arc_.take(self.api, a)["id"], arc_.take(self.api, b)["id"]), (a, b))
-        self.assertEqual(self.req(a)["key"], "ka")  # whole: record and key
-        self.assertEqual(arc_.by_key(self.api, "ka")["id"], a)
-        self.assertIsNone(self.req(b))  # its records went, its key's entry did not
+            self.assertEqual([arc_.take(self.api, n)["id"] for n in (whole, keyed, logged)], [whole, keyed, logged])
+        self.assertEqual(arc_.by_key(self.api, "kw")["id"], whole)  # whole: record, key, rows
+        self.assertEqual(json.loads(self.echo("arc", "rows", str(whole))), [{"id": "fake:t1"}])
+        self.assertIsNone(self.req(keyed))  # unreadable, its key's entry left: no key
         self.assertTrue((root / arc_.key_file("kb")).exists())
-        self.assertIsNone(arc_.by_key(self.api, "kb"))  # an entry whose request is gone is no key
-        self.assertEqual(arc_.finished_lines((root / arc_.FINISHED).read_text(encoding="utf-8")),
-                         {a: (self.LONG_AGO, "ka"), b: (self.LONG_AGO, "kb")})
-        arc_.tick(self.api)
-        self.assertIsNone(self.req(a))
+        self.assertIsNone(arc_.by_key(self.api, "kb"))
+        self.assertIsNone(self.req(logged))
+        self.assertTrue((root / f"{logged}.log").exists())
+        self.assertEqual(set(arc_.finished_lines((root / arc_.REMNANTS).read_text(encoding="utf-8"))),
+                         {whole, keyed, logged})
+        with mock.patch.object(arc_, "PRUNE", 0):
+            arc_.tick(self.api)
+        self.assertEqual([self.req(n) for n in (whole, keyed, logged)], [None, None, None])
+        self.assertFalse(arc_.rows_file(self.api, whole).exists())
+        self.assertFalse((root / f"{logged}.log").exists())
         self.assertEqual(list((root / arc_.KEYS).iterdir()), [])
-        self.assertEqual(arc_.finished_lines((root / arc_.FINISHED).read_text(encoding="utf-8")), {})
+        self.assertEqual((root / arc_.REMNANTS).read_text(encoding="utf-8"), "")
+
+    def test_a_listing_whose_rows_cannot_be_read_is_not_taken(self):
+        n = arc_.request(self.api, self.head, [], listing=True)
+        arc_.request(self.api, self.head, ["fake:t1"])
+        self.put(n, state="done", ended=arc_.now(), listed=1)
+        arc_.rows_file(self.api, n).write_text(json.dumps([{"id": "fake:t1"}]), encoding="utf-8")
+        real = Path.read_text
+
+        def read_text(path, *a, **kw):
+            if path == arc_.rows_file(self.api, n):
+                raise PermissionError(13, "in use", str(path))
+            return real(path, *a, **kw)
+        with mock.patch.object(Path, "read_text", read_text):
+            with self.assertRaisesRegex(arc_.ArcError, "its rows are unreadable"):
+                arc_.take(self.api, n)
+        self.assertEqual(self.req(n)["id"], n)  # nothing removed: taken again, with its rows
+        self.assertEqual(arc_.take(self.api, n)["rows"], [{"id": "fake:t1"}])
+
+    def test_an_ask_answers_the_request_as_made_and_rows_of_one_taken_say_no_such_request(self):
+        """`arc request --json` prints the request as it was under the enqueue lock, also when a take removes it right
+        after; `arc rows N` and `arc rows N --drop` of a request taken meanwhile say no such request."""
+        cli = module("arc.cli")
+        real = arc_.ask
+
+        def ask(api, *a, **kw):
+            got = real(api, *a, **kw)
+            self.put(got["id"], state="done", ended=arc_.now(), listed=0)
+            arc_.rows_file(api, got["id"]).write_text("[]", encoding="utf-8")
+            arc_.take(api, got["id"])  # another caller took it before the CLI printed
+            return got
+        with mock.patch.object(arc_, "ask", ask), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            cli.request(self.api, ["--commit", self.head, "--list", "--key", "k1", "--json"])
+        printed = json.loads(out.getvalue())
+        self.assertEqual((printed["id"], printed["key"], printed["state"]), (1, "k1", "queued"))
+        for drop in (False, True):
+            with self.assertRaisesRegex(arc_.ArcError, "no such request"):
+                arc_.drop_rows(self.api, 1) if drop else arc_.rows(self.api, 1)
 
     def test_a_round_writes_the_last_number_so_no_later_round_scans_the_history(self):
         """No last.json (an ARC before it, or lost), no backstop pass due: the next round writes it under the enqueue

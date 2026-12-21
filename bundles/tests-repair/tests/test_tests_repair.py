@@ -307,13 +307,20 @@ class TestsRepairTests(TestCase):
         self.assertEqual(self.prepare(), {"wait": "ARC request 6 queued"})
 
     def test_a_published_plan_finishes_without_its_request(self):
+        """Published, its release failed (blocked); ARC's backstop removed the request and dev moved on with another
+        red meanwhile: opened again, prepare asks no new request and the session releases the published plan."""
         self.arc(**{"py:a": "failed"})
         self.files = {"py:a": "tests/a.py"}
         self.mark("py:a")
         self.fail_release = 1
         self.flow.run_as_agent(12, {self.repair.TYPE: self.repair.run})
         self.assertTrue(self.task["fields"]["repair_state"]["published"])
-        self.req = None  # removed by ARC's backstop while the task was blocked
+        self.req, self.next_req = None, 6  # removed by ARC's backstop while the task was blocked
+        self.head = NEW
+        self.perma_file = json.dumps({"py:a": {}, "py:b": {}})  # another red at the new head
+        self.flow.slot_for = lambda *a: Path("slot12")
+        self.assertEqual(self.prepare(), {"cwd": "slot12", "input": "tests-repair"})
+        self.assertFalse([e for e in self.echoed if e[:2] == ("arc", "request")])  # never a new request
         self.repair.run(12)  # the published plan needs it no more: released, done
         self.assertEqual((len(self.plans), self.release_calls), (1, 2))
         self.assertEqual(self.calls[-1], ("move", "12", "done"))

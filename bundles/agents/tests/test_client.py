@@ -300,6 +300,17 @@ class Calls(TestCase):
         waited = client.call(self.config, api=limited_api)
         self.assertEqual((waited["outcome"], waited["free_at"], waited["why"]),
                          ("limited_wait", reset.isoformat(), f"limit until {reset.strftime('%H:%M')}"))
+        both_api = self.configure({"a-busy": self.instance("a-busy", 1),
+                                   "b-limit": self.instance("b-limit", limits={"resets_at": reset.isoformat()})})
+        job = client.normalize(self.config, self.p.root)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(both_api, job, "both-holder")
+            self.assertEqual(answer["chosen"], ["a-busy", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            both = client.call(self.config, api=both_api)
+            self.assertEqual((both["outcome"], both["why"]),
+                             ("no_candidate", f"limit: b-limit until {reset.strftime('%H:%M')}; "
+                                              "busy: a-busy 1/1 (max_parallel)"))
 
     def test_health_threshold_reservation_and_first_release(self):
         future = datetime.now(timezone.utc) + timedelta(hours=2)

@@ -336,10 +336,11 @@ def explain(facts, filters=None, unmatched=None):
         if "reserved" in reasons:
             reserved.append((name, fact["reserved_at"]))
     parts = []
+    many = len(facts) > 1
     if health:
         parts.append("health: " + ", ".join(health))
     if limits:
-        if len(limits) == 1:
+        if len(limits) == 1 and not many:
             _, at = limits[0]
             parts.append(f"limit until {_clock(at)}" if at else "limit")
         else:
@@ -348,7 +349,7 @@ def explain(facts, filters=None, unmatched=None):
     if busy:
         parts.append("busy: " + ", ".join(busy))
     if reserved:
-        if len(reserved) == 1:
+        if len(reserved) == 1 and not many:
             _, at = reserved[0]
             parts.append(f"reserved until {_clock(at)}" if at else "reserved")
         else:

@@ -253,10 +253,103 @@ def classify(inst, log, code):
 """
 
 
-def stand_registry(p: Project, models: dict, scripts=()):
-    """Private machine with a custom adapter for stand-in models and real unit command instances."""
+IN_PROCESS_STAND_ADAPTER = """import io
+import os
+import runpy
+import sys
+import traceback
+import uuid
+from pathlib import Path
+from echo_ext.agents.adapters import common, script
+from echo_ext.agents.adapters.script import export, limits, reply, safe_point, spend
+
+
+class Done:
+    echo_group = None
+
+    def __init__(self, code, args):
+        self.pid = os.getpid()
+        self.returncode = code
+        self.args = args
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def health(inst):
+    return True
+
+
+def start(inst, model, call, session=None):
+    inst["command"] = model["model"]
+    parts = inst["command"].split()
+    if len(parts) != 3 or parts[:2] != ["local", "stand"]:
+        return script.start(inst, model, call, session)
+    unit, command, name = parts
+    folder = Path(call["cwd"])
+    path = folder / "_echo" / "local" / "stand" / (name + ".py")
+    if not path.is_file() or inst.get("_api") is None:
+        return script.start(inst, model, call, session)
+    native = session or uuid.uuid4().hex
+    env = {**common.environment(inst, {}), "ECHO_AGENT_SESSION": native,
+           "ECHO_AGENT_RESUME": session or ""}
+    saved_env = {k: os.environ.get(k) for k in env}
+    saved_io = sys.stdin, sys.stdout, sys.stderr, sys.argv
+    cwd = os.getcwd()
+    code = 0
+    try:
+        os.environ.update(env)
+        os.chdir(folder)
+        sys.argv = [str(path)]
+        with open(call["log"], "w", encoding="utf-8") as out:
+            sys.stdin = io.StringIO(common.prompt(inst, call, session))
+            sys.stdout = out
+            sys.stderr = out
+            try:
+                runpy.run_path(str(path), init_globals={"api": inst.get("_api")}, run_name="__main__")
+            except SystemExit as e:
+                if e.code is None:
+                    code = 0
+                elif isinstance(e.code, int):
+                    code = e.code
+                else:
+                    print(e.code, file=sys.stderr)
+                    code = 1
+            except BaseException:
+                traceback.print_exc()
+                code = 1
+            finally:
+                try:
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+    finally:
+        sys.stdin, sys.stdout, sys.stderr, sys.argv = saved_io
+        os.chdir(cwd)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return Done(code, [sys.executable, str(path)]), native
+
+
+resume = common.resume_with(start)
+
+
+def classify(inst, log, code):
+    return common.final_error(log, code, lambda event: None) if code else "other"
+"""
+
+
+def stand_registry(p: Project, models: dict, scripts=(), in_process: bool = False):
+    """Private machine with a custom adapter for stand-in models and real unit command instances; in_process: the
+    model adapter runs the stand script in the agent client process instead of spawning its command."""
     path = p.home / "stand.py"
-    path.write_text(STAND_ADAPTER, encoding="utf-8")
+    path.write_text(IN_PROCESS_STAND_ADAPTER if in_process else STAND_ADAPTER, encoding="utf-8")
     instances = {unit: {"home": str(p.home), "type": "script", "tags": [unit],
                         "command": unit + " session", "max_parallel": 16} for unit in scripts}
     if models:

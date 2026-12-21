@@ -240,7 +240,7 @@ class EndToEnd(TestCase):
         self.p = self.project(units=["matt-flow", "runner"], files={"_echo/local/src/hooks.py": ON_MERGED})
         self.agent, self.pick = stand_in(self.p, "agent", FAKE_AGENT), stand_in(self.p, "pick", PICK)  # committed below
         testkit.stand_registry(self.p, {**dict.fromkeys(("low", "medium", "high", "review"), self.agent),
-                                        "text": self.pick}, ["matt-flow"])
+                                        "text": self.pick}, ["matt-flow"], in_process=True)
         self.tmp = self.p.tmp
         self.repo = self.p.root
         (self.tmp / "gh.py").write_text(FAKE_GH, encoding="utf-8")

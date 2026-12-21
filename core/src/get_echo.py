@@ -1,6 +1,6 @@
 """get-echo.py: puts an echo release on this machine. ECHO_HOME (default ~/.echo) gets the key echo releases are
 signed with, every artifact of the release in its store and bin/echo-install; then, in a git project:
-`~/.echo/bin/echo-install init --release <version>`. Needs Python 3.11+, git and ssh-keygen; only the standard library.
+`~/.echo/bin/echo-install init --release <version>`. Needs Python 3.11+, git 2.31+ and ssh-keygen; only the standard library.
 
 `echo release` writes the release's values into RELEASE and attaches this file to the GitHub Release; the core
 artifact it downloads is checked against the sha256 written here, the rest against the signed manifest.

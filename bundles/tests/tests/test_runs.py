@@ -759,6 +759,14 @@ class AdapterTests(TestsProject, TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("adapter bad (local:bad): list 0 test(s): the contract holds", r.stdout)
 
+    def test_adapter_check_accepts_an_incomplete_listing_object_and_names_its_reason(self):
+        listing = ('json.dumps({"tests": [{"id": "d", "file": "base.fake"}], '
+                   '"incomplete": "module did not import"})')
+        r = self.check_of(adapter_source(listing))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("adapter bad (local:bad): list 1 test(s), incomplete: module did not import, run d: "
+                      "the contract holds", r.stdout)
+
     def test_adapter_check_names_a_path_that_is_not_repo_relative(self):
         """`--task` and lint match `file` against `git diff --name-only`: a path that only looks right never does."""
         for bad in ("C:/a/b.py", "tests\\sub\\test_x.py", "./tests/test_x.py", "tests//test_x.py"):
@@ -773,6 +781,7 @@ class AdapterTests(TestsProject, TestCase):
                 ('json.dumps([{"id": "d", "file": "missing.fake"}])', GOOD_REPORT, "list: d: no such file: missing.fake"),
                 ('json.dumps([{"id": "d", "file": "base.fake"}, {"id": "d", "file": "base.fake"}])', GOOD_REPORT,
                  "list: id d is listed 2 times"),
+                ('json.dumps({"tests": []})', GOOD_REPORT, "list: JSON object without an incomplete reason"),
                 (GOOD_LIST, "'not json'", "run d: the report is not JSON"),
                 (GOOD_LIST, "json.dumps({})", "run d: the report has no result for the id it was given"),
                 (GOOD_LIST, 'json.dumps({"d": {"result": "passed"}})', "run d: no seconds (a number)")):

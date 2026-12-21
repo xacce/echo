@@ -38,6 +38,41 @@ same on every file system, the exact key is compared) and returned instead of a 
 after a stop (or whose earlier `arc request` process outlived it) gets the one request; the same key for another
 commit, tests, mode or budget is refused as a conflict.
 
+Numbers: last.json {id} is the last number given (written under the enqueue lock after the request is saved); a new
+request takes the next one above it and above the consecutive top-level N.json an older ARC copy left without it, so a
+number is never given twice, even once its request is gone. The history is scanned once, when last.json is missing:
+each round writes last.json again under the enqueue lock when it says another number (missing, or an older copy's).
+
+A request is a passing thing: it lives while someone waits for its answer, and once the answer is taken it is gone
+with all its files (N.log, N.exec.log, N.rows.json, its v2/v3 record, N.json, its key's entry while that names it, its
+lock files); `show N` and `show --key K` then say "no such request", as for a number or a key never given. It ends
+one of three ways: the caller that read the answer takes it once it saved what it needs (`arc take N`: the answer,
+then the removal; a request not finished is refused); the arc task type's finish ran its callback (ARC delivered the
+answer itself); or nobody took it: a finished request (done, no slot left to give back) that ended longer ago than
+the setting `untaken` (seconds, default a day; 0 keeps it) goes by the backstop, so an abandoned one never piles up.
+A removal takes the enqueue lock, then the request's key, so an ask with a key, `rows` and a removal never cross.
+First the request can no longer be read, in one step: its v2/v3 record unlinked (its top-level reservation names a
+queue: nothing to load), else its N.json unlinked or, for the newest request (no number above it), replaced by a marker
+(state done, `queue` gone, no key: no request to this ARC; an older ARC copy gives the number above the highest
+top-level N.json, which therefore stays while no number is above it). A file held open there leaves the request
+whole. Then its key's entry, its log, exec log and rows, its top-level N.json (not the newest's). A take of a listing
+reads its rows first: unreadable rows refuse the take, nothing removed.
+
+The dispatcher's index (index.json, written only by the holder of `serve`, only when it changed) {seen, live, swept}:
+`seen` the last number it took in, `live` the requests that may still need a dispatcher (not done, or a slot to give
+back), `swept` the backstop's last pass. A round reads the live requests and the numbers given since `seen`, never
+the history: every request, an older copy's too, leaves a top-level N.json under the enqueue lock, so the numbers above
+`seen` are all there is new. A missing or unreadable index is built again from the history once (on upgrade: every
+finished request then goes to the backstop). A request leaving the index (finished, or gone: taken before the round
+saw it finish) is noted in finished.log (a line `N ENDED [KEY]`, appended under the key `finished`; an append that
+fails keeps it live, said, and the next round appends again). A take whose removal left something (a file held open,
+the newest's marker) notes it in taken.log (the same lines). Only the backstop's pass reads them, at most every PRUNE
+seconds: every line of taken.log (few), and the lines of finished.log that ended longer than `untaken` ago, chosen by
+the line's time (no younger request is read; `untaken` 0: none), each request removed (the line keeps its key, for
+the entry of a removal that stopped before it went); a line goes once nothing of its request is left, one whose
+removal left something moves to taken.log, and each file is rewritten with the lines kept and those appended
+meanwhile.
+
 serve (a runner service, runner:services) holds the store's key `serve` while it runs, and stamps serve.json {pid,
 api, beat} every round: one dispatcher at a time (`arc tick` takes the same key). Each round (`tick`): a request whose run is gone is freed and queued again, TRIES
 times at most, then an error; then the queued foreground ones in order go onto free slots tagged ARC (slots'
@@ -59,13 +94,14 @@ args...]`), `explicit` (optional, true: the request is explicit with the budget 
 the run's report; matt-flow:arc's answer says `explicit` where the unit takes it). Its prepare queues the request
 (field `request`; a foreground one) and answers `wait` while it is not done; bad fields or a
 commit that is none answer `block`. A request that ended with an error is asked again, REQUESTS requests in all (field
-`errors`: how many ended so). Then a script agent runs (`arc show N`: the request into the run's log) and the
-finish hands the results to the callback, JSON {task, request} on stdin: it passes, its output and the summary are the
-task's result and the task is done; it fails, the task is blocked. The last request still has an error: an explicit
-task hands it to the callback all the same (`error` set, no results: the comparison failed, every test unchecked, the
-callback says so and goes on); any other task is blocked (the callback is not called then). Blocked on a request that
-ended with an error, the task forgets it (fields `request`, `errors`): opened again, it starts a new series of requests;
-blocked on its callback, opened again it hands the same request to the callback again."""
+`errors`: how many ended so); the task is done with the one that ended so, which is removed. Then a script agent runs
+(`arc show N`: the request into the run's log) and the finish hands the results to the callback, JSON {task, request}
+on stdin: it passes, its output and the summary are the task's result and the task is done, and the request is removed
+(ARC delivered its answer); it fails, the task is blocked. The last request still has an error: an explicit task hands
+it to the callback all the same (`error` set, no results: the comparison failed, every test unchecked, the callback
+says so and goes on); any other task is blocked (the callback is not called then). Blocked on a request that ended
+with an error, the task forgets it (fields `request`, `errors`) and removes it: opened again, it starts a new series of
+requests; blocked on its callback, opened again it hands the same request to the callback again."""
 import contextlib
 import hashlib
 import io
@@ -73,6 +109,7 @@ import json
 import math
 import os
 import re
+import sys
 import tempfile
 import time
 import uuid
@@ -90,8 +127,16 @@ STORE = "requests"
 QUEUE = "v2"  # background requests: older dispatchers read only top-level *.json and never see them
 BUDGETED = "v3"  # requests with a budget or a listing: dispatchers before them read v2 and never see them
 QUEUES = (BUDGETED, QUEUE)
-API = 5  # this dispatcher's queue: it reads v3 (unit.json api)
+API = 5  # the queue this dispatcher reads: v3 since unit api 5 (serve.json's api)
 KEYS = "keys"  # keys/DIGEST.json: {key, id} of the request made with the idempotency key
+LAST = "last.json"  # {id}: the last number given; never given again
+INDEX = "index.json"  # the dispatcher's {seen, live, swept}
+FINISHED = "finished.log"  # the requests that left the index: a line `N ENDED [KEY]` each (key `finished`)
+REMNANTS = "taken.log"  # the taken requests whose removal left a file (held open, the newest's marker): `N ENDED [KEY]`
+UNTAKEN = 24 * 3600.0  # the setting untaken's default: seconds a finished request nobody took is kept after its end
+PRUNE = 600  # seconds between two passes of the backstop
+GONE = "gone"  # the `queue` of the marker the newest request leaves when it is removed
+TAKEN = "taken: removed by a newer ARC"  # the marker's error, for an older ARC copy that reads it
 DISPATCHER = "serve.json"  # {pid, api, beat}: the live serve stamps it every round
 SEEN = 300  # seconds: a serve.json stamped longer ago names no live dispatcher
 AUTO = "auto"  # budget: sized by the run from its tests (tests run --budget auto)
@@ -146,7 +191,7 @@ def load(api, n: int) -> dict | None:
         req = json.loads(p.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
-    return None if req.get("queue") in QUEUES else req
+    return None if req.get("queue") else req  # a v2/v3 request's reservation, or a removed request's marker
 
 
 def save(api, req: dict) -> None:
@@ -174,12 +219,50 @@ def changing(api, n: int):
 
 
 def numbers(api) -> list[int]:
+    """Every request kept: the whole history (`arc list`, and the index or last.json built once); a round reads the
+    index."""
     root = store(api).path
     out = {int(p.stem) for p in root.glob("*.json") if p.stem.isdigit()}
     for q in QUEUES:
         if (root / q).is_dir():
             out |= {int(p.stem) for p in (root / q).glob("*.json") if p.stem.isdigit()}
     return sorted(out)
+
+
+def given(api) -> int | None:
+    """last.json's number; None when there is none (or it is unreadable)."""
+    try:
+        return int(json.loads((store(api).path / LAST).read_text(encoding="utf-8"))["id"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def last_id(api) -> int:
+    """The last number given (the caller holds the enqueue lock): last.json's, then the consecutive top-level N.json
+    above it an older ARC copy left without writing it; the history only when there is no last.json."""
+    root = store(api).path
+    n = given(api)
+    if n is None:
+        n = max(numbers(api), default=0)
+    while (root / f"{n + 1}.json").exists():
+        n += 1
+    return n
+
+
+def pin_last(api, strict: bool = True) -> int:
+    """The last number given (the caller holds the enqueue lock), written to last.json when that says another (none,
+    or below a number an older copy gave): such a number is never given again once its request is gone, and the next
+    last_id scans no history. A write that fails raises (OSError); not STRICT, it is said and the number returned (the
+    next round writes it)."""
+    n = last_id(api)
+    if given(api) != n:
+        try:
+            store(api).write(LAST, json.dumps({"id": n}))
+        except OSError as e:
+            if strict:
+                raise
+            print(f"arc: {LAST} not written ({n}): {e}", flush=True)
+    return n
 
 
 def key_file(key: str) -> str:
@@ -216,14 +299,39 @@ def checked_budget(budget):
     return float(budget)
 
 
+def finished(req: dict) -> bool:
+    """No dispatcher has to act on REQ again: done, no slot left to give back."""
+    return req.get("state") == "done" and not req.get("cleanup")
+
+
+def note_finished(api, n: int, req: dict | None, name: str = FINISHED) -> None:
+    """Request N (REQ; None: gone, taken before a round saw it finish) left the index: its line `N ENDED [KEY]` in
+    finished.log (NAME: taken.log, for a taken one a removal left files of), the backstop's to read (a line twice is
+    one). OSError when it could not be appended: the caller appends it again later."""
+    key = (req or {}).get("key")
+    line = f"{n} {(req or {}).get('ended') or now()}" + (f" {key}" if isinstance(key, str) and KEY_RE.match(key)
+                                                         else "")
+    with store(api).lock(key="finished"):
+        store(api).append(name, line)
+
+
 def request(api, commit: str, tests: list[str], explicit: bool = False, background: bool = False,
             budget: float | str | None = None, key: str | None = None, listing: bool = False) -> int:
+    """The number of the request ask makes (or finds by its key)."""
+    return ask(api, commit, tests, explicit=explicit, background=background, budget=budget, key=key,
+               listing=listing)["id"]
+
+
+def ask(api, commit: str, tests: list[str], explicit: bool = False, background: bool = False,
+        budget: float | str | None = None, key: str | None = None, listing: bool = False) -> dict:
     """Queues a run of `tests` at `commit` on this set; its number. explicit: a fresh run, outcomes from its report
     (needs the tests unit api 3). background: it yields to every other request (serve starts it only when no
     foreground one is queued) and its run borrows no parallel slots. budget: an explicit run's wall seconds (None:
     the setting explicit_budget; AUTO: sized by the run from its tests, tests unit api 4). listing: no tests, the
     run lists the commit's tests (tests unit api 4). key: the caller's idempotency key: the request made with it is
-    returned (the same commit, tests, mode and budget, else a conflict), never a second one."""
+    returned (the same commit, tests, mode and budget, else a conflict), never a second one; once that request is
+    taken (or gone by the backstop), the key makes a new one. The caller takes the answer (`take`) once it saved what
+    it needs. The request as it was under the enqueue lock: a take right after never leaves the caller without it."""
     tests = list(dict.fromkeys(t for t in tests if t))
     if listing and (tests or explicit or budget is not None):
         raise ArcError("a listing request (--list) takes no tests, --explicit or --budget")
@@ -252,8 +360,8 @@ def request(api, commit: str, tests: list[str], explicit: bool = False, backgrou
                 differs = [k for k, v in wanted.items() if had.get(k, False if k == "list" else None) != v]
                 if differs:
                     raise ArcError(f"the key {key} is request {had['id']}, with another {', '.join(differs)}")
-                return had["id"]
-        n = max(numbers(api), default=0) + 1
+                return had
+        n = last_id(api) + 1
         req = {"id": n, "key": key, **wanted, "build": str(api.set.path), "tests_api": tests_api, "state": "queued",
                "made": now(), "tries": 0, "slot": None, "path": None, "reservation": None, "cleanup": None,
                "started": None, "ended": None, "results": {}, "bounds": {}, "error": None, "waits": None,
@@ -264,7 +372,8 @@ def request(api, commit: str, tests: list[str], explicit: bool = False, backgrou
         if queue_of(req):
             reserve(api, req)
         save(api, req)
-    return n
+        store(api).write(LAST, json.dumps({"id": n}))  # last: a stop before it leaves N.json, which last_id finds
+    return req
 
 
 def is_background(req: dict) -> bool:
@@ -396,12 +505,16 @@ def lost(api, n: int) -> None:
         slot, reservation = req["slot"], req.get("reservation")
         req["tries"] += 1
         req.update(slot=None, path=None, reservation=None, started=None)
+        if slot is not None:  # in the same change: never finished (taken, removed) before its slot is given back
+            req["cleanup"] = {"slot": slot, "reservation": reservation}
         if req["tries"] >= TRIES:
             req.update(state="done", ended=now(), error=f"the run was lost {req['tries']} times")
         else:
             req["state"] = "queued"
-    if slot is not None and not release_owned(api, slot, reservation):
-        note_cleanup(api, n, slot, reservation)
+    if slot is not None and release_owned(api, slot, reservation):
+        with changing(api, n) as cur:
+            if cur is not None and cur.get("cleanup") == {"slot": slot, "reservation": reservation}:
+                cur["cleanup"] = None
 
 
 def start_run(api, n: int) -> None:
@@ -530,12 +643,69 @@ def start_background(api, req: dict, last: int) -> Outcome:
     return claim(api, req, lambda: not new_foreground(api, last))
 
 
+class Index:
+    """The dispatcher's index.json (the module's doc): only the holder of `serve` reads it to dispatch and writes it.
+    It holds what a round needs, never the finished history: a round's cost is its live requests."""
+
+    def __init__(self, seen: int = 0, live=(), swept: str | None = None):
+        self.seen, self.live, self.swept = seen, set(live), swept
+        self.saved = None  # the text on disk: a round that changed nothing writes nothing
+
+    @classmethod
+    def of(cls, api) -> "Index":
+        """The saved index; none (a new store, an upgrade) or an unreadable one: built from the history, once (its
+        finished requests noted in finished.log again, for the backstop: a line twice is one)."""
+        try:
+            text = (store(api).path / INDEX).read_text(encoding="utf-8")
+            d = json.loads(text)
+            idx = cls(int(d["seen"]), (int(n) for n in d["live"]), d.get("swept"))
+            idx.saved = text
+            return idx
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            pass
+        with store(api).lock():
+            seen = pin_last(api, strict=False)
+        idx = cls(seen)
+        for n in numbers(api):
+            if n <= seen:
+                idx.take(api, n, load(api, n))
+        return idx
+
+    def write(self, api) -> None:
+        text = json.dumps({"seen": self.seen, "live": sorted(self.live), "swept": self.swept})
+        if text != self.saved:
+            store(api).write(INDEX, text)
+            self.saved = text
+
+    def take(self, api, n: int, req: dict | None) -> dict | None:
+        """Request N as just read (REQ), live in the index or new to it, sorted in: live while a dispatcher may still
+        have to act on it (not finished); else (finished, or gone: taken before a round saw it finish, or a marker)
+        noted for the backstop (note_finished) and out of the index, but a note that fails keeps it live (said), so
+        the next round notes it again. REQ."""
+        if req is not None and not finished(req):
+            self.live.add(n)
+            return req
+        try:
+            note_finished(api, n, req)
+        except OSError as e:
+            print(f"arc: request {n} left the index, not noted in {FINISHED} yet: {e}", flush=True)
+            self.live.add(n)
+            return req
+        self.live.discard(n)
+        return req
+
+
 def round_(api) -> None:
-    """One dispatch round (the caller holds `serve`): pending slot cleanups retried and lost runs back in the queue;
-    one snapshot of the queued records (ids and high-water mark taken under the enqueue lock); then the foreground
-    requests in order; then the background ones, in order, each only while no foreground request is queued (checked
-    among the consecutive ids allocated after the snapshot)."""
-    for n in numbers(api):
+    """One dispatch round (the caller holds `serve`), over the index's live requests only: pending slot cleanups
+    retried and lost runs back in the queue; one snapshot of the queued records (the numbers given since the index's
+    `seen` taken in under the enqueue lock, the high-water mark); then the foreground requests in order; then the
+    background ones, in order, each only while no foreground request is queued (checked among the consecutive ids
+    allocated after the snapshot). last.json is written again when it says another number than the last given (so no
+    later round scans the history). A request seen finished (or gone) leaves the index for the backstop (one whose note
+    failed stays live and is noted again). The index is saved before the dispatch; then the backstop's pass, when due
+    (its failure is said, never the round's)."""
+    idx = Index.of(api)
+    for n in sorted(idx.live):
         req = load(api, n)
         if req is None:
             continue
@@ -544,13 +714,28 @@ def round_(api) -> None:
         if req["state"] in ("starting", "running"):
             lost(api, n)
     with store(api).lock():
-        nums = numbers(api)
-    last = max(nums, default=0)
+        last = pin_last(api, strict=False)
+    idx.live.update(range(idx.seen + 1, last + 1))
+    idx.seen = max(idx.seen, last)
     snapshot = []
-    for n in nums:
-        req = load(api, n)
-        if req and req["state"] == "queued":
+    for n in sorted(idx.live):
+        req = idx.take(api, n, load(api, n))
+        if req is not None and req["state"] == "queued":
             snapshot.append(req)
+    idx.write(api)
+    dispatch(api, snapshot, last)
+    if due(idx):
+        idx.swept = now()
+        try:
+            prune(api, idx)
+        except Exception as e:  # noqa: BLE001: the backstop never stops the dispatch; the next pass tries again
+            print(f"arc: the backstop's pass failed: {type(e).__name__}: {e}", flush=True)
+        idx.write(api)
+
+
+def dispatch(api, snapshot: list[dict], last: int) -> None:
+    """The queued requests of the snapshot (LAST its high-water mark) onto free ARC slots: the foreground ones in
+    order, then the background ones while no foreground one is queued."""
     foreground = [r for r in snapshot if not is_background(r)]
     background = [r for r in snapshot if is_background(r)]
     if not start_foreground(api, foreground):
@@ -567,6 +752,206 @@ def round_(api) -> None:
         if outcome == "foreground":
             hold_background(api, background[i:])
         return
+
+
+# --- the end of a request ---
+
+def untaken(api) -> float | None:
+    """The setting untaken: seconds a finished request nobody took is kept after its end; None: kept (0)."""
+    keep = float(api.settings.get("untaken", UNTAKEN))
+    return keep if keep > 0 else None
+
+
+def due(idx: Index) -> bool:
+    """The backstop's pass is due: the last one is PRUNE seconds ago (or there was none). It runs with the setting
+    untaken 0 too: the remnants of taken requests (a marker, a key's entry) are cleared all the same."""
+    return not (idx.swept and since(idx.swept) < PRUNE)
+
+
+def since(stamp: str | None) -> float:
+    """Seconds since STAMP; 0 for none or one that is no time (kept, never taken as old)."""
+    try:
+        return age(stamp)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def finished_lines(text: str) -> dict[int, tuple[str, str | None]]:
+    """finished.log's lines {N: (ended, key)}; a line that is no `N ENDED [KEY]` is left out, a number twice is one (a
+    key any of its lines names is kept)."""
+    out = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) in (2, 3) and parts[0].isdigit():
+            key = parts[2] if len(parts) == 3 and KEY_RE.match(parts[2]) else None
+            ended, had = out.get(int(parts[0]), (parts[1], None))
+            out[int(parts[0])] = (ended, had or key)
+    return out
+
+
+def finished_line(n: int, ended: str, key: str | None) -> str:
+    return f"{n} {ended}" + (f" {key}" if key else "") + "\n"
+
+
+def prune(api, idx: Index) -> None:
+    """The backstop's pass (the caller saw it due): last.json first raised to the last number given (pin_last), so a
+    number a removal frees is never given again; then every line of taken.log (a taken request's remnants: few) and
+    the lines of finished.log that ended longer than the setting untaken ago (by the line's time: no record of a
+    younger one is read; untaken 0: none), each request removed (remove)."""
+    with store(api).lock():
+        pin_last(api)
+    settle(api, idx, REMNANTS, lambda ended: True)
+    keep = untaken(api)
+    if keep is not None:
+        settle(api, idx, FINISHED, lambda ended: since(ended) > keep)
+
+
+def settle(api, idx: Index, name: str, due_) -> None:
+    """The lines of the log NAME (finished.log or taken.log) whose ENDED is DUE_, each request removed: its line goes
+    once nothing of it is left (or it turned out not finished: live in the index again, its finish notes it again);
+    one whose removal left a file (held open, the newest's marker) moves to taken.log, tried at every pass; a request
+    left whole (a file held open) keeps its line. The log is then rewritten under its key with the lines kept and the
+    ones appended during the pass; a line goes only once its request is settled, so a pass stopped midway loses none."""
+    path = store(api).path / name
+    with store(api).lock(key="finished"):
+        try:
+            seen = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+    kept = finished_lines(seen)
+    try:
+        for n, (ended, key) in sorted(kept.items()):
+            if not due_(ended):
+                continue
+            outcome = remove(api, n, key)
+            if outcome == "left" and name != REMNANTS:
+                try:
+                    note_finished(api, n, {"ended": ended, "key": key}, REMNANTS)
+                except OSError as e:
+                    print(f"arc: request {n} not moved to {REMNANTS} yet: {e}", flush=True)
+                    continue
+            if outcome in ("gone", "live") or outcome == "left" and name != REMNANTS:
+                del kept[n]
+            if outcome == "live":
+                idx.live.add(n)
+    finally:
+        with store(api).lock(key="finished"):
+            text = path.read_text(encoding="utf-8") if path.exists() else ""
+            later = text[len(seen):] if text.startswith(seen) else text
+            store(api).write(name, "".join(finished_line(n, *v) for n, v in sorted(kept.items())) + later)
+
+
+def take(api, n: int) -> dict:
+    """The answer of request N (as `show` prints it; a listing's with its `rows`), then the request removed with its
+    files and its key (its caller saved what it needs). No such request, one not finished, or a listing whose rows
+    cannot be read: an ArcError, nothing removed. A removal a file held open stopped (the request whole, or only
+    unreadable remnants left) is said on stderr and noted in taken.log: the backstop's next pass finishes it."""
+    st = store(api)
+    with st.lock(), st.lock(key=f"req-{n}"):
+        req = load(api, n)
+        if req is None:
+            raise ArcError("no such request")
+        if not finished(req):
+            raise ArcError(f"request {n} is not finished ({req.get('state')}): take it once it is done")
+        answer = shown(api, req)
+        if listing_error(req) is None and not req.get("dropped"):
+            answer = {**answer, "rows": listing_rows(api, n, req)}
+        outcome = drop(api, n, req, None)
+    if outcome == "gone":
+        unlock_files(api, n)
+        return answer
+    try:
+        note_finished(api, n, req, REMNANTS)
+    except OSError as e:
+        print(f"arc: request {n} not noted in {REMNANTS}: {e} (its finished.log line removes it later)",
+              file=sys.stderr, flush=True)
+    return answer
+
+
+def remove(api, n: int, key: str | None = None) -> str:
+    """Request N with all its files (drop), under the enqueue lock (an ask with its key never gets a number this
+    removes) and its key (a change to it is never lost or brought back): drop's outcome, or 'live' when it is not
+    finished after all. KEY: its key, from the log's line, for the remnant of a removal that stopped before its key's
+    entry went."""
+    st = store(api)
+    with st.lock(), st.lock(key=f"req-{n}"):
+        req = load(api, n)
+        if req is not None and not finished(req):
+            return "live"
+        outcome = drop(api, n, req, key)
+    if outcome == "gone":
+        unlock_files(api, n)
+    return outcome
+
+
+def drop(api, n: int, req: dict | None, key: str | None) -> str:
+    """Request N's files gone (the caller holds the enqueue lock and its key; REQ: its record, None when only remnants
+    are left). First, in one step, it can no longer be read (retire): 'kept' when that fails (a file held open), the
+    request whole. Then its key's entry (while it names N), its log, exec log and rows, and its top-level N.json, which
+    the newest request (no number above it) keeps, a marker for an older ARC copy's numbering: 'left' while a file
+    stays (held open, or that marker), 'gone' when nothing does."""
+    root = store(api).path
+    try:
+        top = json.loads((root / f"{n}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        top = None
+    top = top if isinstance(top, dict) else None
+    said = key or (req or top or {}).get("key")
+    try:
+        last = pin_last(api)
+        if req is not None:
+            retire(api, n, req, last)
+    except OSError as e:
+        print(f"arc: request {n} not removed yet: {e}", file=sys.stderr, flush=True)
+        return "kept"
+    try:
+        if isinstance(said, str) and KEY_RE.match(said):
+            entry = root / key_file(said)
+            try:
+                named = json.loads(entry.read_text(encoding="utf-8")).get("id") == n
+            except (OSError, ValueError, AttributeError):
+                named = False
+            if named:
+                entry.unlink(missing_ok=True)
+        for f in (root / f"{n}.log", root / f"{n}.exec.log", rows_file(api, n)):
+            f.unlink(missing_ok=True)
+        if n < last:
+            (root / f"{n}.json").unlink(missing_ok=True)
+    except OSError as e:
+        print(f"arc: request {n} removed, a file of it not yet: {e}", file=sys.stderr, flush=True)
+        return "left"
+    return "left" if (root / f"{n}.json").exists() else "gone"
+
+
+def retire(api, n: int, req: dict, last: int) -> None:
+    """Request N (REQ, read by load) can no longer be read, in one step (OSError: nothing changed): its v2/v3 record
+    unlinked (its top-level reservation says a queue: no request to load), else its top-level N.json unlinked, or
+    for the newest (no number above LAST) replaced by the marker."""
+    root = store(api).path
+    for q in QUEUES:
+        if (root / q / f"{n}.json").exists():
+            (root / q / f"{n}.json").unlink()
+            return
+    if n < last:
+        (root / f"{n}.json").unlink(missing_ok=True)
+    else:
+        store(api).write(f"{n}.json", json.dumps(marker(n, req), indent=1, ensure_ascii=False))
+
+
+def marker(n: int, was: dict) -> dict:
+    """The top-level record a removed newest request leaves: done, so an older dispatcher never starts it; numbered,
+    so an older copy's allocation counts it; no key; `queue` gone, so this ARC reads no request there."""
+    return {"id": n, "key": None, "queue": GONE, "commit": str(was.get("commit") or ""), "tests": [], "list": False,
+            "background": False, "explicit": False, "budget": None, "state": "done", "made": was.get("made"),
+            "tries": 0, "slot": None, "path": None, "reservation": None, "cleanup": None, "started": None,
+            "ended": was.get("ended"), "results": {}, "error": TAKEN, "waits": None, "log": None}
+
+
+def unlock_files(api, n: int) -> None:
+    """Request N's lock files, after its keys are let go (best effort: one held open again stays)."""
+    for lock in (f"req-{n}", f"run-{n}"):
+        with contextlib.suppress(OSError):
+            (store(api).locks_dir / f"{lock}.lock").unlink(missing_ok=True)
 
 
 def tick(api) -> None:
@@ -697,34 +1082,53 @@ def list_rows(api, req: dict, n: int, env: dict, log: Path) -> int:
     return len(rows)
 
 
-def finished_listing(api, n: int) -> dict:
-    req = load(api, n)
-    if req is None:
-        raise ArcError("no such request")
+def listing_error(req: dict) -> str | None:
+    """Why REQ is no finished listing (one with rows); None when it is one."""
     if not req.get("list") or req["state"] != "done" or req.get("error") or req.get("listed") is None:
-        raise ArcError(f"request {n} is no finished listing")
-    return req
+        return f"request {req['id']} is no finished listing"
+    return None
 
 
-def rows(api, n: int) -> list:
-    """The rows a finished listing request N kept; refused once its caller dropped them."""
-    req = finished_listing(api, n)
+def listing_rows(api, n: int, req: dict) -> list:
+    """The rows finished listing N (REQ) kept (the caller holds its key); refused once its caller dropped them, or
+    unreadable."""
     if req.get("dropped"):
         raise ArcError(f"request {n}: its rows were dropped at {req['dropped']} (its caller took them)")
     try:
-        return json.loads(rows_file(api, n).read_text(encoding="utf-8"))
+        rows_ = json.loads(rows_file(api, n).read_text(encoding="utf-8"))
+        if not isinstance(rows_, list):
+            raise ValueError("no list")
+        return rows_
     except (OSError, ValueError) as e:
         raise ArcError(f"request {n}: its rows are unreadable: {e}") from None
 
 
+def rows(api, n: int) -> list:
+    """The rows a finished listing request N kept, read under its key (a take or a removal is never halfway)."""
+    with store(api).lock(key=f"req-{n}"):
+        req = load(api, n)
+        if req is None:
+            raise ArcError("no such request")
+        why = listing_error(req)
+        if why:
+            raise ArcError(why)
+        return listing_rows(api, n, req)
+
+
 def drop_rows(api, n: int) -> None:
-    """The caller of listing request N took its rows: N.rows.json is removed and the request says when (`dropped`),
-    so a listing kept for each sweep does not stay on disk. Again: nothing more."""
-    finished_listing(api, n)
-    with changing(api, n) as req:
+    """The caller of listing request N took its rows: the request says when (`dropped`) and N.rows.json is removed,
+    under its key (a take or a removal meanwhile: no such request). Again: nothing more."""
+    with store(api).lock(key=f"req-{n}"):
+        req = load(api, n)
+        if req is None:
+            raise ArcError("no such request")
+        why = listing_error(req)
+        if why:
+            raise ArcError(why)
         if not req.get("dropped"):
             req["dropped"] = now()
-    rows_file(api, n).unlink(missing_ok=True)
+            save(api, req)
+        rows_file(api, n).unlink(missing_ok=True)
 
 
 def run_tests(api, req: dict, n: int, env: dict, log: Path, bounds: dict | None = None) -> dict:
@@ -834,13 +1238,15 @@ def prepare(api, task: dict) -> dict:
         try:
             tests, commit, _ = checked(f)
             explicit = f.get("explicit") is True
-            n = request(api, commit, tests, explicit=explicit, budget=AUTO if explicit else None)
+            made = ask(api, commit, tests, explicit=explicit, budget=AUTO if explicit else None)
         except ArcError as e:
             return {"block": str(e)}
-        tasks(api, "field", tid, "request", str(n))
-        if req is not None:  # the one before ended with an error
+        if req is not None:  # the one before ended with an error: the task read it, done with it
+            taken(api, req["id"])
+        tasks(api, "field", tid, "request", str(made["id"]))
+        if req is not None:
             tasks(api, "field", tid, "errors", str(errors(f) + 1))
-        req = load(api, n)
+        req = made
     if req["state"] != "done":
         return {"wait": f"ARC request {req['id']} {req['state']}" + (f": {req['waits']}" if req.get("waits") else "")}
     return {"input": summary(req), "env": {"ECHO_ARC_REQUEST": str(req["id"])}}
@@ -865,7 +1271,18 @@ def finish(api, task: dict) -> None:
         if req is not None and req.get("error"):  # the series of requests is over: a reopened task asks afresh
             for key in ("request", "errors"):
                 tasks(api, "field", tid, key, "--remove")
+            taken(api, req["id"])  # forgotten: nothing reads it again
         tasks(api, "move", tid, "blocked", "--reason", str(e)[-500:])
         return
     tasks(api, "section", tid, "result", "-", input=summary(req) + (f"\n\n{out}" if out else ""))
     tasks(api, "move", tid, "done")
+    taken(api, req["id"])  # ARC delivered its answer: the request ends
+
+
+def taken(api, n: int) -> None:
+    """The task is done with its request N: taken (removed). A failure is said, never the task's: the backstop
+    removes a finished request nobody took."""
+    try:
+        take(api, n)
+    except (ArcError, OSError) as e:
+        print(f"arc: request {n} not taken: {e}", file=sys.stderr, flush=True)

@@ -1,6 +1,7 @@
 """arc commands: python _echo/client/echo.py arc <command> [args].
 
-  request --commit C (--id ID [--id ID ...] | --list) [--background] [--explicit [--budget S|auto]] [--key K] [--json]
+  request --commit C (--id ID [--id ID ...] | --list) [--background] [--explicit [--budget S|auto]] [--key K]
+          [--json]
                                                      queue a run; prints its number. --background: it yields to every
                                                      other request (started only when no foreground one is queued,
                                                      never preempted, one slot only). --budget: the explicit run's
@@ -8,6 +9,10 @@
                                                      by the run from its tests). --list: no tests, the run lists the
                                                      commit's tests (`arc rows N`). --key: the caller's idempotency
                                                      key: the request made with it is printed, never a second one
+                                                     (until it is taken)
+  take N                                             a finished request's answer as JSON (a listing's with its rows),
+                                                     then the request is removed: its caller saved what it needs. A
+                                                     finished request nobody takes goes after the setting untaken
   show N | --key K                                   a request as JSON: state, slot, background, results; --key:
                                                      the one made with that key (never makes one)
   rows N [--drop]                                    a finished listing request's rows (`tests list --json`);
@@ -64,9 +69,9 @@ def request(api, argv) -> int:
                     if line.strip()]
         except OSError as e:
             raise arc.ArcError(f"--ids-file: {e}") from None
-    n = arc.request(api, a.commit, ids, explicit=a.explicit, background=a.background, budget=a.budget,
-                    key=a.key, listing=a.list)
-    print(json.dumps(arc.load(api, n), ensure_ascii=False) if a.json else n)
+    req = arc.ask(api, a.commit, ids, explicit=a.explicit, background=a.background, budget=a.budget, key=a.key,
+                  listing=a.list)  # as it was made or found: a take right after never leaves the caller without it
+    print(json.dumps(req, ensure_ascii=False) if a.json else req["id"])
     return 0
 
 
@@ -99,6 +104,14 @@ def rows(api, argv) -> int:
         print(json.dumps({"id": a.n, "dropped": True}))
         return 0
     print(json.dumps(arc.rows(api, a.n), ensure_ascii=False))
+    return 0
+
+
+def take(api, argv) -> int:
+    ap = _parser("take")
+    ap.add_argument("n", type=int)
+    a = ap.parse_args(argv)
+    print(json.dumps(arc.take(api, a.n), indent=1, ensure_ascii=False))
     return 0
 
 

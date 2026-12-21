@@ -1,0 +1,29 @@
+{
+ "task": 1060,
+ "chain": "chain/arc-retention",
+ "areas": [],
+ "tests": [
+  "echo:arc/test_arc.ArcTests.test_a_backstop_pass_reads_no_record_it_does_not_remove",
+  "echo:arc/test_arc.ArcTests.test_a_file_held_open_leaves_the_request_whole_or_unreadable_never_half_and_the_next_pass_ends_it",
+  "echo:arc/test_arc.ArcTests.test_a_finished_request_nobody_took_goes_after_the_setting_untaken",
+  "echo:arc/test_arc.ArcTests.test_a_key_whose_request_is_gone_makes_a_new_one_and_a_number_is_never_given_again",
+  "echo:arc/test_arc.ArcTests.test_a_listing_whose_rows_cannot_be_read_is_not_taken",
+  "echo:arc/test_arc.ArcTests.test_a_request_an_older_copy_numbered_is_found_and_its_number_never_given_again",
+  "echo:arc/test_arc.ArcTests.test_a_request_whose_note_failed_is_noted_again",
+  "echo:arc/test_arc.ArcTests.test_a_round_reads_the_live_requests_never_the_history",
+  "echo:arc/test_arc.ArcTests.test_a_round_writes_the_last_number_so_no_later_round_scans_the_history",
+  "echo:arc/test_arc.ArcTests.test_a_run_lost_for_the_last_time_is_not_finished_before_its_slot_is_given_back",
+  "echo:arc/test_arc.ArcTests.test_a_take_waits_for_an_ask_with_the_key_so_the_ask_never_answers_a_half_removed_request",
+  "echo:arc/test_arc.ArcTests.test_a_taken_request_gives_its_answer_and_goes_with_its_files_and_key",
+  "echo:arc/test_arc.ArcTests.test_an_ask_answers_the_request_as_made_and_rows_of_one_taken_say_no_such_request",
+  "echo:arc/test_arc.ArcTests.test_the_newest_request_taken_leaves_a_marker_an_older_copy_counts_until_a_newer_one",
+  "echo:tests-repair/test_sweep.SweepTests.test_a_finished_request_is_taken_from_arc_once_its_outcome_is_saved_also_across_a_stop",
+  "echo:tests-repair/test_sweep.SweepTests.test_a_listing_an_older_sweep_left_undropped_is_taken",
+  "echo:tests-repair/test_sweep.SweepTests.test_at_most_sweep_per_day_sweeps_start_in_24_hours",
+  "echo:tests-repair/test_sweep.SweepTests.test_reds_beyond_sweep_tasks_per_day_wait_held_and_no_new_sweep_starts",
+  "echo:tests-repair/test_sweep.SweepTests.test_the_next_sweep_waits_for_the_pause_after_the_last_one_ended",
+  "echo:tests-repair/test_sweep.SweepTests.test_the_pipeline_shows_the_sweep_as_a_dev_card_with_its_progress_and_then_the_last_one",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_a_published_plan_finishes_without_its_request",
+  "echo:tests-repair/test_tests_repair.TestsRepairTests.test_a_request_arc_no_longer_has_is_asked_anew_unless_the_plan_is_published"
+ ]
+}

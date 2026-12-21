@@ -31,8 +31,9 @@ While the project setting `sweep` is off the service does nothing. On, it runs o
   is never asked again, but its request in flight (or one asked under its key before a stop) is waited for and
   settled first, so a red it finds is kept and no other request starts beside it; then what is still left of a
   batch becomes `unresolved` (never ran, never red), a listing left gives the sweep no test;
-- the rows a listing gave are dropped from ARC (`arc rows N --drop`) once the tests taken from them are saved: the
-  listing's `dropped` is False until then, so a stop in between drops them at the next round;
+- a finished request is taken (`arc take N`: ARC removes it) once what it settled is saved: the job's `spent` names
+  it until then, so a stop in between takes it at the next step (the listing's too, its rows read before with `arc
+  rows N`); a take that fails is said, never the sweep's (ARC's backstop removes a finished request nobody took);
 - end, when every batch is done: the reds (failed, too-slow, timeout; missing, skipped and unresolved are not) go to
   one tests-repair task, fields `tests` (the reds), `commit` (the sweep's), `work_model_tag` high, released at once:
   the runner takes it, and it runs the reds again at the dev branch's head before it plans anything. No red: no task.
@@ -46,7 +47,7 @@ While the project setting `sweep` is off the service does nothing. On, it runs o
 State: the clone's store tests-repair:sweep, sweep.json {next (the next sweep's number), current, last (the last
 finished sweep), skip (its unresolved tests, until the next selection)}; a sweep {id, token, commit, started, ended, listing (a job), tests (None while not listed), batches
 [a job with its tests], results {ID: outcome}, unresolved {ID: why}, gave_up, reds, task, task_state, task_error};
-a job {attempt, asked, request, retry, errors, give_up, done, ended} (the listing: and dropped). The service is its only writer (`--give-up` writes an
+a job {attempt, asked, request, retry, errors, give_up, done, ended, spent}. The service is its only writer (`--give-up` writes an
 intent, give-up.json, the service applies). Each change is saved before the next step, and every effect outside is
 idempotent by a key, so a runner stopped at any point (its `arc request` or `tasks add` process may outlive it)
 resumes the same sweep (same commit, the jobs left) and never makes a thing twice:
@@ -139,7 +140,7 @@ def write(api, state: dict) -> None:
 
 def job(**more) -> dict:
     return {"attempt": 0, "asked": None, "request": None, "retry": None, "errors": [], "give_up": None, "done": False,
-            "ended": None, **more}
+            "ended": None, "spent": None, **more}
 
 
 def jobs(sweep: dict) -> list[dict]:
@@ -294,7 +295,6 @@ def take(api, state: dict, sweep: dict, rows: list) -> None:
     rows = stalest(rows, int(api.settings.get("sweep_size", SIZE)), in_hand(state))
     sweep["tests"] = [r["id"] for r in rows]
     sweep["batches"] = plan(rows, limits())
-    sweep["listing"]["dropped"] = False  # its rows are ARC's to remove once this is saved
     state["skip"] = []  # the last sweep's unresolved were left out of this selection: the next one may take them
 
 
@@ -382,15 +382,23 @@ def listing_of(req: dict) -> tuple[list | None, str | None]:
     return rows, None
 
 
-def drop_listing(api, state: dict, sweep: dict) -> None:
-    """The listing's rows, saved as the sweep's tests, are removed from ARC (`arc rows N --drop`); a request that is
-    no longer the listing's (gone, or its number another's) has none of ours to remove."""
-    lst = sweep["listing"]
-    req = arc_json("show", str(lst["request"]))
-    if req is not None and ours(sweep, lst, req):
-        arc_json("rows", str(lst["request"]), "--drop")
-    lst["dropped"] = True
-    write(api, state)
+def hand_back(api, state: dict, sweep: dict) -> None:
+    """The finished requests whose outcome is saved (a job's `spent`; a listing an older sweep left with `dropped`
+    False) are taken from ARC (`arc take N`: removed); one ARC no longer has is gone already. A take that fails is said
+    and left to ARC's backstop, never retried: the sweep goes on."""
+    for j in [sweep["listing"], *(sweep.get("batches") or [])]:
+        n = j.get("spent")
+        if n is None and j.get("dropped") is False:
+            n = j.get("request")
+        if n is None:
+            continue
+        try:
+            arc_json("take", str(n))
+        except SweepError as e:
+            print(f"tests-repair sweep: {e} (ARC's backstop removes it)", flush=True)
+        j["spent"] = None
+        j.pop("dropped", None)
+        write(api, state)
 
 
 def waive(sweep: dict, j: dict, why: str | None = None) -> None:
@@ -418,8 +426,7 @@ def failed(j: dict, why: str) -> None:
 
 def step(api, state: dict, sweep: dict) -> float | None:
     """One step of the job to step now: the seconds to wait before the next one; None when every job is done."""
-    if sweep["listing"].get("dropped") is False:
-        drop_listing(api, state, sweep)
+    hand_back(api, state, sweep)
     if sweep["tests"] is not None and all(j["done"] for j in sweep["batches"]):
         return None
     at = now()
@@ -446,6 +453,7 @@ def step(api, state: dict, sweep: dict) -> float | None:
         return 0.0
     if req.get("state") != "done":
         return POLL
+    j["spent"] = req["id"]  # saved with what it settled: taken from ARC at the next step
     if j is sweep["listing"]:
         rows, why = listing_of(req)
         if why is None:

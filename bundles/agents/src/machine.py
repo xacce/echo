@@ -655,17 +655,17 @@ class Machine:
                 candidate.write_exit(state, record)
             else:
                 self.record(state, "stale_exit", **info, instance=name, reason="account changed")
-        free = None
+        free, why = None, None
         if kind == "limit":
-            options, _, free, _ = selection.choose((selection.Candidate(**r) for r in active["policy"]),
-                                                   state, info, when)
+            options, _, free, why = selection.choose((selection.Candidate(**r) for r in active["policy"]),
+                                                     state, info, when)
             if options:
                 free = when.isoformat()
         self.record(state, "classification", **info, instance=name, kind=kind,
                     resets_at=(observed or {}).get("resets_at"), free_at=free)
         state["active"][key] = active
         limits = selection.effective(candidate.read(state), inst, when)
-        return {"free_at": free, "kind": kind,
+        return {"free_at": free, "kind": kind, "why": why,
                 "source_free_at": limits.get("resets_at") or limits.get("retry_at")}
 
     def journal(self, project, task, count):

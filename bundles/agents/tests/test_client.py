@@ -295,6 +295,11 @@ class Calls(TestCase):
         unmatched = client.call(dict(self.config, agent_tags=["matt-flow"]), api=api)
         self.assertEqual((unmatched["outcome"], unmatched["free_at"], unmatched["why"]),
                          ("no_candidate", None, "no instance has tags matt-flow"))
+        hit = {"kind": "limit", "resets_at": reset.isoformat()}
+        limited_api = self.configure({"one": self.instance("one", .9, classification=hit)})
+        waited = client.call(self.config, api=limited_api)
+        self.assertEqual((waited["outcome"], waited["free_at"], waited["why"]),
+                         ("limited_wait", reset.isoformat(), f"limit until {reset.strftime('%H:%M')}"))
 
     def test_health_threshold_reservation_and_first_release(self):
         future = datetime.now(timezone.utc) + timedelta(hours=2)

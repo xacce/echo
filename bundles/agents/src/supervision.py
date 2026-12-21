@@ -561,8 +561,9 @@ class Supervisor:
                                    archive=transfer.archive if checkpoint else None)
         if self.confirmed:
             self.call.wait_until = answer["source_free_at"]
+            self.call.wait_why = answer.get("why")
         else:
-            self.call.wait_until = self.call.earliest_wait(answer["source_free_at"])
+            self.call.earliest_wait(answer["source_free_at"], answer.get("why"))
         return kind, success
 
     def restart(self, job, reason):

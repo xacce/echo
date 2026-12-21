@@ -832,6 +832,8 @@ class Runner:
             self.prepared[tid] = prepared
         if why is None and run["state"] in CLIENT_WAITS:
             saved = read_client(self.logs / f"{run['id']}.client.jsonl")
+            if not saved and run["log"]:
+                saved = read_client(Path(run["log"]).with_suffix(".client.jsonl"))
             why = saved.get("why")
             why = why.strip() if isinstance(why, str) and why.strip() else None
         self.defer(tid, run["state"], wait.free_at, wait.message, why)

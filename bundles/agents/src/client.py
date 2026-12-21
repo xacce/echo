@@ -357,6 +357,7 @@ class Invocation:
         if kind == "network":
             if not self.wait_until:
                 self.wait_until = selection.retry_time(selection.now(), choice.registry.retry_seconds)
+            if not self.wait_why:
                 self.wait_why = "network"
             # Distinguish an exhausted network retry budget on every route
             # from a wait for a busy or quota-limited alternative.

@@ -699,6 +699,53 @@ class MarksOffTests(TestCase):
         self.assertEqual(self.flow.marks_off(self.repo), [])
 
 
+class SlotForTests(TestCase):
+    """No slot for a step: slots' answer says whether to wait; its line naming each slot is the runner's wait reason."""
+
+    def setUp(self):
+        self.flow = load_flow()
+        self.flow.clear_left_syncs = lambda: None
+        self.flow.worktree_of = lambda branch: None
+
+    def answer(self, err: str):
+        self.flow.echo = lambda *a, **k: subprocess.CompletedProcess(list(a), 1, "", err)
+        return self.flow.slot_for("t5", "task/5", "chain/x")
+
+    def test_an_unprepared_slot_waits_with_its_reason_and_next_try(self):
+        line = ("no slot is free now, the task waits: slot 1 is not prepared (hook:created: timed out after 30 s; "
+                "2 attempts, the last at 2026-12-21T10:00:00+00:00), next try at 2026-12-21T10:10:00+00:00; "
+                "slot 2 is taken by t4")
+        self.assertEqual(self.answer(f"echo: {line}\nslot 1, the last refusal:\nhook:created: timed out\nmore\n"),
+                         line)
+
+    def test_all_taken_waits_naming_the_holders(self):
+        line = "all slots are taken, the task cannot start now (1: t3, 2: t4)"
+        self.assertEqual(self.answer(f"echo: {line}\n"), line)
+
+    def sync_folder(self, wait: str):
+        made = []
+        self.flow.slot_for = lambda *a: wait
+        self.flow.dev_branch = lambda: "develop"
+        self.flow.own_worktree = lambda tid, branch: made.append((tid, branch)) or Path("own")
+        self.flow.tasks = lambda *a: None
+        return self.flow.sync_folder(11, "chain/x"), made
+
+    def test_a_sync_waits_out_an_unprepared_slot_without_a_worktree_of_its_own(self):
+        line = ("no slot is free now, the task waits: slot 1 is not prepared (hook:created: down; 1 attempt, the last "
+                "at 2026-12-21T10:00:00+00:00), next try at 2026-12-21T10:05:00+00:00; slot 2 is taken by t4")
+        self.assertEqual(self.sync_folder(line), (line, []))  # its own preparation would be refused the same way
+
+    def test_a_sync_takes_a_worktree_of_its_own_when_every_slot_is_held(self):
+        self.assertEqual(self.sync_folder("all slots are taken, the task cannot start now (1: t3, 2: t4)"),
+                         (Path("own"), [(11, "chain/x")]))
+
+    def test_no_slot_that_waiting_helps_is_an_error(self):
+        with self.assertRaises(self.flow.FlowError) as e:
+            self.answer("echo: no slot can take the task, none is taken (waiting will not help): slot 1 has "
+                        "uncommitted changes\n")
+        self.assertIn("waiting will not help", str(e.exception))
+
+
 class GroupNoteTests(TestCase):
     """The note about the work's groups: numbers when there are, none (and no stale note) when there are not."""
 

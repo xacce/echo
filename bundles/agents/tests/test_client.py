@@ -1657,11 +1657,13 @@ def final_event(inst, log):
         time.sleep(5)
     return False
 """, note_seconds=2)
-        started = time.monotonic()
         with mock.patch.object(supervision, "LINGER_SECONDS", 5):
             result = self.invoke()
-        self.assertLess(time.monotonic() - started, 4.5)
         self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        note_start = [e for e in self.events if e["event"] == "start" and e["instance"] == "x"][-1]
+        timeout = next(e for e in self.events if e["event"] == "note_timeout")
+        elapsed = (datetime.fromisoformat(timeout["at"]) - datetime.fromisoformat(note_start["at"])).total_seconds()
+        self.assertLess(elapsed, 3)
         events = [e["event"] for e in self.events]
         self.assertIn("note_timeout", events)
         self.assertIn("observation_failed", events)

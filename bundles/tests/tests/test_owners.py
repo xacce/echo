@@ -250,22 +250,40 @@ class OwnersCatalogTests(TestsProject, TestCase):
         self.assertNotIn("no longer listed", self.run_tests("owners", "--task", "8").stdout)
 
     def test_owners_base_drops_ids_no_longer_listed_from_base_json(self):
-        """`owners base` adds unowned listed tests and drops base.json's gone ids; other catalog files stay."""
-        self.seed_owners()
-        self.commit("more.fake", "t1\n")
-        self.record("7", "--chain", "chain/x")
-        self.commit("base.fake", "b1b\n")  # renamed
+        """`owners base` drops base.json's gone ids and adds unowned listed ones; a still-listed id stays and another
+        task's file with a gone id is only marked, never rewritten."""
+        self.seed_owners()  # base: fake:b1
+        self.commit("keep.fake", "k1\n")
         r = self.run_tests("owners", "base")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1b"]})
-        self.assertEqual(self.owners_file("7")["tests"], ["fake:t1"])
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1", "fake:k1"]})
+        git(self.repo, "add", OWNERS)
+        git(self.repo, "commit", "-q", "-m", "owners base k1")
+        self.commit("more.fake", "t1\nt2\n")
+        self.record("7", "--chain", "chain/x")  # 7: fake:t1, fake:t2
+        self.commit("more.fake", "t1\n")  # t2 deleted; t1 still listed
+        self.commit("base.fake", "b1b\n")  # b1 renamed; k1 still listed
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "fake:b1  base  (no longer listed)",
+            "fake:k1  base",
+            "fake:t1  #7  chain/x  -",
+            "fake:t2  #7  chain/x  -  (no longer listed)",
+            "4 tests",
+        ])
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1b", "fake:k1"]})  # k1 untouched
+        self.assertEqual(self.owners_file("7")["tests"], ["fake:t1", "fake:t2"])  # only marked, not rewritten
         self.assertIn(f"owners: 1 test(s) into {OWNERS}/base.json (no owner); 1 test(s) no longer listed out of "
                       f"{OWNERS}/base.json; commit it", r.stdout)
-        self.commit("base.fake", "")  # only base.json's test is gone now
+        self.commit("base.fake", "")  # b1b gone too; k1 still listed and stays
+        self.commit("keep.fake", "")  # k1 gone now: base.json's last test is no longer listed
         r = self.run_tests("owners", "base")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.owners_file("base"), {"tests": []})
-        self.assertIn(f"owners: 1 test(s) no longer listed out of {OWNERS}/base.json; commit it", r.stdout)
+        self.assertIn(f"owners: 2 test(s) no longer listed out of {OWNERS}/base.json; commit it", r.stdout)
 
     def test_a_failing_adapter_is_not_gone_and_drops_nothing(self):
         """Discovery that failed is an error: owners does not mark ids gone and base.json stays as it was."""

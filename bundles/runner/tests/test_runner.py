@@ -45,6 +45,12 @@ class RunnerTests(RunnerProject, TestCase):
         path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
         return str(path)
 
+    def newer_unit(self) -> tuple[str, int]:
+        """A unit of the set with an api that can be raised from one below it to its current one."""
+        units = json.loads(self.p.set_path.read_text(encoding="utf-8"))["units"]
+        name = max(units, key=lambda n: (units[n]["api"], n))
+        return name, units[name]["api"]
+
     def branch_pin(self, branch: str, edit) -> None:
         """A branch from main with its echo.pin edited and committed; main is checked out again."""
         self.p.git("checkout", "-q", "-b", branch)
@@ -59,17 +65,17 @@ class RunnerTests(RunnerProject, TestCase):
         self.configure(threads=1, poll_seconds=0.05, wait_seconds=0.2)
         self.add("A", "--field", "chain=chain/alpha")
         self.tasks("release", "1")
-        current = json.loads(self.p.set_path.read_text(encoding="utf-8"))["units"]["tests"]["api"]
+        unit, current = self.newer_unit()
         old_api = max(1, current - 1)
-        old = self.old_build({"tests": old_api}, "release:0.0.0")
+        old = self.old_build({unit: old_api}, "release:0.0.0")
         self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
 
         def newer(path):
             doc = json.loads(path.read_text(encoding="utf-8"))
-            doc["units"]["tests"]["api"] = current
+            doc["units"][unit]["api"] = current
             path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
         self.branch_pin("chain/alpha", newer)
-        reason = (f"chain #1 runs on release:0.0.0 but its branch needs tests api {current} (has {old_api}): "
+        reason = (f"chain #1 runs on release:0.0.0 but its branch needs {unit} api {current} (has {old_api}): "
                   f"python _echo/client/echo.py tasks chain 1 build")
         p = self.bg()
         self.wait(lambda: "waiting" in self.events_now(1), "the chain's build hold")
@@ -89,9 +95,11 @@ class RunnerTests(RunnerProject, TestCase):
         self.add("A", "--field", "chain=chain/alpha")
         self.tasks("release", "1")
 
+        unit, _ = self.newer_unit()
+
         def other_hash(path):
             doc = json.loads(path.read_text(encoding="utf-8"))
-            doc["units"]["tests"]["hash"] = "b" * 64
+            doc["units"][unit]["hash"] = "b" * 64
             path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
         self.branch_pin("chain/alpha", other_hash)
         self.run_once()
@@ -148,14 +156,14 @@ class RunnerTests(RunnerProject, TestCase):
         self.slow_type()
         self.add("A", "--type", "slow", "--field", "chain=chain/alpha")
         self.tasks("release", "1")
-        current = json.loads(self.p.set_path.read_text(encoding="utf-8"))["units"]["tests"]["api"]
+        unit, current = self.newer_unit()
         old_api = max(1, current - 1)
-        old = self.old_build({"tests": old_api})
+        old = self.old_build({unit: old_api})
         self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
 
         def newer(path):
             doc = json.loads(path.read_text(encoding="utf-8"))
-            doc["units"]["tests"]["api"] = current
+            doc["units"][unit]["api"] = current
             path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
         self.branch_pin("chain/alpha", newer)
         r = self.runner(wait_seconds=0)

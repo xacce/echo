@@ -98,7 +98,7 @@ or ECHO_TESTS_NOT is left out, unmeasured tests are never hidden), no draft "mak
 (very-slow and unmeasured too) and `--budget auto` bounds each test by its own bound when setting `test_timeouts`
 gives it one, else by `test_timeout`.
 Hang bound (setting `test_timeout`, seconds, default 300; 0: none): the adapter gets it as ECHO_TEST_TIMEOUT and stops
-a test that runs longer, reporting it `timeout`; echo kills an adapter call that outlives test_timeout x its tests plus
+a test that runs longer, reporting it `timeout`; echo kills an adapter call that outlives its bound x its tests plus
 a minute, and its unreported tests are `timeout`. Such a timeout is a red result like failed, recorded in the journal.
 Setting `test_timeouts` gives chosen tests their own bound: {test id or fnmatch glob of ids: seconds} (0: no bound for
 those); a test matching none keeps `test_timeout`; when several match, the most specific wins (an exact id over a glob;
@@ -1333,15 +1333,16 @@ def why_slow(r: dict) -> str:
 
 
 def batches(tests: list[Test], bound=None) -> list[tuple[str, list[Test]]]:
-    """Per adapter: the shared tests in one call per bound (bound(test); None: one call for all); then every
-    exclusive test alone."""
+    """Per adapter: the shared tests in one call per bound (bound(test); None: their own test_timeouts bounds); then
+    every exclusive test alone."""
+    resolve = bound or (lambda t: own_timeout(t.id))
     shared: dict[tuple[str, float | None], list[Test]] = {}
     alone: list[tuple[str, list[Test]]] = []
     for t in tests:
         if "exclusive" in t.tags:
             alone.append((t.adapter, [t]))
         else:
-            shared.setdefault((t.adapter, bound(t) if bound else None), []).append(t)
+            shared.setdefault((t.adapter, resolve(t)), []).append(t)
     return [(a, group) for (a, _), group in shared.items()] + alone
 
 
@@ -1451,7 +1452,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
             print(f"running in parallel: this folder and {len(extra)} slot(s)", flush=True)
 
         def part(folder: Path, tests: list[Test]) -> None:
-            for adapter, group in batches(tests, run.bound):
+            for adapter, group in batches(tests, getattr(run, "bound", None)):
                 took(run.call(folder, adapter, group, slots=slots))
         threads = [threading.Thread(target=part, args=(f, p))
                    for f, p in zip([ROOT, *extra], split(shared, 1 + len(extra), cost))]
@@ -1461,7 +1462,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
             th.join()
     finally:
         give_back(extra)
-    for adapter, group in batches(alone, run.bound):
+    for adapter, group in batches(alone, getattr(run, "bound", None)):
         took(run.call(ROOT, adapter, group))
     return results, walls
 
@@ -1526,7 +1527,7 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | 
         left = run.left() or 0.0
         run.clock.grow(max(0.0, need - left))  # the verdict names it: "of Bs + Gs for the filler"
     window = Run(max(left, need), run.limits, run.cap, parallel=run.parallel, deep=run.deep, timeout=run.timeout,
-                 timeouts=run.timeouts)
+                 timeouts=getattr(run, "timeouts", None))
     grown = f"; the window grows by {need - left:.1f}s for {FILL_MIN} tests" if need > left else ""
     rng.shuffle(picked)
     print(f"filler: {len(picked)} test(s) by the lowest actuality on {dev}, shuffled{grown}", flush=True)

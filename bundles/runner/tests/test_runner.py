@@ -29,6 +29,557 @@ class RunnerTests(RunnerProject, TestCase):
         self.addCleanup(store.close)
         return loop.Runner(api, store, {**api.settings, **cfg}, out=io.StringIO())
 
+    def old_build(self, changes: dict, release: str | None = None) -> str:
+        """A set document with `changes` applied (unit -> api, None removes it), in the temp folder."""
+        doc = json.loads(self.p.set_path.read_text(encoding="utf-8"))
+        for name, api in changes.items():
+            if name == "core":
+                doc["core"]["api"] = api
+            elif api is None:
+                doc["units"].pop(name, None)
+            else:
+                doc["units"][name]["api"] = api
+        if release is not None:
+            doc["core"]["from"] = release
+        path = self.tmp / f"build-{len(list(self.tmp.glob('build-*.json')))}.json"
+        path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        return str(path)
+
+    def newer_unit(self) -> tuple[str, int]:
+        """A unit of the set with an api that can be raised from one below it to its current one."""
+        units = json.loads(self.p.set_path.read_text(encoding="utf-8"))["units"]
+        name = max(units, key=lambda n: (units[n]["api"], n))
+        return name, units[name]["api"]
+
+    def branch_pin(self, branch: str, edit) -> None:
+        """A branch from main with its echo.pin edited and committed; main is checked out again."""
+        self.p.git("checkout", "-q", "-b", branch)
+        try:
+            edit(self.p.root / "_echo/client/echo.pin")
+            if self.p.git("status", "--porcelain", "--", "_echo/client/echo.pin"):
+                self.p.git("add", "-A", "--", "_echo/client/echo.pin")
+                self.p.git("commit", "-q", "-m", f"pin on {branch}")
+        finally:
+            self.p.git("checkout", "-q", "main")
+
+    def test_a_chain_behind_its_branch_pin_waits_and_shows_the_fix(self):
+        self.configure(threads=1, poll_seconds=0.05, wait_seconds=0.2)
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        unit, current = self.newer_unit()
+        old_api = max(1, current - 1)
+        old = self.old_build({unit: old_api}, "release:0.0.0")
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+
+        def newer(path):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc["units"][unit]["api"] = current
+            path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        self.branch_pin("chain/alpha", newer)
+        reason = (f"chain #1 runs on release:0.0.0 but its branch needs {unit} api {current} (has {old_api}): "
+                  f"python _echo/client/echo.py tasks chain 1 build")
+        p = self.bg()
+        self.wait(lambda: "waiting" in self.events_now(1), "the chain's build hold")
+        self.assertEqual(self.calls(), [])
+        self.assertIn(self.task(1)["status"], ("open", "work"))
+        self.assertEqual(self.sql("SELECT build FROM chains WHERE root=1")[0][0], old)
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        self.assertIn(reason, [e.get("why") for e in log if e["event"] == "waiting"])
+        card = self.echo("tasks", "status").stdout
+        self.assertIn(f"#{1} ждёт: {reason}", card)
+        self.assertIn(f"#{1} waits: {reason}", card)
+        self.tasks("chain", "1", "build")
+        self.wait(lambda: len(self.calls()) == 1 and self.task(1)["status"] == "done", "the agent after the move")
+        self.stop(p)
+
+    def test_a_held_prepare_step_runs_after_tasks_chain_build(self):
+        marker = self.tmp / "prepare-ran"
+        self.type_script("stepper", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "prepare":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "stepper", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        unit, current = self.newer_unit()
+        old = self.old_build({unit: max(1, current - 1)}, "release:0.0.0")
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+        self.branch_pin("chain/alpha", lambda path: None)
+        self.run_once()
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.sql("SELECT build FROM chains WHERE root=1")[0][0], old)
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        why = next(e["why"] for e in log if e["event"] == "waiting")
+        self.assertIn("python _echo/client/echo.py tasks chain 1 build", why)
+        self.tasks("chain", "1", "build")
+        self.run_once()
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+
+    def test_a_branch_pin_with_the_same_api_and_another_hash_is_not_behind(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+
+        unit, _ = self.newer_unit()
+
+        def other_hash(path):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc["units"][unit]["hash"] = "b" * 64
+            path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        self.branch_pin("chain/alpha", other_hash)
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        events = self.events(1)
+        self.assertNotIn("waiting", events)
+        self.assertNotIn("build-unchecked", events)
+
+    def test_a_unit_the_build_lacks_holds_the_chain(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        doc = json.loads(self.p.set_path.read_text(encoding="utf-8"))
+        missing = sorted(doc["units"])[0]
+        api = doc["units"][missing]["api"]
+        old = self.old_build({missing: None})
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+        self.branch_pin("chain/alpha", lambda path: None)
+        self.run_once()
+        self.assertEqual(self.calls(), [])
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        why = next(e["why"] for e in log if e["event"] == "waiting")
+        self.assertIn(f"needs {missing} api {api} (has 0)", why)
+        self.assertIn("tasks chain 1 build", why)
+
+    def test_a_branch_without_a_pin_is_not_held_and_the_log_says_why(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        self.branch_pin("chain/alpha", lambda path: path.unlink())
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        unchecked = [e for e in log if e["event"] == "build-unchecked"]
+        self.assertEqual(len(unchecked), 1)
+        self.assertIn("not checked", unchecked[0]["why"])
+        self.assertIn("echo.pin", unchecked[0]["why"])
+        self.assertNotIn("waiting", [e["event"] for e in log])
+
+    def test_an_unreadable_branch_pin_is_not_held_and_the_log_says_why(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        self.branch_pin("chain/alpha", lambda path: path.write_text("not json\n", encoding="utf-8"))
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        unchecked = [e for e in log if e["event"] == "build-unchecked"]
+        self.assertEqual(len(unchecked), 1)
+        self.assertIn("not checked", unchecked[0]["why"])
+        self.assertIn("echo.pin", unchecked[0]["why"])
+        self.assertNotIn("waiting", [e["event"] for e in log])
+
+    def test_a_chain_behind_its_branch_pin_holds_its_finish_too(self):
+        marker = self.tmp / "finish-ran"
+        self.type_script("quick", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "quick", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        unit, current = self.newer_unit()
+        old_api = max(1, current - 1)
+        old = self.old_build({unit: old_api})
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+
+        def newer(path):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc["units"][unit]["api"] = current
+            path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        self.branch_pin("chain/alpha", newer)
+        r = self.runner(wait_seconds=0)
+        task = r.store.get(1)
+        r.store.move(1, "work")
+        rid = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=old)
+        r.start_finish(task, rid, 0)
+        self.assertIn(rid, r.pending_finishes)
+        self.assertEqual(r.runs.run(rid)["finish"], "pending")
+        self.assertFalse(marker.exists())
+        r.store.rebuild(1)
+        r.watch_finishes()
+        self.assertNotIn(rid, r.pending_finishes)
+        self.assertIn(rid, r.finishing)
+        deadline = time.time() + 30
+        while r.finishing and time.time() < deadline:
+            r.watch_finishes()
+            time.sleep(0.05)
+        self.assertFalse(r.finishing)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
+
+    def test_a_dropped_task_cancels_its_pending_finish_and_recovery_closes_it(self):
+        marker = self.tmp / "finish-ran"
+        self.type_script("quick", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "quick")
+        self.tasks("release", "1")
+        r = self.runner(wait_seconds=0)
+        r.store.move(1, "work")
+        rid = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid, "ended", 0)
+        r.mark_pending(rid, 1, 0)
+        r.store.move(1, "dropped")
+        r.watch_finishes()
+        self.assertEqual(r.runs.run(rid)["finish"], "cancelled")
+        self.assertNotIn(rid, r.pending_finishes)
+        self.assertFalse(marker.exists())
+        # a pending finish left in the table for a dropped task is closed on recovery too
+        rid2 = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid2, "ended", 0, finish="pending")
+        recovered = self.runner(wait_seconds=0)
+        recovered.recover()
+        self.assertEqual(r.runs.run(rid2)["finish"], "cancelled")
+        self.assertNotIn(rid2, recovered.pending_finishes)
+        recovered.watch_finishes()
+        self.assertFalse(marker.exists())
+
+    def test_pending_finishes_take_free_places_one_by_one(self):
+        marks = self.tmp / "finish-marks"
+        self.type_script("quick", f"""import json, pathlib, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    folder = pathlib.Path({str(marks)!r})
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / str(data["task"]["id"])).write_text("ran", encoding="utf-8")
+""")
+        self.add("A", "--type", "quick")
+        self.add("B", "--type", "quick")
+        self.tasks("release", "1")
+        self.tasks("release", "2")
+        r = self.runner(threads=1, wait_seconds=0)
+        runs = {}
+        for tid in (1, 2):
+            rid = r.runs.add_run(tid, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+            r.runs.end_run(rid, "ended", 0)
+            r.mark_pending(rid, tid, 0)
+            runs[tid] = rid
+
+        class Busy:
+            def poll(self):
+                return None
+        r.finishing[999] = loop.Finishing(999, 99, 0, Busy(), io.StringIO(), self.tmp / "busy.log")
+        r.watch_finishes()
+        self.assertEqual(set(r.pending_finishes), set(runs.values()))
+        del r.finishing[999]
+        r.watch_finishes()
+        self.assertEqual(len(r.finishing), 1)
+        self.assertEqual(len(r.pending_finishes), 1)
+        deadline = time.time() + 30
+        while (r.finishing or r.pending_finishes) and time.time() < deadline:
+            r.watch_finishes()
+            time.sleep(0.05)
+        self.assertFalse(r.finishing)
+        self.assertFalse(r.pending_finishes)
+        self.assertEqual({p.name for p in marks.iterdir()}, {"1", "2"})
+
+    def test_a_suspended_chain_keeps_its_pending_finish_until_resume(self):
+        marker = self.tmp / "finish-ran"
+        self.type_script("quick", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "quick")
+        self.tasks("release", "1")
+        r = self.runner(wait_seconds=0)
+        rid = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid, "ended", 0)
+        r.mark_pending(rid, 1, 0)
+        r.store.suspend(1, True)
+        r.watch_finishes()
+        self.assertIn(rid, r.pending_finishes)
+        self.assertEqual(r.runs.run(rid)["finish"], "pending")
+        self.assertFalse(marker.exists())
+        self.assertEqual(r.runs.finishing(), [])
+        self.assertEqual(r.runs.in_flight(), [])
+        self.assertEqual(loop.status(r.store)["finishing"], [])
+        r.store.suspend(1, False)
+        r.watch_finishes()
+        deadline = time.time() + 30
+        while r.finishing and time.time() < deadline:
+            r.watch_finishes()
+            time.sleep(0.05)
+        self.assertFalse(r.finishing)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
+
+    def test_a_pending_finish_in_the_table_is_recovered_and_run(self):
+        marker = self.tmp / "finish-ran"
+        self.type_script("quick", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "quick")
+        self.tasks("release", "1")
+        r = self.runner(wait_seconds=0)
+        rid = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid, "ended", 0, finish="pending")
+        r.recover()
+        self.assertIn(rid, r.pending_finishes)
+        self.assertEqual(r.runs.run(rid)["finish"], "pending")
+        self.assertIn("recover-finish", [e["event"] for e in r.runs.events(1)])
+        r.watch_finishes()
+        deadline = time.time() + 30
+        while r.finishing and time.time() < deadline:
+            r.watch_finishes()
+            time.sleep(0.05)
+        self.assertFalse(r.finishing)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
+
+    def test_the_branch_tip_is_refreshed_origin_unless_local_is_ahead(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        unit, current = self.newer_unit()
+        old_api = max(1, current - 1)
+        old = self.old_build({unit: old_api}, "release:0.0.0")
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+        origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+        self.p.git("remote", "add", "origin", str(origin))
+        self.p.git("push", "-q", "origin", "main")
+        pin = self.p.root / "_echo/client/echo.pin"
+
+        def set_api(api):
+            doc = json.loads(pin.read_text(encoding="utf-8"))
+            doc["units"][unit]["api"] = api
+            pin.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        self.p.git("checkout", "-q", "-b", "chain/alpha")
+        set_api(old_api)
+        self.p.git("add", "--", "_echo/client/echo.pin")
+        self.p.git("commit", "-q", "-m", "old pin")
+        old_tip = self.p.git("rev-parse", "HEAD")
+        set_api(current)
+        self.p.git("add", "--", "_echo/client/echo.pin")
+        self.p.git("commit", "-q", "-m", "new pin")
+        new_tip = self.p.git("rev-parse", "HEAD")
+        self.p.git("checkout", "-q", "main")
+        self.p.git("branch", "-f", "chain/alpha", old_tip)
+        self.p.git("push", "-q", "origin", f"{new_tip}:refs/heads/chain/alpha")
+        self.run_once()  # stale local branch, newer refreshed origin tip
+        self.assertEqual(self.calls(), [])
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        why = next(e["why"] for e in log if e["event"] == "waiting")
+        self.assertIn(f"needs {unit} api {current} (has {old_api})", why)
+        self.p.git("push", "-q", "--force", "origin", f"{old_tip}:refs/heads/chain/alpha")
+        self.p.git("branch", "-f", "chain/alpha", new_tip)
+        self.run_once()  # local merge-dev ahead of origin counts
+        self.assertEqual(self.calls(), [])
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        self.assertTrue(any(e["event"] == "waiting" and f"needs {unit} api {current}" in e.get("why", "")
+                            for e in log))
+
+    def test_a_failed_fetch_does_not_use_a_stale_remote_tracking_ref(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        unit, current = self.newer_unit()
+        old = self.old_build({unit: max(1, current - 1)}, "release:0.0.0")
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+        origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+        self.p.git("remote", "add", "origin", str(origin))
+        self.p.git("push", "-q", "origin", "main")
+        self.branch_pin("chain/alpha", lambda path: None)
+        self.p.git("push", "-q", "origin", "chain/alpha")
+        self.p.git("fetch", "-q", "origin", "chain/alpha")  # leave the remote tracking ref behind
+        subprocess.run(["git", "-C", str(origin), "update-ref", "-d", "refs/heads/chain/alpha"], check=True)
+        self.p.git("branch", "-D", "chain/alpha")
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        unchecked = [e for e in log if e["event"] == "build-unchecked"]
+        self.assertEqual(len(unchecked), 1)
+        self.assertIn("not checked", unchecked[0]["why"])
+        self.assertIn("cannot be fetched from origin", unchecked[0]["why"])
+        self.assertNotIn("waiting", [e["event"] for e in log])
+
+    def test_an_invalid_utf8_pin_is_journaled_unchecked(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+
+        def invalid(path):
+            head = b'{"client":1,"set":1,"core":{"from":"git:https://example/'
+            tail = (b'@' + b"a" * 40 + b'","api":99,"hash":"' + b"b" * 64 + b'"},"units":{}}')
+            path.write_bytes(head + b"\xff" + tail)
+        self.branch_pin("chain/alpha", invalid)
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        unchecked = [e for e in log if e["event"] == "build-unchecked"]
+        self.assertEqual(len(unchecked), 1)
+        self.assertIn("not valid UTF-8", unchecked[0]["why"])
+        self.assertNotIn("waiting", [e["event"] for e in log])
+
+    def test_a_claim_dropped_or_suspended_during_the_branch_check_does_not_run(self):
+        marker = self.tmp / "prepare-ran"
+        self.type_script("stepper", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "prepare":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "stepper", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        r = self.runner(wait_seconds=0)
+
+        def drop(task):
+            r.store.move(1, "dropped")
+            return "the branch pin needs a newer api"
+        with mock.patch.object(r, "chain_hold", side_effect=drop):
+            r.take()
+        self.assertEqual(self.task(1)["status"], "dropped")
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.calls(), [])
+
+        self.add("B", "--type", "stepper", "--field", "chain=chain/beta")
+        self.tasks("release", "2")
+
+        def suspend(task):
+            r.store.suspend(2, True)
+            return None
+        with mock.patch.object(r, "chain_hold", side_effect=suspend):
+            r.take()
+        self.assertEqual(self.task(2)["status"], "open")
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_a_dropped_task_is_not_returned_to_repeat_and_a_suspended_finish_does_not_start(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        self.tasks("move", "1", "work")
+        self.tasks("move", "1", "repeat")
+        marker = self.tmp / "finish-ran"
+        self.type_script("quick", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        r = self.runner(wait_seconds=0)
+
+        def drop(task):
+            r.store.move(1, "dropped")
+            return "the branch pin needs a newer api"
+        with mock.patch.object(r, "chain_hold", side_effect=drop):
+            r.take()
+        self.assertEqual(self.task(1)["status"], "dropped")
+
+        self.add("B", "--type", "quick", "--field", "chain=chain/beta")
+        self.tasks("release", "2")
+        rid = r.runs.add_run(2, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid, "ended", 0)
+
+        def suspend(task):
+            r.store.suspend(2, True)
+            return None
+        with mock.patch.object(r, "chain_hold", side_effect=suspend):
+            r.start_finish(r.store.get(2), rid, 0)
+        self.assertIn(rid, r.pending_finishes)
+        self.assertEqual(r.runs.run(rid)["finish"], "pending")
+        self.assertNotIn(rid, r.finishing)
+        self.assertFalse(marker.exists())
+
+        r.store.suspend(2, False)
+        r.store.move(2, "work")
+
+        def drop_finish(task):
+            r.store.move(2, "dropped")
+            return "the branch pin needs a newer api"
+        with mock.patch.object(r, "chain_hold", side_effect=drop_finish):
+            r.start_finish(r.store.get(2), rid, 0)
+        self.assertEqual(r.runs.run(rid)["finish"], "cancelled")
+        self.assertNotIn(rid, r.pending_finishes)
+        self.assertFalse(marker.exists())
+
+    def test_a_branchless_root_does_not_inherit_a_prerequisites_branch(self):
+        self.add("Work", "--field", "chain=chain/old")
+        self.tasks("release", "1")
+        self.tasks("move", "1", "work")
+        self.tasks("move", "1", "done")
+        self.add("Follow", "--dep", "1")
+        self.tasks("release", "2")
+        unit, current = self.newer_unit()
+        old = self.old_build({unit: max(1, current - 1)}, "release:0.0.0")
+        self.sql("UPDATE chains SET build=? WHERE root=2", (old,))
+        self.branch_pin("chain/old", lambda path: None)
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [2])
+        self.assertEqual(self.task(2)["status"], "done")
+
+    def test_an_invalid_pin_schema_is_journaled_unchecked_and_does_not_hold(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        self.branch_pin("chain/alpha", lambda path: path.write_text(
+            json.dumps({"core": {"api": 99}, "units": {}}) + "\n", encoding="utf-8"))
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        unchecked = [e for e in log if e["event"] == "build-unchecked"]
+        self.assertEqual(len(unchecked), 1)
+        self.assertIn("not checked", unchecked[0]["why"])
+        self.assertIn("not a pin", unchecked[0]["why"])
+        self.assertNotIn("waiting", [e["event"] for e in log])
+
+    def test_an_undecodable_build_blocks_the_task_instead_of_crashing_the_runner(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        bad = self.tmp / "bad-build.json"
+        bad.write_bytes(b"\xff\xfe\x00")
+        self.sql("UPDATE chains SET build=? WHERE root=1", (str(bad),))
+        self.run_once()
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.task(1)["status"], "blocked")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        reason = next(e["reason"] for e in log if e["event"] == "blocked")
+        self.assertIn("the chain's set cannot run", reason)
+        self.assertNotIn("build-unchecked", [e["event"] for e in log])
+
+    def test_prune_keeps_pending_and_running_finishes_and_their_waiting_reason(self):
+        self.add("A")
+        self.add("B")
+        self.tasks("release", "1")
+        self.tasks("release", "2")
+        self.add("C")  # an open task held before its step
+        self.tasks("release", "3")
+        r = self.runner(wait_seconds=0)
+        rid1 = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid1, "ended", 0)
+        r.mark_pending(rid1, 1, 0)
+        reason = (f"chain #1 runs on release:0.0.0 but its branch needs tests api 5 (has 4): "
+                  f"python _echo/client/echo.py tasks chain 1 build")
+        r.runs.event("noise", 1)
+        r.runs.event("waiting", 1, why=reason)
+        prepare_wait = "no free slot: all 9 are taken"
+        r.runs.event("waiting", 3, why=prepare_wait)
+        rid2 = r.runs.add_run(2, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid2, "ended", 0, finish="running")
+        old = "2000-01-01T00:00:00+00:00"
+        self.sql("UPDATE runs SET started=?, ended=? WHERE id IN (?,?)", (old, old, rid1, rid2))
+        self.sql("UPDATE runner_events SET time=?", (old,))
+        r.runs.prune(0)
+        self.assertEqual(r.runs.run(rid1)["finish"], "pending")
+        self.assertEqual(r.runs.run(rid2)["finish"], "running")
+        events = r.runs.events(1)
+        self.assertEqual([e["why"] for e in events if e["event"] == "waiting"], [reason])
+        self.assertNotIn("noise", [e["event"] for e in events])
+        self.assertEqual(r.runs.latest_events([1], None)[1][0], "waiting")
+        self.assertEqual([e["why"] for e in r.runs.events(3) if e["event"] == "waiting"], [prepare_wait])
+        self.assertEqual(r.runs.latest_events([3], None)[3][0], "waiting")
+
     def test_spend_per_run_round_task_model_and_chain(self):
         self.add("A")
         self.add("B", "--dep", "1")

@@ -8,6 +8,7 @@ runner's own set."""
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -145,6 +146,72 @@ def read_client(path: Path) -> dict:
     return {}
 
 
+PIN_FROM = re.compile(r"^(release:[0-9]+\.[0-9]+\.[0-9]+|git:[^@\s]+@[0-9a-f]{40}(#[^\s]+)?)$")
+PIN_UNIT = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
+PIN_HASH = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _apis(doc: dict, what: str) -> dict[str, int]:
+    """Unit and api of a set document; ValueError when it is not one."""
+    if not isinstance(doc, dict):
+        raise ValueError(f"{what} is not a JSON object")
+    core, units = doc.get("core"), doc.get("units")
+    if not isinstance(core, dict) or not isinstance(units, dict):
+        raise ValueError(f"{what} has no core and units")
+    out = {}
+    for name, entry in [("core", core), *units.items()]:
+        if not isinstance(entry, dict):
+            raise ValueError(f"{what}: {name} is not an entry")
+        api = entry.get("api")
+        if isinstance(api, bool) or not isinstance(api, int) or api < 1:
+            raise ValueError(f"{what}: {name} has no api")
+        out[name] = api
+    return out
+
+
+def _pin_apis(doc: dict, what: str) -> dict[str, int]:
+    """Unit and api of a branch pin, validated against the pin schema; ValueError when it is not a pin."""
+    if not isinstance(doc, dict):
+        raise ValueError(f"{what} is not a JSON object")
+    required = {"client", "set", "core", "units"}
+    if set(doc) != required:
+        missing = sorted(required - set(doc))
+        extra = sorted(set(doc) - required)
+        bits = ([f"missing {', '.join(missing)}"] if missing else []) \
+            + ([f"unknown {', '.join(extra)}"] if extra else [])
+        raise ValueError(f"{what}: not a pin ({'; '.join(bits)})")
+    client, set_value = doc["client"], doc["set"]
+    if isinstance(client, bool) or not isinstance(client, int) or client < 1:
+        raise ValueError(f"{what}: client must be a positive integer")
+    if isinstance(set_value, bool) or not isinstance(set_value, int) or set_value != 1:
+        raise ValueError(f"{what}: set must be 1")
+
+    def entry(name, value) -> int:
+        if not isinstance(value, dict):
+            raise ValueError(f"{what}: {name} is not an entry")
+        keys = {"from", "api", "hash"}
+        if set(value) != keys:
+            raise ValueError(f"{what}: {name} entry needs from, api and hash")
+        src, api, digest = value["from"], value["api"], value["hash"]
+        if not isinstance(src, str) or not PIN_FROM.fullmatch(src):
+            raise ValueError(f"{what}: {name} has no valid from")
+        if isinstance(api, bool) or not isinstance(api, int) or api < 1:
+            raise ValueError(f"{what}: {name} has no api")
+        if not isinstance(digest, str) or not PIN_HASH.fullmatch(digest):
+            raise ValueError(f"{what}: {name} has no valid hash")
+        return api
+
+    out = {"core": entry("core", doc["core"])}
+    units = doc["units"]
+    if not isinstance(units, dict):
+        raise ValueError(f"{what}: units is not an object")
+    for name, value in units.items():
+        if not isinstance(name, str) or not PIN_UNIT.fullmatch(name):
+            raise ValueError(f"{what}: {name!r} is not a unit name")
+        out[name] = entry(name, value)
+    return out
+
+
 class Runner:
     def __init__(self, api, store: Store, cfg: dict, out=sys.stdout, rng: random.Random | None = None):
         self.api, self.store, self.cfg, self.out = api, store, cfg, out
@@ -159,6 +226,8 @@ class Runner:
         self.waiting: dict[int, tuple[str, float]] = {}  # task -> (why its prepare asked to wait, when)
         self.retries: dict[int, int] = {}  # task -> network errors in a row
         self.excluded: dict[int, str] = {}  # task -> why it waits for an exclusion key (said once in the log)
+        self.unchecked: dict[int, str] = {}  # task -> why its branch pin was not checked (said once in the log)
+        self.pending_finishes: dict[int, tuple[int, int | None]] = {}  # run -> (task, exit code of its session)
         self.prepared: dict[int, dict] = {}  # never persist the environment a step supplied
         self.deadlines: dict[int, float] = {}  # broker free_at, or the next check if unknown
         self.last_prune = 0.0
@@ -180,8 +249,128 @@ class Runner:
         ref = self.store.workflow.types.get(task["type"])
         return tuple(ref.split(":", 1)) if ref else None
 
-    def step(self, task: dict, step: str, payload: dict) -> tuple[int, str]:
-        """`prepare` on the task's chain's set: (exit code, its answer or its error). A set that is gone fails it."""
+    def chain_branch(self, root: int) -> str | None:
+        """The chain root's branch: its own field `chain`, else along its merge lineage within the chain (as
+        `tasks status` reads the unit's branch), never an arbitrary dependency's branch."""
+        members = self.store.members(root)
+        tasks = {tid: self.store.get(tid) for tid in members}
+        task = tasks.get(root)
+        merge_fields = self.store.workflow.status_merge_fields or ("merge",)
+        seen = set()
+        while task is not None and task["id"] not in seen:
+            seen.add(task["id"])
+            chain = task["fields"].get("chain")
+            if isinstance(chain, str) and chain.strip():
+                return chain.strip()
+            ref = next((task["fields"].get(name) for name in merge_fields if task["fields"].get(name)), None)
+            task = (tasks.get(ref) if isinstance(ref, int) and not isinstance(ref, bool) else None)
+        return None
+
+    def is_ancestor(self, older: str, newer: str) -> bool:
+        try:
+            self.api.git("merge-base", "--is-ancestor", older, newer, cwd=self.root)
+            return True
+        except self.api.EchoError:
+            return False
+
+    def branch_ref(self, branch: str) -> str:
+        """The commit the workflow uses for the chain's branch: the refreshed origin tip when the clone has a
+        remote, except a local branch ahead of origin (local merge-dev commits); the local branch when there is no
+        origin. An unavailable tip is refused, never a stale remote tracking ref."""
+        if branch.startswith("-") or not self.api.git("check-ref-format", "--branch", branch, cwd=self.root,
+                                                      check=False):
+            raise ValueError(f"{branch!r} is not a branch name")
+        local = self.api.git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=self.root, check=False)
+        has_origin = "origin" in self.api.git("remote", cwd=self.root, check=False).split()
+        if not has_origin:
+            if local:
+                return local
+            raise ValueError(f"the branch {branch} is not in the clone")
+        try:
+            self.api.git("fetch", "-q", "origin", branch, cwd=self.root)
+        except self.api.EchoError as e:
+            error = (str(e).strip().splitlines() or ["fetch failed"])[0]
+            raise ValueError(f"the branch {branch} cannot be fetched from origin ({error})")
+        origin = self.api.git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}",
+                              cwd=self.root, check=False)
+        if origin and local:
+            return local if self.is_ancestor(origin, local) else origin
+        if origin:
+            return origin
+        if local:
+            return local
+        raise ValueError(f"the branch {branch} is not in origin or locally")
+
+    def chain_hold(self, task: dict) -> str | None:
+        """Why a chain task may not run on its chain's set now: the branch pin needs a newer core or unit api than
+        the set the chain was released on. None when not behind, outside a chain, or not checked. A branch pin that
+        cannot be read is not behind, with a journal event saying why it was not checked; a bad chain set is left
+        to the task's existing set error path."""
+        tid = task["id"]
+        roots = self.store.chain_roots(tid)
+        build = self.store.chain_build(tid) if roots else None
+        if not roots or build is None:
+            self.unchecked.pop(tid, None)
+            return None
+        root = roots[0]
+        branch = self.chain_branch(root)
+        if not branch:
+            self.unchecked.pop(tid, None)
+            return None
+        try:
+            text = Path(build).read_bytes().decode("utf-8")
+            build_doc = json.loads(text)
+            build_api = _apis(build_doc, f"the chain's set {build}")
+            release = (build_doc.get("core") or {}).get("from") or str(build)
+        except (OSError, UnicodeError, ValueError, TypeError, AttributeError):
+            self.unchecked.pop(tid, None)
+            return None
+        try:
+            ref = self.branch_ref(branch)
+            try:
+                blob = subprocess.run(["git", "-C", str(self.root), "show", f"{ref}:_echo/client/echo.pin"],
+                                      capture_output=True)
+            except OSError as e:
+                raise ValueError(f"the branch {branch} has no readable _echo/client/echo.pin ({e})") from None
+            if blob.returncode != 0:
+                error = (blob.stderr.decode("utf-8", "replace").strip().splitlines() or ["git show failed"])[0]
+                raise ValueError(f"the branch {branch} has no readable _echo/client/echo.pin ({error})")
+            try:
+                text = blob.stdout.decode("utf-8")
+            except UnicodeDecodeError as e:
+                raise ValueError(f"_echo/client/echo.pin on {branch} is not valid UTF-8: {e}") from None
+            try:
+                pin_doc = json.loads(text)
+            except ValueError as e:
+                raise ValueError(f"_echo/client/echo.pin on {branch} is not valid JSON: {e}") from None
+            pin_api = _pin_apis(pin_doc, f"_echo/client/echo.pin on {branch}")
+        except (ValueError, self.api.EchoError) as e:
+            return self.not_checked(tid, str(e))
+        self.unchecked.pop(tid, None)
+        for name in ["core", *sorted(n for n in pin_api if n != "core")]:
+            need, have = pin_api[name], build_api.get(name, 0)
+            if need > have:
+                return (f"chain #{root} runs on {release} but its branch needs {name} api {need} (has {have}): "
+                        f"python _echo/client/echo.py tasks chain {root} build")
+        return None
+
+    def not_checked(self, tid: int, why: str) -> None:
+        """Journal why a chain task's branch pin was not checked (once for the same reason); not behind."""
+        text = f"not checked: {why}"
+        if self.unchecked.get(tid) != text:
+            self.unchecked[tid] = text
+            self.event("build-unchecked", tid, why=text)
+        return None
+
+    def step(self, task: dict, step: str, payload: dict) -> tuple[int | None, str]:
+        """`prepare` on the task's chain's set: (exit code, its answer or its error). A set that is gone fails it;
+        a chain behind its branch's pin does not run it: (None, why it waits)."""
+        held = self.chain_hold(task)
+        current = self.store.get(task["id"])
+        if current["status"] != "work" or task["id"] in self.store.suspended_tasks():
+            return None, ""  # the task moved or its chain was suspended during the check
+        if held:
+            return None, held
         ref = self.step_of(task)
         if not ref:
             return 0, ""
@@ -208,8 +397,9 @@ class Runner:
         return True
 
     def busy_tasks(self) -> set[int]:
-        """Tasks with a session or a `finish` running."""
-        return {a.task for a in self.active.values()} | {f.task for f in self.finishing.values()}
+        """Tasks with a session, a pending or a running `finish`: none of them runs again or lets its dependents go."""
+        return ({a.task for a in self.active.values()} | {f.task for f in self.finishing.values()}
+                | {tid for tid, _ in self.pending_finishes.values()})
 
     def block(self, tid: int, reason: str) -> None:
         try:
@@ -261,6 +451,8 @@ class Runner:
         if chosen is None:
             code, out = self.step(task, "prepare", {"task": task, "deps": deps, "message": message,
                                                     "resume": going_on, "attempt": self.runs.count(tid, "ended") + 1})
+            if code is None:
+                return self.wait(tid, out) if out else False
             if code != 0:
                 self.step_failed(task, "prepare", out)
                 self.block(tid, f"prepare failed: {out[-500:]}")
@@ -283,10 +475,11 @@ class Runner:
             self.block(tid, f"invalid prepare selection: {e}")
             return True
         self.prepared.pop(tid, None)
-        self.waiting.pop(tid, None)
         if going_on and last["state"] != "no_candidate":
             self.check_ttl(task, chosen, last)
-        self.start(task, filters, chosen, message, last if going_on else None)
+        if not self.start(task, filters, chosen, message, last if going_on else None):
+            return False
+        self.waiting.pop(tid, None)
         return True
 
     def check_ttl(self, task: dict, chosen: dict, last: dict) -> None:
@@ -310,14 +503,20 @@ class Runner:
         self.waiting[tid] = (why, time.time())
         return False
 
-    def start(self, task: dict, filters: dict, chosen: dict, message: str, last: dict | None) -> None:
+    def start(self, task: dict, filters: dict, chosen: dict, message: str, last: dict | None) -> bool:
         tid = task["id"]
+        held = self.chain_hold(task)
+        current = self.store.get(tid)
+        if current["status"] != "work" or tid in self.store.suspended_tasks():
+            return False  # moved or suspended during the check
+        if held:
+            return self.wait(tid, held)
         build = self.store.chain_build(tid)
         try:
             self.api.env(build)
         except self.api.EchoError as e:
             self.block(tid, f"the chain's set cannot run: {e}")
-            return
+            return True
         cwd = chosen.get("cwd") or (last and last["cwd"]) or str(self.root)
         session = last["session"] if last else None
         request = {"task_filters": selection(task["fields"]), "filters": filters, "message": message}
@@ -352,10 +551,11 @@ class Runner:
             except (OSError, self.api.EchoError) as e:
                 self.runs.end_run(rid, "failed", 1, str(e))
                 self.block(tid, f"cannot start agent client: {e}")
-                return
+                return True
         self.runs.update_run(rid, pid=proc.pid)
         self.active[rid] = Active(rid, tid, proc, job, output, chosen)
         self.event("started", tid, rid, **filters, session=session)
+        return True
 
     def defer(self, tid: int, state: str, until: str | None, message: str) -> None:
         if until:
@@ -446,7 +646,7 @@ class Runner:
                 free -= 1
                 ex = self.store.exclusion()
             else:
-                move(self.store, t["id"], "repeat", "runner: waiting")
+                self.store.move_from(t["id"], "work", "repeat", "runner: waiting")
         ready = self.store.find(statuses=[POOL], ready=True)
         skip = busy | {t["id"] for t in ready if any(d in running for d in t["deps"])}  # cannot go: come before nobody
         while free > 0 and ready:
@@ -468,7 +668,7 @@ class Runner:
                     free -= 1
                     ex = self.store.exclusion()
                 else:
-                    move(self.store, t["id"], POOL, "runner: waiting")
+                    self.store.move_from(t["id"], "work", POOL, "runner: waiting")
 
     # --- watching ---
 
@@ -604,10 +804,14 @@ class Runner:
         if "reply" in result:
             Path(log).with_suffix(".reply").write_text(result["reply"], encoding="utf-8")
         self.retries.pop(tid, None)
-        # Keep exclusion keys held from the session through the finish.
-        mark = {"finish": "running", "finish_started": now()} if self.step_of(task) else {}
-        self.runs.end_run(rid, "ended", code, **mark, **cols)
-        self.start_finish(task, rid, code)
+        # Keep exclusion keys held from the session through the finish; it starts pending and becomes running only
+        # when a place and its chain's set allow.
+        if self.step_of(task):
+            self.runs.end_run(rid, "ended", code, finish="pending", finish_started=now(), **cols)
+            self.mark_pending(rid, tid, code)
+        else:
+            self.runs.end_run(rid, "ended", code, **cols)
+            self.start_finish(task, rid, code)
 
     def restore_wait(self, run: dict, prepared: dict | None = None) -> None:
         tid = run["task"]
@@ -626,16 +830,55 @@ class Runner:
 
     # --- finish: in the background, the loop goes on ---
 
+    def mark_pending(self, rid: int, tid: int, code: int | None) -> None:
+        """Persist a finish that waits to start: not a process, but its task's finish is not concluded."""
+        self.pending_finishes[rid] = (tid, code)
+        run = self.runs.run(rid)
+        if run["finish"] != "pending":
+            self.runs.update_run(rid, finish="pending", finish_started=run["finish_started"] or now())
+
+    def cancel_pending_finish(self, rid: int, tid: int) -> None:
+        """Close a finish whose task was dropped: no process starts, and its keys are released."""
+        self.runs.update_run(rid, finish="cancelled")
+        self.pending_finishes.pop(rid, None)
+        self.waiting.pop(tid, None)
+        self.deadlines.pop(tid, None)
+
+    def has_pending_finish(self, tid: int) -> bool:
+        return any(t == tid for t, _ in self.pending_finishes.values())
+
     def start_finish(self, task: dict, rid: int, code: int | None) -> None:
+        tid = task["id"]
+        self.pending_finishes.pop(rid, None)
         ref = self.step_of(task)
         if not ref:
-            self.after_finish(task["id"], rid, code, 0, "")
+            self.waiting.pop(tid, None)
+            self.after_finish(tid, rid, code, 0, "")
             return
-        build = self.store.chain_build(task["id"])
+        if task["status"] == "dropped":
+            self.cancel_pending_finish(rid, tid)
+            return
+        if tid in self.store.suspended_tasks():
+            self.mark_pending(rid, tid, code)
+            return
+        held = self.chain_hold(task)
+        current = self.store.get(tid)
+        if current["status"] == "dropped":
+            self.cancel_pending_finish(rid, tid)
+            return
+        if tid in self.store.suspended_tasks():
+            self.mark_pending(rid, tid, code)
+            return
+        if held:
+            self.mark_pending(rid, tid, code)
+            self.wait(tid, held)
+            return
+        self.waiting.pop(tid, None)
+        build = self.store.chain_build(tid)
         try:
             argv, env = self.api.command(*ref, ["finish"], build), self.api.env(build)
         except self.api.EchoError as e:
-            self.after_finish(task["id"], rid, code, 1, f"the chain's set cannot run: {e}")
+            self.after_finish(tid, rid, code, 1, f"the chain's set cannot run: {e}")
             return
         payload = self.logs / f"{rid}.finish.json"
         payload.write_text(json.dumps({"task": task, "run": self.runs.run(rid)}, ensure_ascii=False), encoding="utf-8")
@@ -645,8 +888,23 @@ class Runner:
         with open(payload, encoding="utf-8") as stdin:
             proc = subprocess.Popen(argv, stdin=stdin, stdout=out, stderr=subprocess.STDOUT, cwd=self.root, env=env,
                                     start_new_session=os.name != "nt")
-        self.finishing[rid] = Finishing(rid, task["id"], code, proc, out, log)
-        self.event("finishing", task["id"], rid)
+        self.finishing[rid] = Finishing(rid, tid, code, proc, out, log)
+        self.event("finishing", tid, rid)
+
+    def admit_finishes(self) -> None:
+        """Start the pending finishes that may go now, each taking a place of its own. A dropped task closes its
+        pending finish, a suspended chain and a full runner keep waiting, and a chain behind its branch waits with
+        its reason."""
+        for rid, (tid, code) in list(self.pending_finishes.items()):
+            task = self.store.get(tid)
+            if task["status"] == "dropped":
+                self.cancel_pending_finish(rid, tid)
+                continue
+            if self.resting(tid) or tid in self.store.suspended_tasks():
+                continue
+            if self.cfg["threads"] - len(self.active) - len(self.finishing) <= 0:
+                continue
+            self.start_finish(task, rid, code)
 
     def watch_finishes(self) -> None:
         for f in list(self.finishing.values()):
@@ -657,6 +915,7 @@ class Runner:
                 client.stop(f.proc)
                 rc, why = f.proc.returncode or 1, f"the finish ran over {self.cfg['finish_minutes']} min and was stopped"
             self.end_finish(f, rc, why)
+        self.admit_finishes()
 
     def end_finish(self, f: Finishing, rc: int, why: str = "") -> None:
         f.out.close()
@@ -713,8 +972,10 @@ class Runner:
     # --- the loop ---
 
     def recover(self) -> None:
-        """The client supervisor stops with its parent. Recover recorded sessions and unfinished steps."""
+        """The client supervisor stops with its parent. Recover recorded sessions and unfinished steps: a finish
+        that was running with the old runner or waiting in the table comes back pending for admission."""
         finishing = self.runs.finishing()
+        pending = self.runs.pending_finishes()
         replayed = set()
         for r in self.runs.open_runs():
             result = read_client(Path(r["log"]).with_suffix(".client.jsonl")) if r["log"] else {}
@@ -724,14 +985,23 @@ class Runner:
             else:
                 self.runs.end_run(r["id"], "interrupted", None, "the runner stopped",
                                   **self.client_columns(r["task"], result))
-        for r in finishing:
-            self.event("recover-finish", r["task"], r["id"])
-            self.start_finish(self.store.get(r["task"]), r["id"], r["code"])
+        for r in [*finishing, *pending]:
+            rid, tid = r["id"], r["task"]
+            if rid in self.pending_finishes:
+                continue  # complete just queued it
+            task = self.store.get(tid)
+            if task["status"] == "dropped":
+                self.cancel_pending_finish(rid, tid)
+                continue
+            if self.runs.run(rid)["finish"] == "running":
+                self.runs.update_run(rid, finish="pending")
+            self.mark_pending(rid, tid, r["code"])
+            self.event("recover-finish", tid, rid)
         for t in self.store.find(statuses=["work"]):
             if t["id"] in replayed:
                 continue
             if t["handed_in"]:
-                if not any(r["task"] == t["id"] for r in finishing):
+                if not self.has_pending_finish(t["id"]):
                     run = self.runs.last_run(t["id"])
                     if self.runs.has_run(t["handed_in"]["run"]):
                         run = self.runs.run(t["handed_in"]["run"])
@@ -740,7 +1010,7 @@ class Runner:
                                             f"log_days): its finish cannot run; look at it and move it by hand")
                         continue
                     self.event("recover-handin", t["id"], run["id"])
-                    self.start_finish(t, run["id"], run["code"])
+                    self.mark_pending(run["id"], t["id"], run["code"])
                 continue
             last = self.runs.last_run(t["id"])
             if last and last["state"] in CLIENT_WAITS:

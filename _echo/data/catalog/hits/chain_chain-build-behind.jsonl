@@ -1,0 +1,3 @@
+{"time": "2026-12-21T12:09:31.230960+00:00", "sha": "e7676b28c5da7f4e2240c980da84e6d98b858a7c", "areas": [], "tags": ["code", "feature", "tests"], "served": [["*", "code"], ["*", "tests"]], "missing": []}
+{"time": "2026-12-21T12:18:57.230873+00:00", "sha": "e4144e2dad7205e20401151555995a841d04d3f1", "areas": [], "tags": ["merge", "tests"], "served": [["*", "merge"], ["*", "tests"]], "missing": []}
+{"time": "2026-12-21T12:19:38.187422+00:00", "sha": "14646fae6f979b38cd6940e6c7fa3ee68b36b2be", "query": ["build", "check"], "found": [["tasks.plan", null]]}

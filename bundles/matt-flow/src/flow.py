@@ -316,7 +316,7 @@ def _in_process(args: tuple[str, ...], where: Path, env: dict):
         return None
     try:
         scope = API.scope(where)
-    except API.EchoError:
+    except (API.EchoError, OSError):
         return None
     try:
         out_file, err_file = tempfile.TemporaryFile(buffering=0), tempfile.TemporaryFile(buffering=0)

@@ -895,6 +895,20 @@ class EchoInProcessTests(TestCase):
         self.assertIs(sys.modules["echo_ext.local"], pkg)
         self.assertIs(__import__("echo_ext", fromlist=["local"]).local, pkg)
 
+    def test_a_scope_setup_oserror_falls_back_to_the_client_before_dispatch(self):
+        client_ok = self.p.run("local", "probe")
+        client_err = self.p.run("local", "probe", "error")
+        with mock.patch.object(self.api, "scope", side_effect=PermissionError(13, "held open")):
+            ok = self.flow.echo("local", "probe", check=False)
+            self.assertEqual((ok.returncode, ok.stdout, ok.stderr),
+                             (client_ok.returncode, client_ok.stdout, client_ok.stderr))
+            err = self.flow.echo("local", "probe", "error", check=False)
+            self.assertEqual((err.returncode, err.stdout, err.stderr),
+                             (client_err.returncode, client_err.stdout, client_err.stderr))
+            with self.assertRaises(self.flow.FlowError) as e:
+                self.flow.echo("local", "probe", "error")
+            self.assertEqual(str(e.exception), "local probe: " + (client_err.stdout + client_err.stderr).strip())
+
     def test_scope_settings_defaults_are_not_shared_mutably(self):
         slot = self.p.tmp / "slot"
         self.p.git("worktree", "add", "-q", "--detach", str(slot))

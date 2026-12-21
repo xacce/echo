@@ -6,5 +6,9 @@
  "echo:tests/test_machine_load.CloseTests.test_a_run_without_psutil_keeps_the_problem_open": {
   "since": "c10a900a7e13aa99e2d8a7035c439e35b0fb7607",
   "why": "failed at 41cb1a680b, before the change of #977 (ARC #990) and before the change of #963 (ARC #992, since 0125340fe38a3c16ab17965d18276c7b5603433a) and failed at 1440c9c6c7, before the change of #970 (ARC #986, since 84d8c90b9c413351665cc7076543f6b9a9153b95) and before the change of #956 (ARC #995, since dac9fa9c2731936cc8bf5005a7009ffdcbcc3fad)"
+ },
+ "echo:tests/test_runs.RunTests.test_psutil_missing_is_reported_only_with_load_accounting_on": {
+  "since": "fcbe8e44df7c77476cdaa78478a7771b690a8d05",
+  "why": "failed at a162289251, before the change of #1076 (ARC #1091)"
  }
 }

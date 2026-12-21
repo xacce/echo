@@ -12,5 +12,7 @@ nothing to do.
 
 A project that tracks echo's generated `.codex/hooks.json`: untrack it (`git rm --cached .codex/hooks.json`) and
 commit `.codex/.gitignore` containing `/hooks.json`, so `.codex/` stays and sync writes the hook locally; keep any
-user-owned settings you had in the file, sync preserves the keys it does not own. Previously synced worktrees and
-fresh checkouts then run `sync` with a clean `git status`.
+user-owned settings you had in the file, sync preserves the keys it does not own. A previously synced worktree's
+registry lets sync rewrite the restored hook. A checkout without a sync registry still has the old file after
+`git rm --cached`: remove its old generated `hooks.SessionStart` entry first (keeping other settings), so sync does
+not refuse it as foreign. `sync` then succeeds with a clean `git status` in both.

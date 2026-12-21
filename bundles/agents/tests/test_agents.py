@@ -343,6 +343,29 @@ class SessionTests(Tmp):
         launcher = "python" if sys.platform.startswith("win") else "python3"
         self.assertTrue(doc["hooks"]["SessionStart"][0]["hooks"][0]["command"].startswith(f'{launcher} -c "'))
 
+    def test_a_tracked_old_codex_hook_in_an_unregistered_checkout_syncs_after_removing_the_old_entry(self):
+        old = "python3" if sys.platform.startswith("win") else "python"
+        group = [{"matcher": session.MATCHER, "hooks": [{"type": "command", "command": session.hook(old)}]}]
+        other = [{"type": "command", "command": "my-hook"}]
+        old_doc = {"hooks": {"SessionStart": group, "PreToolUse": other}, "user": {"keep": True}}
+        p = self.ctx_project(files={".codex/hooks.json": json.dumps(old_doc, indent=2) + "\n"})
+        p.git("rm", "--cached", "-q", ".codex/hooks.json")
+        p.write(".codex/.gitignore", "/hooks.json\n")
+        p.git("add", ".codex/.gitignore")
+        p.git("commit", "-q", "-m", "untrack echo's generated codex hook")
+        hook = p.root / ".codex/hooks.json"
+        doc = json.loads(hook.read_text(encoding="utf-8"))
+        del doc["hooks"]["SessionStart"]  # remove only echo's old generated entry; keep user settings
+        hook.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
+        r = p.run("sync")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        doc = json.loads(hook.read_text(encoding="utf-8"))
+        self.assertEqual(doc["user"], {"keep": True})
+        self.assertEqual(doc["hooks"]["PreToolUse"], other)
+        launcher = "python" if sys.platform.startswith("win") else "python3"
+        self.assertTrue(doc["hooks"]["SessionStart"][0]["hooks"][0]["command"].startswith(f'{launcher} -c "'))
+        self.assertEqual(p.git("status", "--porcelain").strip(), "")
+
     def test_a_tracked_old_codex_hook_goes_untracked_and_sync_keeps_user_settings(self):
         old = "python3" if sys.platform.startswith("win") else "python"
         group = [{"matcher": session.MATCHER, "hooks": [{"type": "command", "command": session.hook(old)}]}]

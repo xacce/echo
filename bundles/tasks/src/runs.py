@@ -206,14 +206,18 @@ class Runs:
 
     def prune(self, days: float) -> list[str]:
         """Deletes events, ended runs older than `days` and their client results; returns the log files of the
-        deleted runs. A pending or running finish stays (with the waiting event that says why it is pending) until
-        it settles or is cancelled."""
+        deleted runs. A pending or running finish stays (its current waiting event too), as does the current waiting
+        event of an active task, until it settles or is cancelled."""
         cut = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
         with self.db:
             self.db.execute(
                 "DELETE FROM runner_events WHERE time < ? AND id NOT IN ("
-                "SELECT MAX(e.id) FROM runner_events e JOIN runs r ON r.task=e.task "
-                "WHERE e.event='waiting' AND r.finish='pending' GROUP BY e.task)", (cut,))
+                "SELECT MAX(e.id) FROM runner_events e JOIN tasks t ON t.id=e.task "
+                "WHERE e.event='waiting' "
+                "AND e.id=(SELECT MAX(x.id) FROM runner_events x WHERE x.task=e.task) "
+                "AND (t.status IN ('open','repeat','work') "
+                "OR EXISTS (SELECT 1 FROM runs r WHERE r.task=e.task AND r.finish='pending')) "
+                "GROUP BY e.task)", (cut,))
             old = ("ended IS NOT NULL AND ended < ? "
                    "AND (finish IS NULL OR finish NOT IN ('pending','running')) "
                    "AND id NOT IN (SELECT MAX(r.id) FROM runs r JOIN tasks t ON t.id=r.task "

@@ -382,6 +382,128 @@ if step == "finish":
         self.assertTrue(any(e["event"] == "waiting" and f"needs {unit} api {current}" in e.get("why", "")
                             for e in log))
 
+    def test_a_failed_fetch_does_not_use_a_stale_remote_tracking_ref(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        unit, current = self.newer_unit()
+        old = self.old_build({unit: max(1, current - 1)}, "release:0.0.0")
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+        origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+        self.p.git("remote", "add", "origin", str(origin))
+        self.p.git("push", "-q", "origin", "main")
+        self.branch_pin("chain/alpha", lambda path: None)
+        self.p.git("push", "-q", "origin", "chain/alpha")
+        self.p.git("fetch", "-q", "origin", "chain/alpha")  # leave the remote tracking ref behind
+        subprocess.run(["git", "-C", str(origin), "update-ref", "-d", "refs/heads/chain/alpha"], check=True)
+        self.p.git("branch", "-D", "chain/alpha")
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        unchecked = [e for e in log if e["event"] == "build-unchecked"]
+        self.assertEqual(len(unchecked), 1)
+        self.assertIn("not checked", unchecked[0]["why"])
+        self.assertIn("cannot be fetched from origin", unchecked[0]["why"])
+        self.assertNotIn("waiting", [e["event"] for e in log])
+
+    def test_an_invalid_utf8_pin_is_journaled_unchecked(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+
+        def invalid(path):
+            head = b'{"client":1,"set":1,"core":{"from":"git:https://example/'
+            tail = (b'@' + b"a" * 40 + b'","api":99,"hash":"' + b"b" * 64 + b'"},"units":{}}')
+            path.write_bytes(head + b"\xff" + tail)
+        self.branch_pin("chain/alpha", invalid)
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        unchecked = [e for e in log if e["event"] == "build-unchecked"]
+        self.assertEqual(len(unchecked), 1)
+        self.assertIn("not valid UTF-8", unchecked[0]["why"])
+        self.assertNotIn("waiting", [e["event"] for e in log])
+
+    def test_a_claim_dropped_or_suspended_during_the_branch_check_does_not_run(self):
+        marker = self.tmp / "prepare-ran"
+        self.type_script("stepper", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "prepare":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "stepper", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        r = self.runner(wait_seconds=0)
+
+        def drop(task):
+            r.store.move(1, "dropped")
+            return "the branch pin needs a newer api"
+        with mock.patch.object(r, "chain_hold", side_effect=drop):
+            r.take()
+        self.assertEqual(self.task(1)["status"], "dropped")
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.calls(), [])
+
+        self.add("B", "--type", "stepper", "--field", "chain=chain/beta")
+        self.tasks("release", "2")
+
+        def suspend(task):
+            r.store.suspend(2, True)
+            return None
+        with mock.patch.object(r, "chain_hold", side_effect=suspend):
+            r.take()
+        self.assertEqual(self.task(2)["status"], "open")
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_a_dropped_task_is_not_returned_to_repeat_and_a_suspended_finish_does_not_start(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        self.tasks("move", "1", "work")
+        self.tasks("move", "1", "repeat")
+        marker = self.tmp / "finish-ran"
+        self.type_script("quick", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        r = self.runner(wait_seconds=0)
+
+        def drop(task):
+            r.store.move(1, "dropped")
+            return "the branch pin needs a newer api"
+        with mock.patch.object(r, "chain_hold", side_effect=drop):
+            r.take()
+        self.assertEqual(self.task(1)["status"], "dropped")
+
+        self.add("B", "--type", "quick", "--field", "chain=chain/beta")
+        self.tasks("release", "2")
+        rid = r.runs.add_run(2, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid, "ended", 0)
+
+        def suspend(task):
+            r.store.suspend(2, True)
+            return None
+        with mock.patch.object(r, "chain_hold", side_effect=suspend):
+            r.start_finish(r.store.get(2), rid, 0)
+        self.assertIn(rid, r.pending_finishes)
+        self.assertEqual(r.runs.run(rid)["finish"], "pending")
+        self.assertNotIn(rid, r.finishing)
+        self.assertFalse(marker.exists())
+
+        r.store.suspend(2, False)
+        r.store.move(2, "work")
+
+        def drop_finish(task):
+            r.store.move(2, "dropped")
+            return "the branch pin needs a newer api"
+        with mock.patch.object(r, "chain_hold", side_effect=drop_finish):
+            r.start_finish(r.store.get(2), rid, 0)
+        self.assertEqual(r.runs.run(rid)["finish"], "cancelled")
+        self.assertNotIn(rid, r.pending_finishes)
+        self.assertFalse(marker.exists())
+
     def test_a_branchless_root_does_not_inherit_a_prerequisites_branch(self):
         self.add("Work", "--field", "chain=chain/old")
         self.tasks("release", "1")
@@ -431,6 +553,8 @@ if step == "finish":
         self.add("B")
         self.tasks("release", "1")
         self.tasks("release", "2")
+        self.add("C")  # an open task held before its step
+        self.tasks("release", "3")
         r = self.runner(wait_seconds=0)
         rid1 = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
         r.runs.end_run(rid1, "ended", 0)
@@ -439,6 +563,8 @@ if step == "finish":
                   f"python _echo/client/echo.py tasks chain 1 build")
         r.runs.event("waiting", 1, why=reason)
         r.runs.event("noise", 1)
+        prepare_wait = "no free slot: all 9 are taken"
+        r.runs.event("waiting", 3, why=prepare_wait)
         rid2 = r.runs.add_run(2, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
         r.runs.end_run(rid2, "ended", 0, finish="running")
         old = "2000-01-01T00:00:00+00:00"
@@ -451,6 +577,8 @@ if step == "finish":
         self.assertEqual([e["why"] for e in events if e["event"] == "waiting"], [reason])
         self.assertNotIn("noise", [e["event"] for e in events])
         self.assertEqual(r.runs.latest_events([1], None)[1][0], "waiting")
+        self.assertEqual([e["why"] for e in r.runs.events(3) if e["event"] == "waiting"], [prepare_wait])
+        self.assertEqual(r.runs.latest_events([3], None)[3][0], "waiting")
 
     def test_spend_per_run_round_task_model_and_chain(self):
         self.add("A")

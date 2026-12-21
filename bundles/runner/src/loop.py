@@ -275,27 +275,34 @@ class Runner:
 
     def branch_ref(self, branch: str) -> str:
         """The commit the workflow uses for the chain's branch: the refreshed origin tip when the clone has a
-        remote, except a local branch ahead of origin (local merge-dev commits); the local branch otherwise."""
+        remote, except a local branch ahead of origin (local merge-dev commits) or when origin cannot be fetched
+        and a local branch exists; the local branch otherwise. Unavailable tips are refused, never a stale remote
+        tracking ref."""
         if branch.startswith("-") or not self.api.git("check-ref-format", "--branch", branch, cwd=self.root,
                                                       check=False):
             raise ValueError(f"{branch!r} is not a branch name")
         local = self.api.git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=self.root, check=False)
         has_origin = "origin" in self.api.git("remote", cwd=self.root, check=False).split()
-        origin = ""
-        if has_origin:
-            self.api.git("fetch", "-q", "origin", branch, cwd=self.root, check=False)
-            origin = self.api.git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}",
-                                  cwd=self.root, check=False)
-            if origin and local:
-                chosen = local if self.is_ancestor(origin, local) else origin
-            else:
-                chosen = origin or local
-        else:
-            chosen = local or self.api.git("rev-parse", "--verify", "--quiet",
-                                           f"refs/remotes/origin/{branch}", cwd=self.root, check=False)
-        if not chosen:
+        if not has_origin:
+            if local:
+                return local
             raise ValueError(f"the branch {branch} is not in the clone")
-        return chosen
+        try:
+            self.api.git("fetch", "-q", "origin", branch, cwd=self.root)
+        except self.api.EchoError as e:
+            if local:
+                return local
+            error = (str(e).strip().splitlines() or ["fetch failed"])[0]
+            raise ValueError(f"the branch {branch} cannot be fetched from origin and has no local branch ({error})")
+        origin = self.api.git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}",
+                              cwd=self.root, check=False)
+        if origin and local:
+            return local if self.is_ancestor(origin, local) else origin
+        if origin:
+            return origin
+        if local:
+            return local
+        raise ValueError(f"the branch {branch} is not in origin or locally")
 
     def chain_hold(self, task: dict) -> str | None:
         """Why a chain task may not run on its chain's set now: the branch pin needs a newer core or unit api than
@@ -324,9 +331,17 @@ class Runner:
         try:
             ref = self.branch_ref(branch)
             try:
-                text = self.api.git("show", f"{ref}:_echo/client/echo.pin", cwd=self.root)
-            except self.api.EchoError as e:
+                blob = subprocess.run(["git", "-C", str(self.root), "show", f"{ref}:_echo/client/echo.pin"],
+                                      capture_output=True)
+            except OSError as e:
                 raise ValueError(f"the branch {branch} has no readable _echo/client/echo.pin ({e})") from None
+            if blob.returncode != 0:
+                error = (blob.stderr.decode("utf-8", "replace").strip().splitlines() or ["git show failed"])[0]
+                raise ValueError(f"the branch {branch} has no readable _echo/client/echo.pin ({error})")
+            try:
+                text = blob.stdout.decode("utf-8")
+            except UnicodeDecodeError as e:
+                raise ValueError(f"_echo/client/echo.pin on {branch} is not valid UTF-8: {e}") from None
             try:
                 pin_doc = json.loads(text)
             except ValueError as e:
@@ -354,6 +369,9 @@ class Runner:
         """`prepare` on the task's chain's set: (exit code, its answer or its error). A set that is gone fails it;
         a chain behind its branch's pin does not run it: (None, why it waits)."""
         held = self.chain_hold(task)
+        current = self.store.get(task["id"])
+        if current["status"] != "work" or task["id"] in self.store.suspended_tasks():
+            return None, ""  # the task moved or its chain was suspended during the check
         if held:
             return None, held
         ref = self.step_of(task)
@@ -437,7 +455,7 @@ class Runner:
             code, out = self.step(task, "prepare", {"task": task, "deps": deps, "message": message,
                                                     "resume": going_on, "attempt": self.runs.count(tid, "ended") + 1})
             if code is None:
-                return self.wait(tid, out)
+                return self.wait(tid, out) if out else False
             if code != 0:
                 self.step_failed(task, "prepare", out)
                 self.block(tid, f"prepare failed: {out[-500:]}")
@@ -491,6 +509,9 @@ class Runner:
     def start(self, task: dict, filters: dict, chosen: dict, message: str, last: dict | None) -> bool:
         tid = task["id"]
         held = self.chain_hold(task)
+        current = self.store.get(tid)
+        if current["status"] != "work" or tid in self.store.suspended_tasks():
+            return False  # moved or suspended during the check
         if held:
             return self.wait(tid, held)
         build = self.store.chain_build(tid)
@@ -628,7 +649,7 @@ class Runner:
                 free -= 1
                 ex = self.store.exclusion()
             else:
-                move(self.store, t["id"], "repeat", "runner: waiting")
+                self.store.move_from(t["id"], "work", "repeat", "runner: waiting")
         ready = self.store.find(statuses=[POOL], ready=True)
         skip = busy | {t["id"] for t in ready if any(d in running for d in t["deps"])}  # cannot go: come before nobody
         while free > 0 and ready:
@@ -650,7 +671,7 @@ class Runner:
                     free -= 1
                     ex = self.store.exclusion()
                 else:
-                    move(self.store, t["id"], POOL, "runner: waiting")
+                    self.store.move_from(t["id"], "work", POOL, "runner: waiting")
 
     # --- watching ---
 
@@ -844,6 +865,13 @@ class Runner:
             self.mark_pending(rid, tid, code)
             return
         held = self.chain_hold(task)
+        current = self.store.get(tid)
+        if current["status"] == "dropped":
+            self.cancel_pending_finish(rid, tid)
+            return
+        if tid in self.store.suspended_tasks():
+            self.mark_pending(rid, tid, code)
+            return
         if held:
             self.mark_pending(rid, tid, code)
             self.wait(tid, held)

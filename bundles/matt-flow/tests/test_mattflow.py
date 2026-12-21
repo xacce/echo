@@ -449,7 +449,7 @@ class MattFlowTests(EndToEnd):
         released = self.tasks((8, 9, 10))
         self.assertEqual([released[t]["exclusive"]["keys"] for t in (8, 9, 10)],  # out of draft: they claim
                          [["dev"]] * 3)  # their types' exclusive: one merge into dev at a time
-        log = self.run_echo("runner", "start", "--once")
+        log = self.run_echo("runner", "start", "--once", timeout=RUN_SECONDS)
 
         got = self.tasks(range(1, 11))
         statuses = {t: got[t]["status"] for t in got}

@@ -696,15 +696,19 @@ class Index:
 
 
 def round_(api) -> None:
-    """One dispatch round (the caller holds `serve`), over the index's live requests only: pending slot cleanups
-    retried and lost runs back in the queue; one snapshot of the queued records (the numbers given since the index's
-    `seen` taken in under the enqueue lock, the high-water mark); then the foreground requests in order; then the
-    background ones, in order, each only while no foreground request is queued (checked among the consecutive ids
-    allocated after the snapshot). last.json is written again when it says another number than the last given (so no
+    """One dispatch round (the caller holds `serve`), over the index's live requests only: first the numbers given
+    since the index's `seen` taken in under the enqueue lock (the high-water mark), so every live request, new ones
+    too, has its pending slot cleanup retried and a lost run back in the queue; one snapshot of the queued records;
+    then the foreground requests in order; then the background ones, in order, each only while no foreground request
+    is queued (checked among the consecutive ids allocated after the snapshot). last.json is written again when it says another number than the last given (so no
     later round scans the history). A request seen finished (or gone) leaves the index for the backstop (one whose note
     failed stays live and is noted again). The index is saved before the dispatch; then the backstop's pass, when due
     (its failure is said, never the round's)."""
     idx = Index.of(api)
+    with store(api).lock():
+        last = pin_last(api, strict=False)
+    idx.live.update(range(idx.seen + 1, last + 1))
+    idx.seen = max(idx.seen, last)
     for n in sorted(idx.live):
         req = load(api, n)
         if req is None:
@@ -713,10 +717,6 @@ def round_(api) -> None:
             clear_cleanup(api, req)
         if req["state"] in ("starting", "running"):
             lost(api, n)
-    with store(api).lock():
-        last = pin_last(api, strict=False)
-    idx.live.update(range(idx.seen + 1, last + 1))
-    idx.seen = max(idx.seen, last)
     snapshot = []
     for n in sorted(idx.live):
         req = idx.take(api, n, load(api, n))

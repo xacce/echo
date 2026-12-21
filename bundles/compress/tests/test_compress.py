@@ -166,6 +166,7 @@ class CompressTests(TestCase):
             result = dict(prior, instance="stand", outcome="done", code=0, reply=reply, log=active.job["log"])
             active.output.write_text(json.dumps(result) + "\n", encoding="utf-8")
             runner.finished(active, 0)
+            runner.admit_finishes()  # a finish starts pending: the loop's admission starts it
             runner.drain()
         self.assertEqual(self.task(tid)["status"], "done")
 

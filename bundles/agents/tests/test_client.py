@@ -1658,6 +1658,8 @@ if mode == "start" and config.get("start_failure"):
     sys.exit(1)
 """
 
+HANG_DEADLINE = 10  # a call cut while a hook hangs (60 s): it outlasts the spawns before the hang on a loaded machine
+
 
 class Handoffs(TestCase):
     tags = ("cpu-low", "disk-low")
@@ -1797,9 +1799,9 @@ def final_event(inst, log):
         self.configure({"x": {"live": True, "note_linger": True}, "y": {}}, extra="""
 def final_event(inst, log):
     return Path(log).read_text().strip().endswith("note")
-""", note_seconds=2)
+""", note_seconds=10)  # headroom for the hook host's and the worker's spawns: the answer, not the budget, ends it
         with mock.patch.object(supervision, "LINGER_SECONDS", .2):
-            result = self.invoke()
+            result = self.invoke(timeout=None)
         self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
         self.assertIn("private progress", self.rows[-1][-1])
         events = [e["event"] for e in self.events]
@@ -2226,7 +2228,7 @@ def health(inst):
 """)
         self.p.write("worker.py", "import os\nfrom pathlib import Path\n"
                      'Path("source.pid").write_text(str(os.getpid()))\n' + WORKER)
-        result = self.invoke(timeout=4)
+        result = self.invoke(timeout=HANG_DEADLINE)
         self.assertEqual((result["code"], result["outcome"]), (client.process.TIMEOUT_CODE, "failed"))
         for path in ("health.pid", "source.pid"):
             self.assertIsNone(client.process.birth(int((self.p.root / path).read_text())))
@@ -2252,7 +2254,7 @@ def notify(inst, session, command):
     Path(inst["home"]).with_suffix(".pid").write_text(str(__import__("os").getpid()))
     time.sleep(60)
 """, note_seconds=2)
-        result = self.invoke()
+        result = self.invoke(timeout=30)  # under the hang (60 s), over both hops: the note budget must cut it
         self.assertEqual((result["outcome"], result["instance"]), ("done", "y"))
         self.assertIn("interrupted", self.rows[-1][-1])
         self.assertIsNone(client.process.birth(int((self.p.root / "x.pid").read_text())))
@@ -2265,7 +2267,7 @@ def export(inst, session):
     Path(inst["home"]).with_suffix(".pid").write_text(str(__import__("os").getpid()))
     time.sleep(60)
 """)
-        result = self.invoke(timeout=4)
+        result = self.invoke(timeout=HANG_DEADLINE)
         self.assertEqual((result["outcome"], result["code"]), ("failed", client.process.TIMEOUT_CODE))
         self.assertNotIn("free_at", result)
         self.assertIsNone(client.process.birth(int((self.p.root / "x.pid").read_text())))
@@ -2280,7 +2282,7 @@ def import_(inst, history):
         first = self.invoke()
         self.p.write("x.json", '{"limits":{"remaining":0}}')
         with mock.patch.object(selection, "now", return_value=selection.now() + timedelta(seconds=2)):
-            result = self.invoke(session=first["session"], timeout=4)
+            result = self.invoke(session=first["session"], timeout=HANG_DEADLINE)
         self.assertEqual((result["outcome"], result["code"]), ("failed", client.process.TIMEOUT_CODE))
         self.assertIsNone(client.process.birth(int((self.p.root / "y.pid").read_text())))
         self.assertEqual(self.machine.session(first["session"], {})["instance"], "x")

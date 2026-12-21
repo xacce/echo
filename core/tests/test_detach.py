@@ -2,7 +2,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import textwrap
 import time
 import unittest
@@ -10,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from echo import detach
+from echo.testkit import TestCase
 
 HERE = Path(detach.__file__).resolve().parent  # detach.py is standalone: the job script imports it from here
 
@@ -74,11 +74,9 @@ def wait_file(path: Path, seconds: float = 60) -> dict:
 
 
 @unittest.skipUnless(os.name == "nt", "Windows jobs")
-class DetachWindowsTests(unittest.TestCase):
+class DetachWindowsTests(TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
+        self.tmp = self.temp_root()
         (self.tmp / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
         (self.tmp / "in_job.py").write_text(IN_JOB, encoding="utf-8")
 

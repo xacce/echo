@@ -1,10 +1,8 @@
 """pr: task branches, PRs opened through checks and a fake gh, the push guard, the gh account, branch roles."""
 import json
 import subprocess
-import tempfile
 from pathlib import Path
 
-from echo.host import remove_tree
 from echo.testkit import TestCase
 
 FAKE_GH = """import json, os, sys
@@ -36,8 +34,7 @@ def log(api, p):
 
 class PrTest(TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-pr-"))
-        self.addCleanup(remove_tree, self.tmp)
+        self.tmp = self.temp_root()
         gate = self.tmp / "gate"
         (gate / "src").mkdir(parents=True)
         (gate / "unit.json").write_text(json.dumps(GATE), encoding="utf-8")

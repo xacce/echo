@@ -7,7 +7,6 @@ import shutil
 import socket
 import sys
 import subprocess
-import tempfile
 import threading
 import time
 import unittest
@@ -15,7 +14,6 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
-from echo.host import remove_tree
 from echo.testkit import TestCase, module
 
 server = module("studio.server")
@@ -69,8 +67,7 @@ class StudioServerTests(TestCase):
     """The server in this process, on a free port, its database in the machine store of a temporary ECHO_HOME."""
 
     def setUp(self):
-        tmp = Path(tempfile.mkdtemp(prefix="echo-studio-"))
-        self.addCleanup(remove_tree, tmp)
+        tmp = self.temp_root()
         u = tmp / "tasks"
         (u / "src").mkdir(parents=True)
         (u / "unit.json").write_text(json.dumps(TASKS), encoding="utf-8")

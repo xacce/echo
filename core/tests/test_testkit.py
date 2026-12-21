@@ -8,30 +8,72 @@ from echo.testkit import environ
 
 GIT_PROBE = r'''import os
 import subprocess
+import sys
 from echo.testkit import environ
 
 
 def git():
-    r = subprocess.run(["git", "config", "--get", "echo.testkit"], capture_output=True, text=True)
+    return subprocess.run(["git", "config", "--get", "echo.testkit"], capture_output=True, text=True)
+
+
+def expect_empty():
+    r = git()
     assert r.returncode == 0, r.stderr
-    return r.stdout.strip()
+    assert r.stdout.strip() == "", repr(r.stdout)
 
 
-assert "GIT_CONFIG_VALUE_0" in os.environ
-assert os.environ["GIT_CONFIG_VALUE_0"] == ""
-assert git() == ""
+def expect_missing():
+    r = git()
+    assert r.returncode != 0, (r.returncode, r.stdout)
+    assert "GIT_CONFIG_VALUE_0" in r.stderr, r.stderr
+
+
+def expect_value(value):
+    r = git()
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == value, repr(r.stdout)
+
+
+mode = sys.argv[1]
+if mode == "empty":
+    assert os.environ.get("GIT_CONFIG_VALUE_0") == ""
+    expect_empty()
+else:
+    assert "GIT_CONFIG_VALUE_0" not in os.environ
+    expect_missing()
 with environ({"ECHO_TESTKIT_ENV_UNRELATED": "changed"}):
     pass
-assert os.environ["GIT_CONFIG_VALUE_0"] == ""
-assert git() == ""
-with environ({"GIT_CONFIG_VALUE_0": "temporary"}):
-    assert git() == "temporary"
+if mode == "empty":
+    assert os.environ["GIT_CONFIG_VALUE_0"] == ""
+    expect_empty()
+    with environ({"GIT_CONFIG_VALUE_0": None}):
+        assert "GIT_CONFIG_VALUE_0" not in os.environ
+        expect_missing()
+    assert os.environ["GIT_CONFIG_VALUE_0"] == ""
+    expect_empty()
+    with environ({"GIT_CONFIG_VALUE_0": "temporary"}):
+        expect_value("temporary")
+        with environ({"GIT_CONFIG_VALUE_0": ""}):
+            assert os.environ["GIT_CONFIG_VALUE_0"] == ""
+            expect_empty()
+        with environ({"GIT_CONFIG_VALUE_0": None}):
+            expect_missing()
+        expect_value("temporary")
+    assert os.environ["GIT_CONFIG_VALUE_0"] == ""
+    expect_empty()
+else:
+    assert "GIT_CONFIG_VALUE_0" not in os.environ
+    expect_missing()
     with environ({"GIT_CONFIG_VALUE_0": ""}):
         assert os.environ["GIT_CONFIG_VALUE_0"] == ""
-        assert git() == ""
-    assert git() == "temporary"
-assert os.environ["GIT_CONFIG_VALUE_0"] == ""
-assert git() == ""
+        expect_empty()
+        with environ({"GIT_CONFIG_VALUE_0": None}):
+            assert "GIT_CONFIG_VALUE_0" not in os.environ
+            expect_missing()
+        assert os.environ["GIT_CONFIG_VALUE_0"] == ""
+        expect_empty()
+    assert "GIT_CONFIG_VALUE_0" not in os.environ
+    expect_missing()
 '''
 
 
@@ -71,10 +113,14 @@ class EnvironTests(unittest.TestCase):
         self.assertEqual(os.environ["ECHO_TESTKIT_ENV_PREVIOUS"], "before")
 
     def test_environ_restores_an_empty_valued_variable_and_later_git_still_works(self):
-        env = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "echo.testkit",
-               "GIT_CONFIG_VALUE_0": ""}
-        r = subprocess.run([sys.executable, "-c", GIT_PROBE], env=env, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+        for mode in ("empty", "missing"):
+            env = {**base, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "echo.testkit"}
+            if mode == "empty":
+                env["GIT_CONFIG_VALUE_0"] = ""
+            with self.subTest(mode=mode):
+                r = subprocess.run([sys.executable, "-c", GIT_PROBE, mode], env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_nested_environ_restores_in_order(self):
         key = "ECHO_TESTKIT_ENV_NESTED"

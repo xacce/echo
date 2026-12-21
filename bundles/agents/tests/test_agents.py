@@ -1,5 +1,6 @@
 """agents: the CLI each backend gets, sessions, spend, usage limits, the job's environment, the task context."""
 import ast
+import hashlib
 import importlib.util
 import json
 import os
@@ -317,6 +318,53 @@ class SessionTests(Tmp):
             fragment = next(f for f in got["fragments"] if f["path"] == ".claude/settings.local.json")
             command = fragment["value"][0]["hooks"][0]["command"]
             self.assertTrue(command.startswith(f'{launcher} -c "'), command)
+
+    def test_the_session_hook_launcher_falls_back_on_a_pinned_core_without_the_api_method(self):
+        class OldApi:
+            pass
+
+        for platform, launcher in (("win32", "python"), ("linux", "python3")):
+            with self.subTest(platform=platform), mock.patch("sys.platform", platform):
+                self.assertEqual(session.python_launcher(OldApi()), launcher)
+
+        class NewApi:
+            def python_launcher(self):
+                return "from-core"
+
+        self.assertEqual(session.python_launcher(NewApi()), "from-core")
+
+    def test_a_fresh_worktree_syncs_the_ignored_codex_hook_and_stays_clean(self):
+        p = self.ctx_project(files={".codex/.gitignore": "/hooks.json\n"})
+        for _ in range(2):  # a fresh checkout, then a previously synced worktree
+            r = p.run("sync")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(p.git("status", "--porcelain").strip(), "")
+        doc = json.loads((p.root / ".codex/hooks.json").read_text(encoding="utf-8"))
+        launcher = "python" if sys.platform.startswith("win") else "python3"
+        self.assertTrue(doc["hooks"]["SessionStart"][0]["hooks"][0]["command"].startswith(f'{launcher} -c "'))
+
+    def test_a_tracked_old_codex_hook_goes_untracked_and_sync_keeps_user_settings(self):
+        old = "python3" if sys.platform.startswith("win") else "python"
+        group = [{"matcher": session.MATCHER, "hooks": [{"type": "command", "command": session.hook(old)}]}]
+        old_doc = {"hooks": {"SessionStart": group}, "user": {"keep": True}}
+        p = self.ctx_project(files={".codex/hooks.json": json.dumps(old_doc, indent=2) + "\n"})
+        key = '["hooks", "SessionStart"]'
+        digest = hashlib.sha256(json.dumps(group, sort_keys=True).encode("utf-8")).hexdigest()
+        reg = p.root / ".git" / "echo" / "sync.json"
+        reg.parent.mkdir(parents=True, exist_ok=True)
+        reg.write_text(json.dumps({".codex/hooks.json": {"fragments": {key: digest}}}), encoding="utf-8")
+        p.git("rm", "--cached", "-q", ".codex/hooks.json")
+        p.write(".codex/.gitignore", "/hooks.json\n")
+        p.git("add", ".codex/.gitignore")
+        p.git("commit", "-q", "-m", "untrack echo's generated codex hook")
+        self.assertEqual(p.git("status", "--porcelain").strip(), "")
+        r = p.run("sync")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        doc = json.loads((p.root / ".codex/hooks.json").read_text(encoding="utf-8"))
+        self.assertEqual(doc["user"], {"keep": True})
+        launcher = "python" if sys.platform.startswith("win") else "python3"
+        self.assertTrue(doc["hooks"]["SessionStart"][0]["hooks"][0]["command"].startswith(f'{launcher} -c "'))
+        self.assertEqual(p.git("status", "--porcelain").strip(), "")
 
     def test_the_hook_runs_the_session_from_a_subfolder_and_never_fails(self):
         import subprocess

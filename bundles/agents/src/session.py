@@ -36,6 +36,13 @@ def hook(python: str) -> str:
     return python + ' -c "' + LAUNCHER + '"'
 
 
+def python_launcher(api) -> str:
+    """The Python command of the SessionStart hook: core's `api.python_launcher()`, or the same platform choice
+    when a bundle-only build runs on a pinned core that predates the method."""
+    method = getattr(api, "python_launcher", None)
+    return method() if method else ("python" if sys.platform.startswith("win") else "python3")
+
+
 def context(api, root=None) -> str:
     """Every contribution to agents:context, in order, a blank line between."""
     parts = [str(r).strip() for _, r in api.point("agents:context").call({"root": str(root or api.project.root)})]
@@ -73,7 +80,7 @@ def session(api, argv) -> int:
 
 def sync(api, payload) -> dict:
     root = api.project.root
-    group = {"matcher": MATCHER, "hooks": [{"type": "command", "command": hook(api.python_launcher())}]}
+    group = {"matcher": MATCHER, "hooks": [{"type": "command", "command": hook(python_launcher(api))}]}
     hook_files = [f for f in HOOK_FILES if f.startswith(".claude/") or (root / ".codex").is_dir()]
     files = [{"path": f".claude/skills/{fid.split('/', 1)[1]}", "text": p.read_text(encoding="utf-8")}
              for fid, p in api.point("agents:skills").files()]

@@ -9,3 +9,8 @@ launchers back during `self` or `use`. First run this release's `get-echo.py` wi
 `echo-install use` for each project (or `attach` if the project is already on this release), so the new writer
 rewrites the hook stubs and sync rewrites the session hook. On Windows the old and new launchers are both `python`;
 nothing to do.
+
+A project that tracks echo's generated `.codex/hooks.json`: untrack it (`git rm --cached .codex/hooks.json`) and
+commit `.codex/.gitignore` containing `/hooks.json`, so `.codex/` stays and sync writes the hook locally; keep any
+user-owned settings you had in the file, sync preserves the keys it does not own. Previously synced worktrees and
+fresh checkouts then run `sync` with a clean `git status`.

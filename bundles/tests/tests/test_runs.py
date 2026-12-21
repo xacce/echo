@@ -533,7 +533,7 @@ class RunTests(TestsProject, TestCase):
         """A preserved --id test gets the task test's first run (unmeasured is not hidden by very-slow) while a
         measured slow test is still excluded."""
         self.commit("more.fake", "t1\nt2\n")
-        r = self.run_tests("run", "--id", "fake:t2", FAKE_SECONDS="t2=200")  # measured very-slow
+        r = self.run_tests("run", "--id", "fake:t2", FAKE_SECONDS="t2=20")  # measured very-slow
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         listed = lambda *a, **env: [l.split()[0] for l in self.run_tests("list", *a, **env).stdout.splitlines()[:-1]]  # noqa: E731
         self.assertEqual(listed("--id", "fake:t1", ECHO_TESTS_NOT="slow,very-slow"), ["fake:t1"])  # first run

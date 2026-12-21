@@ -146,6 +146,7 @@ class SlotsTest(TestCase):
         (local / "unit.json").write_text(original, encoding="utf-8", newline="\n")
         (local / "src" / "old.py").unlink()
         out(p.root, "rm", "-q", ".codex/hooks.json")
+        codex.mkdir(exist_ok=True)
         (codex / ".gitignore").write_text("/hooks.json\n", encoding="utf-8", newline="\n")
         out(p.root, "add", "-A")
         out(p.root, "commit", "-q", "-m", "echo's generated codex hook is local")

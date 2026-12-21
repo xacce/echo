@@ -621,14 +621,18 @@ class Index:
 
     def __init__(self, seen: int = 0, live=(), done: dict | None = None, swept: str | None = None):
         self.seen, self.live, self.done, self.swept = seen, set(live), dict(done or {}), swept
+        self.saved = None  # the text on disk: a round that changed nothing writes nothing
 
     @classmethod
     def of(cls, api) -> "Index":
         """The saved index; none (a new store, an upgrade) or an unreadable one: built from the history, once."""
         try:
-            d = json.loads((store(api).path / INDEX).read_text(encoding="utf-8"))
-            return cls(int(d["seen"]), (int(n) for n in d["live"]), {int(n): str(e) for n, e in d["done"].items()},
-                       d.get("swept"))
+            text = (store(api).path / INDEX).read_text(encoding="utf-8")
+            d = json.loads(text)
+            idx = cls(int(d["seen"]), (int(n) for n in d["live"]), {int(n): str(e) for n, e in d["done"].items()},
+                      d.get("swept"))
+            idx.saved = text
+            return idx
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             pass
         with store(api).lock():
@@ -640,9 +644,11 @@ class Index:
         return idx
 
     def write(self, api) -> None:
-        store(api).write(INDEX, json.dumps({"seen": self.seen, "live": sorted(self.live),
-                                            "done": {str(n): e for n, e in sorted(self.done.items())},
-                                            "swept": self.swept}))
+        text = json.dumps({"seen": self.seen, "live": sorted(self.live),
+                           "done": {str(n): e for n, e in sorted(self.done.items())}, "swept": self.swept})
+        if text != self.saved:
+            store(api).write(INDEX, text)
+            self.saved = text
 
     def take(self, api, n: int, req: dict | None) -> dict | None:
         """Request N as just read (REQ) sorted in: live while a dispatcher may still have to act on it, else done

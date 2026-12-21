@@ -49,6 +49,9 @@ class Active:
     prepared: dict
     announced: dict | None = None
     handed: float | None = None  # when the runner saw the agent hand the task in
+    row_file: tuple[int, int] | None = None  # the last client output file's (mtime_ns, size)
+    row: dict | None = None
+    stuck_at: float = 0.0  # when `stuck` was checked last
 
 
 @dataclass
@@ -599,12 +602,27 @@ class Runner:
 
     def take(self) -> None:
         free = self.cfg["threads"] - len(self.active) - len(self.finishing)  # a `finish` runs tests: it takes a place
+        if free <= 0:  # no place: keep the pending queue (first message per task), start nothing and read nothing else
+            kept, seen = [], set()
+            for tid, msg in self.pending:
+                if tid not in seen:
+                    seen.add(tid)
+                    kept.append((tid, msg))
+            self.pending = kept
+            return
         running = self.busy_tasks()
         held = self.store.suspended_tasks()  # a suspended chain starts no task and no next step
         # Use the same snapshot when requeuing. A deadline may pass inside this loop.
         resting = {t for t in self.waiting if self.resting(t)}
         busy = running | held | resting
-        ex = self.store.exclusion()  # read again after every start: the started task holds its keys from then on
+        ex = None  # read on the first task that needs exclusion, again after every start
+
+        def exclusion():
+            nonlocal ex
+            if ex is None:
+                ex = self.store.exclusion()
+            return ex
+
         pending, self.pending = self.pending, []
         later, seen = [], set()
         for tid, msg in pending:
@@ -623,7 +641,7 @@ class Runner:
             if stopped or tid in resting or tid in running:
                 later.append((tid, msg))
                 continue
-            if self.excludes(ex, tid, busy):
+            if self.excludes(exclusion(), tid, busy):
                 later.append((tid, msg))
                 continue
             if self.launch(tid, self.with_notes(tid, msg), resume=True):
@@ -636,7 +654,7 @@ class Runner:
         for t in self.store.find(statuses=["repeat"]):
             if free <= 0:
                 return
-            if t["id"] in busy or t["id"] in self.store.suspended_tasks() or self.excludes(ex, t["id"], busy):
+            if t["id"] in busy or t["id"] in self.store.suspended_tasks() or self.excludes(exclusion(), t["id"], busy):
                 continue
             last = self.runs.last_run(t["id"])
             notes = new_notes(self.store, t, last["started"] if last else None)
@@ -656,7 +674,7 @@ class Runner:
                 continue
             if any(d in running for d in t["deps"]):
                 continue  # a dependency moved itself to done, but its session or `finish` has not ended yet
-            if t["id"] not in busy and self.excludes(ex, t["id"], skip):
+            if t["id"] not in busy and self.excludes(exclusion(), t["id"], skip):
                 continue
             if t["id"] not in busy and self.store.claim(t["id"]):
                 if t["id"] in self.store.suspended_tasks():  # suspended between the list and the claim: give it back
@@ -702,7 +720,16 @@ class Runner:
 
     def watch(self) -> None:
         for rid, a in list(self.active.items()):
-            row = read_client(a.output)
+            try:
+                stat = a.output.stat()
+                stamp = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                stamp = None
+            if stamp is None or stamp != a.row_file:
+                row = read_client(a.output)
+                a.row_file, a.row = stamp, row
+            else:
+                row = a.row or {}
             if row.get("instance") and "outcome" not in row and row != a.announced:
                 a.job["log"] = row["log"]
                 self.runs.update_run(a.rid, **self.client_columns(a.task, row))
@@ -711,7 +738,7 @@ class Runner:
             if code is not None:
                 self.finished(a, code)
                 continue
-            if self.store.get(a.task)["status"] == "dropped":
+            if self.store.status_of(a.task) == "dropped":
                 self.stop(a, "cancelled", "the task was dropped")
                 continue
             if self.handed(a):
@@ -719,6 +746,10 @@ class Runner:
                     client.cancel(a.proc)
                     self.finished(a, a.proc.returncode)
                 continue
+            now = time.time()
+            if now < a.stuck_at:
+                continue
+            a.stuck_at = now + max(0.25, self.cfg["poll_seconds"])
             why = self.stuck(a)
             if why:
                 if not self.stop(a, "stuck", why):

@@ -88,8 +88,44 @@ json.dump(state, open(path, "w", encoding="utf-8"))
 FAKE_AGENT = """import json, os, subprocess, sys
 prompt = sys.stdin.read()
 tid = os.environ["ECHO_TASK_SCOPE"]
+def _runner():
+    global _RUN
+    try:
+        if _RUN is not None:
+            return _RUN
+    except NameError:
+        _RUN = None
+    if "api" not in globals() or getattr(api, "dispatch", None) is None:
+        return None
+    try:
+        rt = getattr(api, "_rt", None)
+        if rt is None:
+            return None
+        cwd, root = os.path.realpath(os.getcwd()), os.path.realpath(str(rt.root))
+        if os.path.normcase(cwd) == os.path.normcase(root):
+            _RUN = (api, rt)
+        elif getattr(api, "scope", None) is not None:
+            scope = api.scope(cwd)
+            import atexit
+            atexit.register(scope.close)
+            _RUN = (api, scope)
+    except Exception:
+        _RUN = None
+    return _RUN
 def echo(*a, check=False):
-    r = subprocess.run([sys.executable, "_echo/client/echo.py", *a], capture_output=True, text=True, encoding="utf-8")
+    target = _runner()
+    if target is None:
+        r = subprocess.run([sys.executable, "_echo/client/echo.py", *a], capture_output=True, text=True, encoding="utf-8")
+    else:
+        import contextlib, io, types
+        owner, rt = target
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = owner.dispatch(list(a), runtime=rt) or 0
+        except BaseException as e:
+            err.write(str(e)); code = 1
+        r = types.SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
     if check and r.returncode:
         sys.exit(r.stdout + r.stderr)
     return r.stdout
@@ -204,7 +240,7 @@ class EndToEnd(TestCase):
         self.p = self.project(units=["matt-flow", "runner"], files={"_echo/local/src/hooks.py": ON_MERGED})
         self.agent, self.pick = stand_in(self.p, "agent", FAKE_AGENT), stand_in(self.p, "pick", PICK)  # committed below
         testkit.stand_registry(self.p, {**dict.fromkeys(("low", "medium", "high", "review"), self.agent),
-                                        "text": self.pick}, ["matt-flow"])
+                                        "text": self.pick}, ["matt-flow"], in_process=True)
         self.tmp = self.p.tmp
         self.repo = self.p.root
         (self.tmp / "gh.py").write_text(FAKE_GH, encoding="utf-8")
@@ -240,7 +276,7 @@ class EndToEnd(TestCase):
                 "configure": {
                     "slots": {"count": slots},
                     "pr": {"gh_user": "owner", **({"dev": dev, "staging": "no-such-staging"} if dev != "main" else {})},
-                    "runner": {"poll_seconds": 0.2}},
+                    "runner": {"poll_seconds": 0.01}},
                 "contrib": {"matt-flow:merged-dev": [{"id": "log", "run": "hooks:on_merged"}]}}
 
     def reconfigure(self, message: str, **kw) -> None:
@@ -264,6 +300,11 @@ class EndToEnd(TestCase):
 
     def task(self, tid: int) -> dict:
         return json.loads(self.run_echo("tasks", "show", str(tid), "--json"))
+
+    def tasks(self, ids) -> dict[int, dict]:
+        """The tasks `ids` by id, from one `tasks list --json` call."""
+        found = {t["id"]: t for t in json.loads(self.run_echo("tasks", "list", "--json"))}
+        return {t: found[t] for t in ids}
 
     def step(self, step: str, tid: int, fails: bool = False):
         """The type's prepare or finish of task `tid`, as the runner calls it. fails: a prepare's block (its reason)
@@ -386,7 +427,7 @@ class MattFlowTests(EndToEnd):
                          ("chain/login", 7, 8, 9, 10))
         self.assertEqual(made["release"], "python _echo/client/echo.py tasks release 10")  # land: the chain's root
         self.assertNotIn("slow", made)  # no tests-slow task: the chain's end depends on every tests task
-        got = {t: self.task(t) for t in range(1, 11)}  # each read once: a CLI call each
+        got = self.tasks(range(1, 11))  # one CLI read of every task
         self.assertEqual([got[t]["deps"] for t in (2, 3, 4, 7, 8, 9, 10)],  # work, its check, then its tests
                          [[1], [2], [3], [3, 6], [7], [8], [9]])
         self.assertEqual([got[t]["fields"]["check"] for t in (1, 3, 4, 6)], [2, 2, 5, 5])
@@ -405,11 +446,12 @@ class MattFlowTests(EndToEnd):
                              ["one endpoint or form"])
         self.assertEqual([got[t]["type"] for t in (2, 5)], ["owner-check", "owner-check"])
         self.run_echo("tasks", "release", "10")
-        self.assertEqual([self.task(t)["exclusive"]["keys"] for t in (8, 9, 10)],  # out of draft: they claim
+        released = self.tasks((8, 9, 10))
+        self.assertEqual([released[t]["exclusive"]["keys"] for t in (8, 9, 10)],  # out of draft: they claim
                          [["dev"]] * 3)  # their types' exclusive: one merge into dev at a time
         log = self.run_echo("runner", "start", "--once")
 
-        got = {t: self.task(t) for t in range(1, 11)}
+        got = self.tasks(range(1, 11))
         statuses = {t: got[t]["status"] for t in got}
         self.assertEqual(statuses, dict.fromkeys(range(1, 11), "done"), log)
         for tid in (1, 7):  # the incident (2026-12-10): a work and the chain's end are done only after their finish

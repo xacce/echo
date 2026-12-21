@@ -1,12 +1,16 @@
 """Core: schema, builder, sets, runtime, points, settings, stores, local, client — through real projects."""
 import json
 import shutil
+import subprocess
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
+from unittest import mock
 
-from echo import build, schema, sets, units
+from echo import build, schema, sets, testkit, units
 from echo.errors import Busy, EchoError
+from echo.host import remove_tree
 from echo.testkit import TestCase
 
 
@@ -341,6 +345,164 @@ class ProjectTests(TestCase, Tmp):
         p.write("_echo/local/src/x.py", "from echo_ext.greeter import lib\n")
         r = p.run("check")
         self.assertIn("not a unit this one requires", r.stderr)
+
+
+class ProjectTemplateTests(TestCase):
+    """One project template per process and bundle combination, never committed, copied and committed per Project."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="echo-testkit-"))
+        self.addCleanup(remove_tree, self.tmp)
+
+    def fixture(self, name: str = "fixture") -> Path:
+        d = self.tmp / f"{name}-{uuid.uuid4().hex[:8]}"
+        (d / "src").mkdir(parents=True)
+        (d / "unit.json").write_text(json.dumps({"name": name, "description": f"{name}.", "api": 1,
+                                                  "commands": {"go": "m:go"}}), encoding="utf-8")
+        (d / "src" / "m.py").write_text("def go(api, argv):\n    return 0\n"
+                                        f"# {uuid.uuid4().hex}\n", encoding="utf-8")
+        return d
+
+    def test_a_mutated_project_does_not_leak_into_the_next_one_or_the_template(self):
+        fixture = self.fixture()
+        built, real = [], testkit._build_template
+
+        def counted(*args, **kwargs):
+            path = real(*args, **kwargs)
+            built.append(path)
+            return path
+
+        with mock.patch.object(testkit, "_build_template", side_effect=counted):
+            p1 = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}},
+                                 files={"a.txt": "one\n"})
+            self.addCleanup(p1.close)
+            self.assertEqual(len(built), 1)
+            template = built[0]
+            # mutate both the project and its store copy, and commit the change
+            p1.write("leak.txt", "must not leak\n")
+            p1.git("add", "-A")
+            p1.git("commit", "-q", "-m", "leak")
+            doc = json.loads(p1.set_path.read_text(encoding="utf-8"))
+            h = doc["units"]["fixture"]["hash"]
+            rel = Path("bundles") / "fixture" / h / "py" / "echo_ext" / "fixture" / "m.py"
+            original = (template / "home" / "store" / rel).read_text(encoding="utf-8")
+            (p1.home / "store" / rel).write_text("changed\n", encoding="utf-8")
+            # the template stays as built: no commit, no leaking files, its store untouched
+            head = subprocess.run(["git", "-C", str(template / "project"), "rev-parse", "--verify", "HEAD"],
+                                  capture_output=True, text=True)
+            self.assertNotEqual(head.returncode, 0)
+            self.assertFalse((template / "project" / "leak.txt").exists())
+            self.assertEqual((template / "home" / "store" / rel).read_text(encoding="utf-8"), original)
+            # the next Project of the same combination starts from the untouched template
+            p2 = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}})
+            self.addCleanup(p2.close)
+            self.assertEqual(len(built), 1)  # it still uses the same template
+            self.assertFalse((p2.root / "leak.txt").exists())
+            self.assertEqual(p2.git("rev-list", "--count", "HEAD"), "1")
+            self.assertEqual((p2.home / "store" / rel).read_text(encoding="utf-8"), original)
+            self.assertTrue((p1.root / "leak.txt").is_file())  # the first project keeps its own mutation
+
+    def test_two_bundle_combinations_get_two_templates(self):
+        fixture, other = self.fixture(), self.fixture("other")
+        built, real = [], testkit._build_template
+
+        def counted(*args, **kwargs):
+            path = real(*args, **kwargs)
+            built.append(path)
+            return path
+
+        with mock.patch.object(testkit, "_build_template", side_effect=counted):
+            p1 = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}})
+            self.addCleanup(p1.close)
+            p2 = testkit.Project(units=[], extra=[fixture, other],
+                                 local={"requires": {"fixture": ">=1", "other": ">=1"}})
+            self.addCleanup(p2.close)
+            self.assertEqual(len(built), 2)
+            self.assertNotEqual(built[0], built[1])
+            p3 = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}})
+            self.addCleanup(p3.close)
+            self.assertEqual(len(built), 2)  # the first combination reuses its first template
+
+    def test_an_explicit_under_store_is_used_not_a_cached_template(self):
+        fixture = self.fixture()
+        p = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}})
+        self.addCleanup(p.close)
+        doc = json.loads(p.set_path.read_text(encoding="utf-8"))
+        h = doc["units"]["fixture"]["hash"]
+        artifact = p.home / "store" / "bundles" / "fixture" / h
+        module = artifact / "py" / "echo_ext" / "fixture" / "m.py"
+        self.assertTrue((artifact / "unit.json").is_file())
+        module.chmod(0o666)
+        module.unlink()  # leave the manifest, remove the artifact's module in the supplied private store
+        consumer = testkit.Project(under=(doc, p.home / "store"))
+        self.addCleanup(consumer.close)
+        copied = consumer.home / "store" / "bundles" / "fixture" / h / "py" / "echo_ext" / "fixture" / "m.py"
+        self.assertFalse(copied.exists(), "the explicit store's artifacts are copied, not a cached template's")
+        self.assertNotEqual(consumer.run("fixture", "go").returncode, 0)
+
+    def test_one_template_is_built_per_bundle_combination_and_copied_per_project(self):
+        fixture = self.fixture()
+        built = []
+        real = testkit._build_template
+
+        def counted(*args, **kwargs):
+            path = real(*args, **kwargs)
+            built.append(path)
+            return path
+
+        with mock.patch.object(testkit, "_build_template", side_effect=counted):
+            p1 = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}},
+                                 files={"a.txt": "one\n"})
+            self.addCleanup(p1.close)
+            p2 = testkit.Project(units=[], extra=[fixture], local={"requires": {"fixture": ">=1"}})
+            self.addCleanup(p2.close)
+            self.assertEqual(len(built), 1, "the same bundle combination is built once")
+            template = built[0]
+            head = subprocess.run(["git", "-C", str(template / "project"), "rev-parse", "--verify", "HEAD"],
+                                  capture_output=True, text=True)
+            self.assertNotEqual(head.returncode, 0, "the template is not committed")
+            # every project copies the template: its own folder, store and single init commit; nothing before it
+            self.assertNotEqual(p1.root, p2.root)
+            self.assertNotEqual(p1.home, p2.home)
+            self.assertEqual((p1.git("rev-list", "--count", "HEAD"), p2.git("rev-list", "--count", "HEAD")), ("1", "1"))
+            self.assertEqual((p1.git("log", "-1", "--format=%s"), p2.git("log", "-1", "--format=%s")), ("init", "init"))
+            self.assertEqual((p1.git("status", "--porcelain"), p2.git("status", "--porcelain")), ("", ""))
+            self.assertTrue((p1.root / "a.txt").is_file())
+            self.assertFalse((p2.root / "a.txt").exists())  # the first project's files are not in the template
+            self.assertFalse((template / "project" / "a.txt").exists())
+            p1.write("edited.txt", "mine\n")
+            self.assertFalse((p2.root / "edited.txt").exists())
+            # the store is copied too: changing one project's artifact leaves the other and the template alone
+            doc = json.loads(p1.set_path.read_text(encoding="utf-8"))
+            h = doc["units"]["fixture"]["hash"]
+            rel = Path("bundles") / "fixture" / h / "py" / "echo_ext" / "fixture" / "m.py"
+            original = (p1.home / "store" / rel).read_text(encoding="utf-8")
+            (p1.home / "store" / rel).write_text("changed\n", encoding="utf-8")
+            self.assertEqual((p2.home / "store" / rel).read_text(encoding="utf-8"), original)
+            self.assertEqual((template / "home" / "store" / rel).read_text(encoding="utf-8"), original)
+            # another bundle combination is another template
+            other = self.fixture()
+            p3 = testkit.Project(units=[], extra=[other], local={"requires": {"fixture": ">=1"}})
+            self.addCleanup(p3.close)
+            self.assertEqual(len(built), 2)
+
+
+class StandInTests(TestCase):
+    def test_a_stand_in_script_gets_the_local_api_and_can_dispatch_in_process(self):
+        p = self.project(units=[], local={"commands": {"stand": "stand:run"}})
+        self.addCleanup(p.close)
+        code = ("import contextlib, io, json\n"
+                "print('API', 'api' in globals(), callable(getattr(api, 'dispatch', None)))\n"
+                "out = io.StringIO()\n"
+                "with contextlib.redirect_stdout(out):\n"
+                "    code = api.dispatch(['context', '--json'])\n"
+                "print('DISPATCH', code, bool(json.loads(out.getvalue())['set']))\n")
+        testkit.stand_in(p, "probe", code)
+        p.git("add", "-A")
+        p.git("commit", "-q", "-m", "probe")
+        r = p.run("local", "stand", "probe")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(r.stdout.splitlines(), ["API True True", "DISPATCH 0 True"])
 
 
 class SyncTests(TestCase):

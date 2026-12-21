@@ -170,19 +170,24 @@ def stop_descendants(pid):
 
 
 def stop(proc):
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
-    else:
+    pgid = group(proc)
+    if proc.poll() is None:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        else:
+            try:
+                if os.getpgid(proc.pid) == proc.pid:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    stop_descendants(proc.pid)
+            except ProcessLookupError:
+                pass
+        proc.wait()
+    elif pgid and os.name != "nt":
         try:
-            if os.getpgid(proc.pid) == proc.pid:
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                stop_descendants(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    proc.wait()
 
 
 def guarded_json(api, argv, payload, timeout, deadline):

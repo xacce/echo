@@ -1404,6 +1404,8 @@ if mode == "start" and name == "x":
             time.sleep(.025)
 if mode == "note" and config.get("ignore"):
     time.sleep(30)
+if mode == "note" and config.get("note_linger"):
+    time.sleep(30)
 if mode == "resume" and config.get("slow_refusal"):
     time.sleep(1)
     sys.exit(1)
@@ -1545,6 +1547,84 @@ def final_event(inst, log):
             result = self.invoke(timeout=8)
         self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
         self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+
+    def test_completed_note_resume_lingers_and_is_stopped_after_grace(self):
+        self.configure({"x": {"live": True, "note_linger": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return Path(log).read_text().strip().endswith("note")
+""", note_seconds=2)
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("private progress", self.rows[-1][-1])
+        events = [e["event"] for e in self.events]
+        self.assertIn("lingered_after_answer", events)
+        self.assertNotIn("note_timeout", events)
+
+    def test_note_deadline_earlier_than_grace_still_times_out(self):
+        self.configure({"x": {"live": True, "note_linger": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return Path(log).read_text().strip().endswith("note")
+""", note_seconds=1)
+        with mock.patch.object(supervision, "LINGER_SECONDS", 5):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        events = [e["event"] for e in self.events]
+        self.assertIn("note_timeout", events)
+        self.assertNotIn("lingered_after_answer", events)
+        note, = [e for e in self.events if e["event"] == "note_finished"]
+        self.assertFalse(note["written"])
+
+    def test_completed_live_notification_lingering_is_stopped_after_grace(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+
+
+def notify(inst, session, command):
+    with Path(inst["_call"]["log"]).open("a") as out:
+        out.write("answer\\n")
+""", note_seconds=2)
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
+        events = [e["event"] for e in self.events]
+        self.assertIn("lingered_after_answer", events)
+        self.assertNotIn("note_timeout", events)
+
+    def test_final_answer_during_reservation_releases_the_grant(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+""")
+        self.p.write("worker.py", """
+from pathlib import Path
+import time
+print("start", flush=True)
+while not Path("reserve_started").exists():
+    time.sleep(.01)
+print("answer", flush=True)
+Path("answer_written").touch()
+time.sleep(30)
+""")
+        original = client.Invocation.reserve
+        reserve_started, answered = self.p.root / "reserve_started", self.p.root / "answer_written"
+
+        def slow_reserve(invocation, source, key):
+            reserve_started.touch()
+            end = time.monotonic() + 5
+            while not answered.exists() and time.monotonic() < end:
+                time.sleep(.01)
+            return original(invocation, source, key)
+
+        with mock.patch.object(client.Invocation, "reserve", slow_reserve), \
+                mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        events = [e["event"] for e in self.events]
+        self.assertLess(events.index("reservation_released"), events.index("lingered_after_answer"))
+        self.assertNotIn("note_requested", events)
+        self.assertFalse(any(row[0] == "y" for row in self.rows))
 
     def test_slow_resume_refusal_then_failed_clean_start_preserves_source_for_z(self):
         self.configure({"x": {"live": True}, "y": {"slow_refusal": True, "start_failure": True}, "z": {}})
@@ -3422,7 +3502,7 @@ def session_binding(inst):
 
 
 FAKE = r"""
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 
 kind, *args = sys.argv[1:]
@@ -3446,6 +3526,10 @@ def emit(**event):
 
 
 def after_answer():
+    if orphan := os.environ.get("FAKE_CLI_ORPHAN"):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        Path(orphan).write_text(str(child.pid))
+        return
     if delay := os.environ.get("FAKE_CLI_LINGER"):
         time.sleep(float(delay))
 
@@ -3792,6 +3876,24 @@ class FakeCLI(TestCase):
                     self.assertEqual((result["outcome"], self.answer(result)), ("done", "private prompt"))
                     events = client.Machine(api).journal(None, None, 1)
                     self.assertNotIn("lingered_after_answer", [e["event"] for e in events])
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_exited_wrapper_lingering_child_is_stopped_after_grace(self):
+        api = self.account("claude")
+        pidfile = self.p.root / "orphan.pid"
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            started = time.monotonic()
+            result = client.call(dict(self.job, env={"FAKE_CLI_ORPHAN": str(pidfile)}), api=api)
+            self.assertLess(time.monotonic() - started, 8)
+        self.assertEqual((result["outcome"], result["code"], result["reply"]),
+                         ("done", 0, "private prompt"), result)
+        pid = int(pidfile.read_text())
+        end = time.monotonic() + 3
+        while client.process.birth(pid) is not None and time.monotonic() < end:
+            time.sleep(.025)
+        self.assertIsNone(client.process.birth(pid))
+        events = client.Machine(api).journal(None, None, 1)
+        self.assertIn("lingered_after_answer", [e["event"] for e in events])
 
     def test_final_error_event_that_lingers_still_classifies_as_failed(self):
         api = self.account("claude")

@@ -61,6 +61,9 @@ class Supervisor:
         self.retry_resume = self.acknowledged = False
         self.reported = self.registered = None
         self.notify_unavailable = False
+        self.answered = False
+        self.linger = None
+        self.pgid = None
         self.note = Note()
         self.result = call.result
         self.inst.update(_baseline=dict(call.transfer.base), _event=self.channel.event, _started=self.started)
@@ -72,7 +75,8 @@ class Supervisor:
 
     def started(self, proc):
         self.child = proc
-        self.channel.send("started", key=self.key, pid=proc.pid, birth=process.birth(proc.pid), pgid=process.group(proc))
+        self.pgid = process.group(proc)
+        self.channel.send("started", key=self.key, pid=proc.pid, birth=process.birth(proc.pid), pgid=self.pgid)
 
     def inspect(self, code=None):
         log = self.job["log"]
@@ -87,6 +91,47 @@ class Supervisor:
             method = "inspect" if code is None else "report"
             return hooks.run(self.inst, method, *args, deadline=self.call.deadline)["value"]
         return hooks.inspect(adapter, self.inst, *args)
+
+    def observe(self):
+        try:
+            evidence = self.inspect()
+        except (Exception, SystemExit) as exc:
+            # A transient log or probe failure says nothing about tool safety.
+            self.event("observation_failed", reason=type(exc).__name__)
+            return None
+        if evidence.get("final_event") and not self.answered:
+            self.answered = True
+            self.linger = time.monotonic() + LINGER_SECONDS
+        return evidence
+
+    def answer_written(self):
+        """None when the log could not be checked; callers must not stop on uncertainty."""
+        if self.answered:
+            return True
+        if not hasattr(self.adapter, "final_event"):
+            return False
+        evidence = self.observe()
+        return None if evidence is None else bool(evidence.get("final_event"))
+
+    def process_alive(self, proc):
+        return proc.poll() is None or process.group_alive(self.pgid)
+
+    @staticmethod
+    def deadline_of(*deadlines):
+        deadlines = [deadline for deadline in deadlines if deadline is not None]
+        return min(deadlines) if deadlines else None
+
+    @staticmethod
+    def pause(proc, until):
+        now = time.monotonic()
+        timeout = min(.5, max(0, until - now)) if until is not None else .5
+        if proc.poll() is not None:
+            time.sleep(min(.05, max(0, until - time.monotonic())) if until is not None else .05)
+            return
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
 
     def reply(self):
         if self.isolated:
@@ -151,6 +196,11 @@ class Supervisor:
         note.command = ("Handoff confirmed. Write a handoff note describing progress, next steps and important details "
                         f"{destination}\nThen exit. Do no other work.")
         if not self.notify_unavailable and hasattr(self.adapter, "notify"):
+            finished = self.answer_written()
+            if finished is not False:
+                if finished:
+                    self.call.release()
+                return False
             self.note = note
             if not self.authorized("notify") or proc.poll() is not None:
                 self.note = Note()
@@ -185,6 +235,12 @@ class Supervisor:
                 self.event("safe_point_failed", reason="could not suspend agent tree")
                 return False
             try:
+                if require_grant:
+                    finished = self.answer_written()
+                    if finished is not False:
+                        if finished:
+                            self.call.release()
+                        return False
                 if pending is not None:
                     # Before ready, only the supervisor and hook host can be
                     # stopped unconditionally. Any other child may be a tool.
@@ -203,19 +259,43 @@ class Supervisor:
 
     def note_wait(self, proc, pending=None):
         if self.note.phase != Phase.TIMED_OUT:
-            try:
-                if time.monotonic() >= self.note.deadline:
-                    raise subprocess.TimeoutExpired(proc.args, self.registry.note_seconds)
-                return process.wait(proc, self.note.deadline)
-            except subprocess.TimeoutExpired:
-                self.event("note_timeout")
-                self.note.phase = Phase.TIMED_OUT
+            if not hasattr(self.adapter, "final_event"):
+                try:
+                    if time.monotonic() >= self.note.deadline:
+                        raise subprocess.TimeoutExpired(proc.args, self.registry.note_seconds)
+                    return process.wait(proc, self.note.deadline)
+                except subprocess.TimeoutExpired:
+                    self.event("note_timeout")
+                    self.note.phase = Phase.TIMED_OUT
+            else:
+                if self.pgid is None:
+                    self.pgid = process.group(proc)
+                deadline = self.note.deadline
+                next_check = 0
+                while self.process_alive(proc):
+                    now = time.monotonic()
+                    if deadline is not None and now >= deadline:
+                        self.event("note_timeout")
+                        self.note.phase = Phase.TIMED_OUT
+                        break
+                    if self.linger is not None and now >= self.linger:
+                        process.stop(proc)
+                        self.event("lingered_after_answer")
+                        return 0
+                    self.pause(proc, self.deadline_of(deadline, self.linger))
+                    if not self.process_alive(proc):
+                        return process.wait(proc, deadline)
+                    if time.monotonic() >= next_check:
+                        next_check = time.monotonic() + min(2, self.registry.active_poll_seconds)
+                        self.observe()
+                else:
+                    return process.wait(proc, deadline)
         # A note-only resume has the same file tools as a notified CLI.
-        while proc.poll() is None and not self.call.expired():
+        while self.process_alive(proc) and not self.call.expired():
             if self.stop_at_boundary(proc, require_grant=False, pending=pending):
                 break
             time.sleep(.25)
-        if proc.poll() is None:
+        if self.process_alive(proc):
             process.stop(proc)  # Only the caller's hard deadline overrides the boundary.
         return process.TIMEOUT_CODE
 
@@ -271,46 +351,41 @@ class Supervisor:
         deadline = self.call.deadline
         if not self.model and not hasattr(self.adapter, "final_event"):
             return process.wait(proc, deadline)
+        if self.pgid is None:
+            self.pgid = process.group(proc)
         next_check = 0
-        answered = False
-        linger = None
-        while proc.poll() is None:
+        while self.process_alive(proc):
             now = time.monotonic()
             if deadline and now >= deadline:
                 raise subprocess.TimeoutExpired(proc.args, self.job["timeout"])
-            if linger is not None and now >= linger:
+            if self.linger is not None and now >= self.linger:
                 process.stop(proc)
                 self.event("lingered_after_answer")
                 return 0
-            until = deadline if linger is None else min(deadline, linger) if deadline else linger
-            try:
-                proc.wait(timeout=min(.5, max(0, until - time.monotonic())) if until else .5)
+            self.pause(proc, self.deadline_of(deadline, self.linger))
+            if not self.process_alive(proc):
                 break
-            except subprocess.TimeoutExpired:
-                pass
             if time.monotonic() >= next_check:
                 next_check = time.monotonic() + min(2, self.registry.active_poll_seconds)
-                try:
-                    evidence = self.inspect()
-                    due = self.due(evidence) if self.model and not self.call.grant else bool(self.model)
-                except (Exception, SystemExit) as exc:
-                    # A transient log or probe failure says nothing about tool safety.
-                    self.event("observation_failed", reason=type(exc).__name__)
+                evidence = self.observe()
+                if evidence is None:
                     continue
-                if evidence.get("final_event") and not answered:
-                    answered = True
-                    linger = time.monotonic() + LINGER_SECONDS
-                if not self.model:
-                    continue
-                if not self.acknowledged and self.opened(evidence, inspect_history=due and not self.confirmed):
-                    if self.registered != self.sid:
-                        self.channel.send("confirm", key=self.key, native=self.sid, baseline=self.call.transfer.base,
-                                          archive=self.call.transfer.archive)
-                    self.accept()
-                    self.call.announce()
-                if due and not answered and self.confirmed and not self.call.grant and proc.poll() is None:
-                    self.call.reserve(self.name, self.key)
-            if self.model and not answered and self.call.grant and self.request_note(proc):
+                if self.answered and self.call.grant:
+                    self.call.release()
+                leader = proc.poll() is None
+                due = False
+                if self.model and leader:
+                    due = self.due(evidence) if not self.call.grant else True
+                if self.model and leader:
+                    if not self.acknowledged and self.opened(evidence, inspect_history=due and not self.confirmed):
+                        if self.registered != self.sid:
+                            self.channel.send("confirm", key=self.key, native=self.sid, baseline=self.call.transfer.base,
+                                              archive=self.call.transfer.archive)
+                        self.accept()
+                        self.call.announce()
+                    if due and not self.answered and self.confirmed and not self.call.grant and proc.poll() is None:
+                        self.call.reserve(self.name, self.key)
+            if self.model and proc.poll() is None and not self.answered and self.call.grant and self.request_note(proc):
                 if self.note.phase == Phase.STOPPED:
                     return proc.returncode
                 return self.note_wait(proc)
@@ -319,6 +394,9 @@ class Supervisor:
     def launch(self):
         self.child = None
         self.acknowledged = False
+        self.answered = False
+        self.linger = None
+        self.pgid = None
         self.resuming = self.sid
         job, adapter = self.job, self.adapter
         self.result["stage"] = "resume" if self.sid else "start"
@@ -360,7 +438,7 @@ class Supervisor:
                 process.stop(proc)
                 code = process.TIMEOUT_CODE
         finally:
-            if self.child is not None and self.child.poll() is None:
+            if self.child is not None and self.process_alive(self.child):
                 process.stop(self.child)
             if attachment := self.inst.pop("_attachment", None):
                 attachment.unlink(missing_ok=True)

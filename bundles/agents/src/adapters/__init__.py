@@ -75,7 +75,8 @@ def load(inst):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     signatures = dict(REQUIRED)
-    for hook, count in {"session_binding": 1, "import_": 2, "migrate": 3, "notify": 3, "opened": 3}.items():
+    for hook, count in {"session_binding": 1, "import_": 2, "migrate": 3, "notify": 3, "opened": 3,
+                        "final_event": 2}.items():
         if hasattr(module, hook):
             signatures[hook] = count
     for name, arity in signatures.items():

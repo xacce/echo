@@ -92,6 +92,32 @@ class RunnerTests(RunnerProject, TestCase):
         self.wait(lambda: len(self.calls()) == 1 and self.task(1)["status"] == "done", "the agent after the move")
         self.stop(p)
 
+    def test_a_held_prepare_step_runs_after_tasks_chain_build(self):
+        marker = self.tmp / "prepare-ran"
+        self.type_script("stepper", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "prepare":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "stepper", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        unit, current = self.newer_unit()
+        old = self.old_build({unit: max(1, current - 1)}, "release:0.0.0")
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+        self.branch_pin("chain/alpha", lambda path: None)
+        self.run_once()
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.sql("SELECT build FROM chains WHERE root=1")[0][0], old)
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        why = next(e["why"] for e in log if e["event"] == "waiting")
+        self.assertIn("python _echo/client/echo.py tasks chain 1 build", why)
+        self.tasks("chain", "1", "build")
+        self.run_once()
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+
     def test_a_branch_pin_with_the_same_api_and_another_hash_is_not_behind(self):
         self.add("A", "--field", "chain=chain/alpha")
         self.tasks("release", "1")

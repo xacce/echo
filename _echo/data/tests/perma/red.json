@@ -1,0 +1,6 @@
+{
+ "echo:tests/test_machine_load.CloseTests.test_a_run_without_psutil_keeps_the_problem_open": {
+  "since": "c10a900a7e13aa99e2d8a7035c439e35b0fb7607",
+  "why": "failed at 41cb1a680b, before the change of #977 (ARC #990)"
+ }
+}

@@ -59,10 +59,12 @@ def _adapter(argv, glob):
     fail, seconds, load = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS"), pairs("FAKE_LOAD")
     fail += os.environ.get("FAKE_FAIL_SHARED", "").split(",") if len(ids) > 1 else []
     skip = os.environ.get("FAKE_SKIP", "").split(",")
+    timed = os.environ.get("FAKE_TIMEOUT", "").split(",")
     group_of = {tid: next((w[6:] for w in words if w.startswith("group=")), None)
                 for _, tid, words in _lines(folder, files)}
     walls = pairs("FAKE_GROUP_SECONDS")
-    report = {i: {"result": "failed" if i in fail else "skipped" if i in skip else "passed",
+    report = {i: {"result": ("failed" if i in fail else "timeout" if i in timed else "skipped" if i in skip
+                             else "passed"),
                   "seconds": float(seconds.get(i, 0.1)),
                   **({} if os.environ.get("FAKE_NO_LOAD") else {"load": {"cpu": float(load.get(i, 0)),
                                                                    "own": 1 - float(load.get(i, 0)), "disk": 0.0}})}

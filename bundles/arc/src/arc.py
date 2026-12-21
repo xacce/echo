@@ -16,8 +16,9 @@ not): a sweep's tests, which yield to every other request. A background request 
 reservation in state done saying it is queued for v2: older dispatchers read only top-level files, so they cannot
 start it and their numbered allocation counts it; legacy foreground requests stay top-level and old copies still run
 them. `explicit` (a repair request): the run is fresh (`tests run --force --allow-missing --report FILE`) and every
-test's outcome comes from the run's report (passed, failed, too-slow, timeout, missing, skipped; `unknown` when the
-report has no valid outcome for it), never assumed passed from silence. `budget` (explicit requests only; None: the
+test's outcome comes from the run's report (passed, failed, too-slow, timeout, missing, skipped; `incomplete` when
+the run's budget cut it or the adapter did not report it, `unknown` when the report has no valid outcome for it),
+never assumed passed from silence. `budget` (explicit requests only; None: the
 setting explicit_budget): the wall seconds that run gets, a finite number over 0, or `auto` (tests unit api 4): the
 run sizes it from the tests it takes, at the request's commit (`tests run --budget auto`: their too-slow bounds, their
 groups' preparation once and a margin), so a long group or a never-measured test is not killed as a timeout.
@@ -54,11 +55,17 @@ missing) has that result, every other one passed; a run that fails naming none o
 slot is freed at the end, only while it still holds the request's reservation.
 
 Task type `arc` (agent tag arc): fields `tests` (ids), `commit`, `callback` (a command `[unit, command,
-args...]`). Its prepare queues the request (field `request`; a foreground one) and answers `wait` while it is not done; bad fields or a
-commit that is none answer `block`. Then a script agent runs (`arc show N`: the request into the run's log) and the
+args...]`), `explicit` (optional, true: the request is explicit with the budget auto, every test's own outcome from
+the run's report; matt-flow:arc's answer says `explicit` where the unit takes it). Its prepare queues the request
+(field `request`; a foreground one) and answers `wait` while it is not done; bad fields or a
+commit that is none answer `block`. A request that ended with an error is asked again, REQUESTS requests in all (field
+`errors`: how many ended so). Then a script agent runs (`arc show N`: the request into the run's log) and the
 finish hands the results to the callback, JSON {task, request} on stdin: it passes, its output and the summary are the
-task's result and the task is done; it fails, or the request has an error, the task is blocked (the callback is not
-called then). Opened again after an error, the task queues a new request."""
+task's result and the task is done; it fails, the task is blocked. The last request still has an error: an explicit
+task hands it to the callback all the same (`error` set, no results: the comparison failed, every test unchecked, the
+callback says so and goes on); any other task is blocked (the callback is not called then). Blocked on a request that
+ended with an error, the task forgets it (fields `request`, `errors`): opened again, it starts a new series of requests;
+blocked on its callback, opened again it hands the same request to the callback again."""
 import contextlib
 import hashlib
 import io
@@ -94,6 +101,7 @@ KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
 LEGACY = "queued for the newer ARC dispatcher: an older one cannot run it"
 LOST = 60  # seconds a started run may take to begin
 TRIES = 3
+REQUESTS = 3  # an arc task's requests at most: one that ends with an error is asked again until then
 POLL = 5
 TAIL = 3000
 BAD = re.compile(r"^(failed|too-slow|timeout|missing): (\S*:\S+)", re.M)
@@ -627,9 +635,11 @@ EXPLICIT_BUDGET = 300.0  # default wall seconds a fresh explicit run gets (setti
 
 def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dict:
     """{ID: result} from the run's JSON report: each requested test's own result. `missing` only for a discovery miss
-    (`listed: false`); a listed test the adapter omitted is `incomplete`, a timeout whose adapter never started is
-    `incomplete` (work never started), an unknown value `unknown`. Exit 3 (budget) is accepted only with a report
-    carrying a timeout; an unexpected exit code or no report is ArcError (an unsuccessful run is never a verdict)."""
+    (`listed: false`); a listed test the adapter omitted is `incomplete`, and so is a timeout of the run's budget (the
+    report says `started`, true or false: killed by the budget, or never started; its own bound, test_timeout, says
+    neither): the budget says nothing of the test. An unknown value is `unknown`. Exit 3 (budget) is accepted only with
+    a report carrying such a cut; an unexpected exit code or no report is ArcError (an unsuccessful run is never a
+    verdict)."""
     if code not in EXPECTED_EXITS:
         raise ArcError(f"the tests run exited {code}, not 0, 1 or 3: {out[-TAIL:].strip()}")
     try:
@@ -638,12 +648,14 @@ def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dic
         data = None
     if not isinstance(data, dict):
         raise ArcError(f"the tests run wrote no report (exit {code}): {out[-TAIL:].strip()}")
-    out_map = {}
+    out_map, cut = {}, False
     for t in tests:
         r = data.get(t)
         res = r.get("result") if isinstance(r, dict) else None
-        if res == "timeout":
-            out_map[t] = "incomplete" if isinstance(r, dict) and r.get("started") is False else "timeout"
+        if res == "timeout" and "started" in r:  # the run's budget, never the test's own bound
+            out_map[t], cut = "incomplete", True
+        elif res == "timeout":
+            out_map[t] = "timeout"
         elif res in OUTCOMES:
             out_map[t] = res
         elif res == "missing" and isinstance(r, dict) and r.get("listed") is False:
@@ -652,7 +664,7 @@ def explicit_results(tests: list[str], code: int, out: str, report: Path) -> dic
             out_map[t] = "incomplete"  # listed, but the adapter did not report it
         else:
             out_map[t] = "unknown"
-    if code == 3 and "timeout" not in out_map.values():
+    if code == 3 and not cut:
         raise ArcError(f"the tests run exited 3 (over budget) without a timeout result: {out[-TAIL:].strip()}")
     return out_map
 
@@ -772,8 +784,9 @@ def execute(api, n: int) -> int:
 # --- the task type ---
 
 def provide(api, payload) -> dict:
-    """matt-flow:arc: arc is matt-flow's ARC unit, its tasks of type arc."""
-    return {"type": TYPE}
+    """matt-flow:arc: arc is matt-flow's ARC unit, its tasks of type arc; explicit: an arc task takes the field
+    explicit (each test's outcome from the run's report, never passed by silence)."""
+    return {"type": TYPE, "explicit": True}
 
 
 
@@ -797,16 +810,29 @@ def checked(fields: dict) -> tuple[list[str], str, list[str]]:
     return tests, commit, cb
 
 
+def errors(fields: dict) -> int:
+    """How many of an arc task's requests ended with an error (its field `errors`)."""
+    return int(fields.get("errors") or 0) if str(fields.get("errors") or 0).isdigit() else 0
+
+
+def given_up(fields: dict, req: dict | None) -> bool:
+    """The task's request ended with an error and it was the last of REQUESTS: no new one."""
+    return req is not None and bool(req.get("error")) and errors(fields) + 1 >= REQUESTS
+
+
 def prepare(api, task: dict) -> dict:
     f, tid = task["fields"], str(task["id"])
     req = load(api, int(f["request"])) if str(f.get("request") or "").isdigit() else None
-    if req is None or req.get("error"):
+    if req is None or (req.get("error") and not given_up(f, req)):
         try:
             tests, commit, _ = checked(f)
-            n = request(api, commit, tests)
+            explicit = f.get("explicit") is True
+            n = request(api, commit, tests, explicit=explicit, budget=AUTO if explicit else None)
         except ArcError as e:
             return {"block": str(e)}
         tasks(api, "field", tid, "request", str(n))
+        if req is not None:  # the one before ended with an error
+            tasks(api, "field", tid, "errors", str(errors(f) + 1))
         req = load(api, n)
     if req["state"] != "done":
         return {"wait": f"ARC request {req['id']} {req['state']}" + (f": {req['waits']}" if req.get("waits") else "")}
@@ -819,7 +845,7 @@ def finish(api, task: dict) -> None:
     try:
         if req is None or req["state"] != "done":
             raise ArcError(f"no finished ARC request in the field request ({f.get('request')!r})")
-        if req.get("error"):
+        if req.get("error") and f.get("explicit") is not True:
             raise ArcError(summary(req))
         _, _, cb = checked(f)
         r = api.run(cb[0], cb[1], cb[2:], env=_env(api), input=json.dumps({"task": task, "request": req},
@@ -829,6 +855,9 @@ def finish(api, task: dict) -> None:
         if r.returncode != 0:
             raise ArcError(f"{summary(req)}; the callback {' '.join(cb[:2])} failed: {out[-TAIL:]}")
     except ArcError as e:
+        if req is not None and req.get("error"):  # the series of requests is over: a reopened task asks afresh
+            for key in ("request", "errors"):
+                tasks(api, "field", tid, key, "--remove")
         tasks(api, "move", tid, "blocked", "--reason", str(e)[-500:])
         return
     tasks(api, "section", tid, "result", "-", input=summary(req) + (f"\n\n{out}" if out else ""))

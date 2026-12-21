@@ -6,7 +6,7 @@
                             (NAME:GROUP, the test's own id when it has none) and its size, and its last run (result,
                             commit, time) in the journal: any commit, any branch of the clone
   groups [SELECT] [--all]   the cost of the selected tests' groups in their last runs (the costliest, --all: every one)
-  run   [SELECT] [--force] [--budget SECONDS] [--fill] [--report FILE] [--parallel N]
+  run   [SELECT] [--skip-id ID ...] [--force] [--budget SECONDS] [--fill] [--report FILE] [--parallel N]
                             run the selected tests not yet passed on HEAD; exclusive ones alone, one by one, last.
                             In a task's session (ECHO_TASK_SCOPE set: an agent at work) only --id: the tests the
                             agent fixes; the workflow runs the rest after it hands in.
@@ -17,9 +17,15 @@
                             too-slow bound, each group's preparation once and a minute (a caller that cannot know
                             the tests at the commit, e.g. ARC's explicit runs)
                             --fill (needs --budget): the time the budget has left after them goes to the filler
+                            --skip-id: leave this test out of the selection and the filler's pool (a caller that
+                            judged it already, e.g. a sibling's test red before a work's change)
                             --report: write every selected test's outcome as JSON {ID: {result, seconds}} (a
                             missing or skipped test is its own outcome, never passed)
-  check [SELECT]            every selected test is classified and passed on HEAD (pr:before runs `check --task`)
+  check [SELECT]            every selected test is classified and passed on HEAD (pr:before runs `check --task`);
+                            ECHO_TESTS_EXCUSED={"head": SHA, "start": SHA, "tests": {ID: WHY}} (a pipeline that
+                            judged those tests red before the branch's change, at `start`): they do not hold the check
+                            and are listed with their why, only while HEAD is `head` and the branch left its base
+                            (--base) at `start`; another HEAD or fork point, and the excusal counts for nothing
   lint  [--staged]          every test is classified and has no speed tag (only tests in staged files with --staged;
                             the git pre-commit runs it)
   merged BRANCH --into B [--conflicts] [--no-decay]
@@ -54,9 +60,15 @@
   perma clear ID ...        take the mark off (not committed)
   red [--json]              the tests marked red on purpose (a chain's test written before the code it proves)
   red add ID ... --why TEXT mark them red (store tests:marks, _echo/data/tests/marks/, in git; not committed): a
-                            run and a check expect them red: red is as expected, passed or skipped is a failure
-                            (`failed: ID (marked red, but it passed)`); the filler never picks them. matt-flow's
-                            chain end takes every mark off before its tests: there only green passes
+                            run and a check expect them red: failed is as expected, passed or skipped is a failure
+                            (`failed: ID (marked red, but it passed)`), and a timeout is a failure too (`marked red but
+                            timed out: it proves nothing; make it fail within test_timeout`) unless the run's budget
+                            killed it or stopped it before it started; the filler never picks them. Under --task a
+                            marked test runs only in its owner task's round: its owner catalog file's task on branch
+                            task/N, or a new unrecorded test of the branch; other tasks' rounds and chain branches
+                            leave it out and say how many. --no-marked leaves every marked test out of a selection
+                            (even a named --id), for an ordinary project run. matt-flow's chain end takes every mark
+                            off before its tests: there only green passes
   red clear ID ...          take the mark off (not committed)
   flaky [--json]            the flaky tests: each with the records the journal keeps of it
   flaky add ID ... --passed COMMIT [--red COMMIT] --source TEXT
@@ -66,7 +78,8 @@
 
 SELECT: --tag T (the test has every one), --not T (has none of them), --task (the task's tests by the owner catalog
 below: its chain's and its new ones not recorded yet; a test it only edited that another task or base.json owns is
-not the task's; without base.json it says so on stderr), --id ID (only these tests, NAME:ID as `list` prints them;
+not the task's; without base.json it says so on stderr), --no-marked (leave out every test marked red, even one
+named with --id: for a caller that runs an ordinary project selection where a mark must not count), --id ID (only these tests, NAME:ID as `list` prints them;
 --ids-file FILE reads a long selection off the command line, one id a line; --allow-missing leaves ids discovery does
 not list out and `run` reports them `missing` instead of refusing the batch; an unknown id is an error otherwise),
 --base REF (where the branch's own changes start, for --task: the PR's base; default the dev branch),
@@ -294,7 +307,7 @@ HEADROOM = 4  # a run is too-slow over the next speed's limit, at most this time
 LOADS = ("cpu", "gpu", "disk")
 LEVELS = ("low", "mid", "high")
 OK = ("passed", "skipped")
-RED = ("failed", "timeout")  # a marked test's results that are as expected
+RED = ("failed",)  # a marked test's only result as expected: a timeout proves nothing
 GROUPS_KEY = "$groups"  # in an adapter's report: the groups' times
 ORDERED_KEY = "$ordered"  # in an adapter's report: true when the tests ran in the order of the ids
 GROUP_SHOWN, GROUPS_SHOWN = 1.0, 10  # a run prints the costliest groups, those with this many seconds of preparation
@@ -641,6 +654,30 @@ def fork_point() -> str:
     return git("merge-base", BASE_REF or dev_base(), "HEAD", check=False)
 
 
+def is_ancestor(commit: str, of: str) -> bool:
+    """True when commit is an ancestor of `of` (or the same commit)."""
+    return subprocess.run(["git", "merge-base", "--is-ancestor", commit, of], cwd=ROOT,
+                          capture_output=True).returncode == 0
+
+
+def chain_forks() -> list[str]:
+    """Where HEAD forked from a chain branch (local or origin's): merge bases with refs under chain/."""
+    refs = lines_of(git("for-each-ref", "--format=%(refname:short)", "refs/heads/chain/", "refs/remotes/origin/chain/",
+                        check=False))
+    return [mb for ref in refs if (mb := git("merge-base", ref, "HEAD", check=False))]
+
+
+def mark_forks() -> list[str]:
+    """The commits a mark made before this branch's task started is an ancestor of: the base fork and chain forks."""
+    return [mb for mb in [fork_point(), *chain_forks()] if mb]
+
+
+def inherited_mark(entry: dict, forks: list[str]) -> bool:
+    """True when the marked test's `since` commit predates this branch's task fork (a mark inherited from the chain)."""
+    since = entry.get("since") if isinstance(entry, dict) else None
+    return bool(since) and any(is_ancestor(since, fork) for fork in forks)
+
+
 def task_files() -> set[str]:
     mb = fork_point()
     return set(lines_of(git("diff", "--name-only", mb, "HEAD"))) if mb else set()
@@ -672,10 +709,48 @@ def unrecorded(tests: list[Test], cat: dict[str, dict]) -> tuple[set[str], list[
     return new, sorted(set(unowned) - new)
 
 
+def task_scope(tests: list[Test]) -> tuple[set[str], set[str]]:
+    """--task: (the tests of the chain's catalog files and the branch's new tests not recorded yet; the new ones)."""
+    cat = catalog()
+    new = unrecorded(tests, cat)[0]
+    return {t for name in chain_records() & set(cat) for t in cat[name]["tests"]} | new, new
+
+
 def task_tests(tests: list[Test]) -> set[str]:
     """--task: the tests of the chain's catalog files and the branch's new tests not recorded yet."""
-    cat = catalog()
-    return {t for name in chain_records() & set(cat) for t in cat[name]["tests"]} | unrecorded(tests, cat)[0]
+    return task_scope(tests)[0]
+
+
+def task_round_owned(cat: dict[str, dict]) -> set[str]:
+    """The test ids owned by this task's round: the catalog files of the task whose branch this is (`task/N`,
+    matt-flow's work branch). Another branch (a chain branch during sync, a refresh or release branch) has no
+    task-owned marks: a merged task's marked test does not become the chain's."""
+    cur = current_task()
+    if cur is None:
+        return set()
+    return {tid for name, rec in cat.items() if name != BASE
+            and (name == cur or str(rec.get("task")) == cur) for tid in rec["tests"]}
+
+
+def left_out_marked(picked: list[Test], new: set[str]) -> tuple[list[Test], list[Test]]:
+    """Under --task, a marked test runs only in its owner task's round: on a task branch (`task/N`) its catalog file's
+    task, or a new unrecorded test of that branch. Other tasks' rounds and branches with no task round (a chain branch
+    during sync) leave every marked test out. -> (picked without them, those left out)."""
+    marks = marked_red()
+    if not marks:
+        return picked, []
+    cur = current_task()
+    owner = task_round_owned(catalog()) if cur is not None else set()
+    allowed = set(owner)
+    if cur is not None and new:
+        forks = mark_forks()
+        inherited = {tid for tid in new if tid in marks and inherited_mark(marks[tid], forks)}
+        allowed |= new - inherited
+    left = [t for t in picked if t.id in marks and t.id not in allowed]
+    if not left:
+        return picked, []
+    gone = {t.id for t in left}
+    return [t for t in picked if t.id not in gone], left
 
 
 def moved_here(tests: list[Test], runs: "Runs") -> list[str]:
@@ -995,6 +1070,12 @@ def is_branch(name: str) -> bool:
 def current_branch() -> str:
     """The checked-out branch; empty on a detached HEAD."""
     return git("symbolic-ref", "--short", "-q", "HEAD", check=False)
+
+
+def current_task() -> str | None:
+    """The task whose round this folder is: the N of a `task/N` branch; None elsewhere."""
+    branch = current_branch()
+    return branch[5:] if branch.startswith("task/") and branch[5:].isdigit() else None
 
 
 def dev_branch(which: str = "dev") -> str:
@@ -1736,8 +1817,14 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
             print(f"failed: {tid} (marked red, but it {r['result']}: make it catch what it is for, or take the mark "
                   f"off: `{CMD} red clear {tid}`)")
             continue
-        print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}"
-              + (" (marked red)" if tid in marks else ""))
+        if tid in marks and r["result"] == TIMEOUT and r.get("hard"):
+            print(f"timeout: {tid} (marked red but timed out: it proves nothing; make it fail within test_timeout)")
+            continue
+        suffix = " (marked red)" if tid in marks else ""
+        if r["result"] == TIMEOUT and not r.get("hard"):  # the run's budget, not test_timeout
+            suffix = (" (the run's budget ran out before it started" if r.get("started") is False
+                      else " (the run's budget killed it") + ("; marked red)" if tid in marks else ")")
+        print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}{suffix}")
     if any(r["result"] == TOO_SLOW for r in bad.values()):
         print("note: too-slow is over the limit of the speed after the test's measured one. One run over it can be "
               "noise (the speed did not move): run it again. When it stays over, make the test (or the code it "
@@ -1802,13 +1889,53 @@ def close(prefix: str) -> None:
         problems.close(API, ids)
 
 
+EXCUSED_ENV = "ECHO_TESTS_EXCUSED"  # check: tests a pipeline judged red before the branch's change (see `check`)
+
+
+def excused() -> tuple[dict[str, str], str]:
+    """ECHO_TESTS_EXCUSED for this HEAD and fork point: ({ID: why}, ""), or ({}, why it counts for nothing); none
+    set: ({}, "")."""
+    raw = os.environ.get(EXCUSED_ENV, "").strip()
+    if not raw:
+        return {}, ""
+    try:
+        given = json.loads(raw)
+        head, start, ids = given["head"], given["start"], given["tests"]
+        if not (isinstance(head, str) and isinstance(start, str) and isinstance(ids, dict)
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in ids.items())):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return {}, f"{EXCUSED_ENV} is not {{\"head\": SHA, \"start\": SHA, \"tests\": {{ID: WHY}}}}: ignored"
+    here, fork = git("rev-parse", "HEAD", check=False), fork_point()
+    if here != head or fork != start:
+        return {}, (f"{EXCUSED_ENV} ignored: it is for HEAD {head[:10]} left at {start[:10]}, this is HEAD "
+                    f"{here[:10]} left at {fork[:10] or 'unknown'}")
+    return ids, ""
+
+
 def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
     errors = unclassified(tests)
     if errors:
         errors = ["tests without classification; tag them:"] + [f"  {e}" for e in errors]
     marks = marked_red()
-    pending = [f"  {t.id}: {runs.state(t.id)}" + (", but marked red" if t.id in marks else "")
-               for t in tests if not as_expected(runs.state(t.id), t.id in marks)]
+    excuse, ignored = excused()
+    bad = [t for t in tests if not as_expected(runs.state(t.id), t.id in marks)]
+    let = [t for t in bad if t.id in excuse]
+    if let:  # not red: shown so the PR's reviewer sees what this branch leaves red, and why
+        print("\n".join(["tests red before this branch's change, not its own (excused):"]
+                         + [f"  {t.id}: {runs.state(t.id)}; {excuse[t.id]}" for t in let]))
+    pending = []
+    for t in bad:
+        if t.id in excuse:
+            continue
+        state = runs.state(t.id)
+        if t.id in marks and state == TIMEOUT:
+            pending.append(f"  {t.id}: timeout (marked red but timed out: it proves nothing; make it fail within "
+                           "test_timeout)")
+        else:
+            pending.append(f"  {t.id}: {state}" + (", but marked red" if t.id in marks else ""))
+    if pending and ignored:
+        errors.append(ignored)
     if pending:
         cmd = shlex.join(["python", "_echo/client/echo.py", "tests", "run", *argv])
         errors += ["tests not passed on this commit:"] + pending + [
@@ -2322,11 +2449,11 @@ def resolve_ids(tests: list[Test], ids: list[str], allow_missing: bool = False) 
 
 
 def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str] | None, unmeasured: bool,
-           allow_missing: bool = False) -> Chosen:
+           allow_missing: bool = False, no_marked: bool = False) -> Chosen:
     """The selection of list, groups, run and check: tags, --not (and ECHO_TESTS_NOT), --task, --id (None: no id
     filter; an explicit empty selection selects nothing; --allow-missing: ids discovery does not list are left out and
-    returned as missing), --unmeasured. A new test a selection hides is said, never silent: a fresh clone would
-    otherwise select nothing and pass."""
+    returned as missing), --unmeasured, --no-marked (every test marked red is left out, even one named with --id).
+    A new test a selection hides is said, never silent: a fresh clone would otherwise select nothing and pass."""
     tests = discover()
     if not KNOWN:
         print(NO_ADAPTERS, file=sys.stderr)
@@ -2341,12 +2468,21 @@ def chosen(cmd: str, tags: list[str], nots: list[str], task: bool, ids: list[str
     base = owners_dir() / f"{BASE}.json"
     if task and not base.exists():  # the fallback is the old rule: never silent
         print(NO_CATALOG.format(rel(base)), file=sys.stderr)
-    mine = task_tests(tests) if task else None
+    mine, new = task_scope(tests) if task else (None, set())
     perma = set(perma_red())
     present = {t.id for t in tests}
     wanted = None if ids is None else [i for i in known_ids if i in present]
     picked = select(tests, tags, nots, mine, wanted, new_free=unmeasured, perma=perma)
     hidden = "" if unmeasured else hidden_new(tests, picked, tags, nots, mine, wanted, perma)
+    if no_marked:
+        marks = marked_red()
+        picked = [t for t in picked if t.id not in marks]
+    if task:
+        picked, left = left_out_marked(picked, new)
+        if left:
+            line = (f"{len(left)} marked test(s) left out of this task's round: another task owns them, they run in "
+                    "their own round (the marks come off at the chain end)")
+            print(line, file=sys.stderr if cmd in ("list", "groups") else sys.stdout)
     if hidden:
         print(hidden, file=sys.stderr if cmd == "list" else sys.stdout)
     return Chosen(picked, everything, runs, perma, missing)

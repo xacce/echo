@@ -622,6 +622,35 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("refs/heads/task/t1", git(self.origin, "ls-remote", "--heads", "."))
 
+    def test_pr_lets_tests_excused_at_this_head_and_fork_point_only(self):
+        git(self.repo, "switch", "-q", "-c", "task/t1")
+        self.commit("task.fake", "n1\nn2\n")
+        self.assertEqual(self.run_tests("run", "--task", FAKE_FAIL="n2").returncode, 1)
+        head, start = git(self.repo, "rev-parse", "HEAD"), git(self.repo, "merge-base", "origin/main", "HEAD")
+
+        def excusal(head: str, start: str) -> str:
+            return json.dumps({"head": head, "start": start, "tests": {"fake:n2": "failed at the start too"}})
+
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal("0" * 40, start))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("fake:n2: failed", r.stderr)
+        self.assertIn("ECHO_TESTS_EXCUSED ignored", r.stderr)
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal(head, head))  # another fork point
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("fake:n2: failed", r.stderr)
+
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal(head, start))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tests red before this branch's change, not its own (excused):\n"
+                      "  fake:n2: failed; failed at the start too", r.stdout)
+        self.assertIn("refs/heads/task/t1", git(self.origin, "ls-remote", "--heads", "."))
+
+        self.commit("more.txt")  # a later HEAD: the excusal holds no more
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal(head, start))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("  fake:n2: ", r.stderr)
+        self.assertIn("ECHO_TESTS_EXCUSED ignored", r.stderr)
+
     def actuality(self, values: dict[str, float], branch: str = "main") -> None:
         path = self.journal() / "actuality.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -657,6 +686,24 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(sorted(section[1:]), ["  failed: fake:t3",
                                                "  order-dependent: fake:t2 (failed in the shuffled order, passed alone)"])
         self.assertEqual(self.actual(), {"b1": 1.0, "t1": 1.0, "t2": 1.0, "t3": 1.0, "t4": 0.9, "t5": 1.0})
+
+    def test_skip_id_leaves_a_test_out_of_the_selection_and_the_filler(self):
+        """A caller that judged a test already (matt-flow: a sibling's test red before the work's change) runs the
+        rest without it: neither selected nor picked by the filler."""
+        self.commit("more.fake", "t1\nt2\nt3\nt4\nt5\n")
+        measured = {f"t{i}": 4.0 for i in range(2, 6)} | {"b1": 4.0}  # 4s each: in 10s two fit, a third must run
+        self.assertEqual(self.run_tests("run", FAKE_SECONDS=",".join(f"{k}={v}" for k, v in measured.items()))
+                         .returncode, 0)
+        self.commit("code.txt")
+        self.actuality({"b1": 1.0, "t2": 0.2, "t3": 0.1, "t4": 0.9, "t5": 0.3})
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--id", "fake:t1", "--id", "fake:t2", "--skip-id", "fake:t2", "--report", str(report))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran()[-1], "t1")
+        self.assertEqual(list(json.loads(report.read_text(encoding="utf-8"))), ["fake:t1"])
+        r = self.run_tests("run", "--id", "fake:t1", "--budget", "10", "--fill", "--skip-id", "fake:t3")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # t1 passed on this HEAD already: only the filler ran
+        self.assertEqual(sorted(self.ran()[-1].split()), ["t2", "t4", "t5"])  # t3, the lowest, was skipped
 
     def test_a_filler_test_the_window_kills_keeps_its_actuality(self):
         self.commit("more.fake", "t1\nt2\nt3\nt4\n")

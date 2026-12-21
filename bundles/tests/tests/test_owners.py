@@ -302,7 +302,7 @@ class OwnersCatalogTests(TestsProject, TestCase):
     def test_invalid_adapter_list_output_is_refused_before_writing(self):
         """Bad JSON shape, a non-list and a row without a nonblank id are errors, never an empty or bogus listing."""
         self.seed_owners()
-        for listing in ("json.dumps({})", 'json.dumps("")', 'json.dumps([{"id": null, "file": "base.fake"}])',
+        for listing in ("json.dumps({})", 'json.dumps("")', 'json.dumps([{"id": None, "file": "base.fake"}])',
                         'json.dumps([{"id": "d"}])'):
             with self.subTest(listing=listing):
                 self.local(adapters={"broken": "broken:adapter"},

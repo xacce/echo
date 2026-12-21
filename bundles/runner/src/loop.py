@@ -31,7 +31,9 @@ CLIENT = "python _echo/client/echo.py"
 MESSAGES = {
     "restarted": "Your previous run stopped unfinished (the runner restarted). Look at what was done and continue "
                  "the task.",
-    "stuck": "Nothing happened in your session for a long time ({why}). Continue the task.",
+    "stuck": ("Nothing happened in your session for a long time ({why}). It was stopped after {minutes:.0f} min. "
+              "{hung} Running it again as it is will hang again. Tests are run only with `{client} tests run --id ID` "
+              "(bounded by test_timeout). Continue the task."),
     "unfinished": "The task is still in work. Finish it and move it to done, or to blocked with the reason.",
     "limited": "Your previous run stopped: the agent hit its usage limit, which has reset now. Continue the task.",
     "network": "Your previous run stopped on a network error. Look at what was done and continue the task.",
@@ -49,6 +51,14 @@ class Active:
     prepared: dict
     announced: dict | None = None
     handed: float | None = None  # when the runner saw the agent hand the task in
+
+
+@dataclass
+class Stuck:
+    """Why a session was stopped: its note, how long it ran, and the command still running when it was stopped."""
+    why: str
+    minutes: float
+    command: str | None = None
 
 
 @dataclass
@@ -144,6 +154,86 @@ def read_client(path: Path) -> dict:
         except ValueError:
             continue
     return {}
+
+
+SHELL_TOOLS = frozenset({"bash", "shell", "shell_command", "exec_command", "local_shell_call",
+                         "run_shell_command", "powershell", "cmd", "sh"})
+COMMAND_CHARS = 1000
+
+
+def command_text(name, args) -> str | None:
+    """The shell command of a tool call, when its tool and arguments show one."""
+    if isinstance(args, str):
+        raw = args.strip()
+        try:
+            args = json.loads(raw)
+        except ValueError:
+            return raw[:COMMAND_CHARS] if raw and str(name or "").lower() in SHELL_TOOLS else None
+    if not isinstance(args, dict):
+        return None
+    for key in ("command", "cmd", "script"):
+        value = args.get(key)
+        if isinstance(value, list):
+            value = " ".join(str(v) for v in value)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:COMMAND_CHARS]
+    return None
+
+
+def tool_entries(entry: dict):
+    """(opened, key, command) of a native Claude or Codex transcript line's tool calls and results."""
+    if entry.get("type") in ("assistant", "user"):
+        content = (entry.get("message") or {}).get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_use":
+                    yield True, part.get("id"), command_text(part.get("name"), part.get("input"))
+                elif part.get("type") == "tool_result":
+                    yield False, part.get("tool_use_id"), None
+    elif entry.get("type") == "response_item":
+        item = entry.get("payload")
+        if isinstance(item, dict):
+            kind = item.get("type")
+            for name in ("function_call", "custom_tool_call", "local_shell_call"):
+                if kind == name:
+                    args = item.get("arguments", item.get("input", item.get("action")))
+                    yield True, item.get("call_id"), command_text(item.get("name") or kind, args)
+                elif kind == name + "_output":
+                    yield False, item.get("call_id"), None
+
+
+def pending_command(transcript: Path | None) -> str | None:
+    """The last command still running in a native transcript; None when the transcript does not show one."""
+    if transcript is None:
+        return None
+    pending: dict[str, str | None] = {}
+    try:
+        with transcript.open("rb") as stream:
+            stream.seek(max(0, transcript.stat().st_size - 512 * 1024))
+            for raw in stream:
+                try:
+                    entry = json.loads(raw)
+                    for opened, key, command in tool_entries(entry):
+                        if not key:
+                            continue
+                        if opened:
+                            pending[key] = command
+                        else:
+                            pending.pop(key, None)
+                except (ValueError, TypeError, AttributeError, KeyError):
+                    continue
+    except OSError:
+        return None
+    return next((command for command in reversed(pending.values()) if command), None)
+
+
+def hung_text(command: str | None) -> str:
+    if command:
+        block = "\n".join("    " + line for line in command.splitlines())
+        return f"The last command still running was:\n\n{block}"
+    return "The transcript does not show which command was still running."
 
 
 PIN_FROM = re.compile(r"^(release:[0-9]+\.[0-9]+\.[0-9]+|git:[^@\s]+@[0-9a-f]{40}(#[^\s]+)?)$")
@@ -686,19 +776,26 @@ class Runner:
             cols["spend"] = json.dumps(result["spend"])
         return cols
 
-    def stuck(self, a: Active) -> str | None:
+    def stuck(self, a: Active) -> Stuck | None:
         run = self.runs.run(a.rid)
         transcript, since_cmd = client.activity(self.api, a.task, run["session"])
         if transcript and transcript != run["chat"]:
             self.runs.update_run(a.rid, chat=transcript)
         chat = Path(transcript or a.job["log"])
         if since_cmd:
-            hours = ago(since_cmd) / 3600
-            return f"one command has run for {hours:.1f} h" if hours > self.cfg["command_hours"] else None
+            minutes = ago(since_cmd) / 60
+            hours = minutes / 60
+            if hours <= self.cfg["command_hours"]:
+                return None
+            return Stuck(f"one command has run for {hours:.1f} h", minutes,
+                         pending_command(Path(transcript) if transcript else None))
         activity = min([ago(run["started"])] + [time.time() - p.stat().st_mtime
                                                  for p in {chat, Path(a.job["log"])} if p.exists()])
         minutes = activity / 60
-        return f"no activity for {minutes:.0f} min" if minutes > self.cfg["stuck_minutes"] else None
+        if minutes <= self.cfg["stuck_minutes"]:
+            return None
+        return Stuck(f"no activity for {minutes:.0f} min", minutes,
+                     pending_command(Path(transcript) if transcript else None))
 
     def watch(self) -> None:
         for rid, a in list(self.active.items()):
@@ -719,14 +816,16 @@ class Runner:
                     client.cancel(a.proc)
                     self.finished(a, a.proc.returncode)
                 continue
-            why = self.stuck(a)
-            if why:
+            stuck = self.stuck(a)
+            if stuck:
+                why = stuck.why
                 if not self.stop(a, "stuck", why):
                     continue
                 if self.runs.recent(a.task, 2) == ["stuck", "stuck"]:
                     self.block(a.task, f"the agent got stuck twice ({why})")
                 else:
-                    self.pending.append((a.task, MESSAGES["stuck"].format(why=why)))
+                    self.pending.append((a.task, MESSAGES["stuck"].format(
+                        why=why, minutes=stuck.minutes, hung=hung_text(stuck.command), client=CLIENT)))
 
     def handed(self, a: Active) -> bool:
         """Whether the agent handed its task in during this run; logged once, when first seen."""

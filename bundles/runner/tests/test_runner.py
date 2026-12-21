@@ -7,7 +7,7 @@ import random
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -930,9 +930,74 @@ if step == "finish":
         calls = self.calls()
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1]["resume"], calls[0]["session"])
-        self.assertIn("Nothing happened in your session", calls[1]["prompt"])
+        prompt = calls[1]["prompt"]
+        self.assertIn("Nothing happened in your session", prompt)
+        self.assertIn("stopped after", prompt)
+        self.assertIn("transcript does not show which command was still running", prompt)
+        self.assertIn("Running it again as it is will hang again", prompt)
+        self.assertIn("tests run --id ID", prompt)
+        self.assertIn("test_timeout", prompt)
         self.assertEqual(self.task(1)["status"], "blocked")
         self.assertEqual(self.events(1).count("stuck"), 2)
+
+    def test_resume_after_stuck_names_the_hung_command(self):
+        self.add("A")
+        self.tasks("release", "1")
+        r = self.runner()
+        r.store.move(1, "work")
+        log = r.logs / "1.log"
+        log.write_text("", encoding="utf-8")
+        rid = r.runs.add_run(1, log=str(log), chat=str(log), session="a" * 32, backend="claude",
+                             model="medium", request="{}")
+        transcript = self.tmp / "native.jsonl"
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "old", "name": "Bash", "input": {"command": "git status"}}]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "old", "content": "clean"}]}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "now", "name": "Bash",
+                 "input": {"command": "cargo test --release --all-targets"}}]}},
+        ]) + "\n", encoding="utf-8")
+        old = (datetime.now(timezone.utc) - timedelta(minutes=35)).timestamp()
+        os.utime(transcript, (old, old))
+        os.utime(log, (old, old))
+        r.runs.update_run(rid, started=datetime.fromtimestamp(old, timezone.utc).isoformat(timespec="seconds"))
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.returncode = 0
+        active = loop.Active(rid, 1, proc, {"log": str(log)}, r.logs / "1.client.jsonl", {})
+        r.active[rid] = active
+        with mock.patch.object(loop.client, "activity", return_value=(str(transcript), None)), \
+                mock.patch.object(loop.client, "cancel"):
+            r.watch()
+        prompt = dict(r.pending)[1]
+        self.assertIn("no activity for 35 min", prompt)
+        self.assertIn("stopped after 35 min", prompt)
+        self.assertIn("The last command still running was:", prompt)
+        self.assertIn("    cargo test --release --all-targets", prompt)
+        self.assertIn("Running it again as it is will hang again", prompt)
+        self.assertIn("tests run --id ID", prompt)
+        self.assertIn("test_timeout", prompt)
+
+    def test_pending_command_reads_claude_and_codex_transcripts(self):
+        transcript = self.tmp / "codex.jsonl"
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "response_item", "payload": {"type": "function_call", "name": "shell_command",
+                                                  "arguments": json.dumps({"command": "pwd"}), "call_id": "old"}},
+            {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "old",
+                                                  "output": "/"}},
+            {"type": "response_item", "payload": {
+                "type": "local_shell_call", "call_id": "now",
+                "action": {"type": "exec", "command": ["bash", "-lc", "cargo test"]}}},
+        ]) + "\n", encoding="utf-8")
+        self.assertEqual(loop.pending_command(transcript), "bash -lc cargo test")
+        self.assertIsNone(loop.pending_command(self.tmp / "missing.jsonl"))
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "read", "name": "Read", "input": {"file_path": "a"}}]}},
+        ]) + "\n", encoding="utf-8")
+        self.assertIsNone(loop.pending_command(transcript))
 
     def test_cancel_stops_the_agent(self):
         self.add("A", "--field", "mode=silent")

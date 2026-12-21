@@ -1137,7 +1137,8 @@ def failure(start: str, mine: dict[str, str], broke: dict[str, str], project: di
     if not (mine or broke or project):
         return ""
     why = (OWN_RED if mine else "") + (CHAIN_BROKE.format(start[:10]) if broke else "") + (lead if project else "")
-    return why + fix() + named({**mine, **broke, **project}, owners, notes) + "\n" + out
+    return (why + fix() + named({**mine, **broke, **project}, {t: owners[t] for t in broke if t in owners}, notes)
+            + "\n" + out)
 
 
 def judge(task: dict, work: dict, cwd: Path, base: str, bad: dict[str, str], out: str, own_run: bool,

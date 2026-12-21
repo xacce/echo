@@ -244,12 +244,12 @@ class ProjectTests(Tmp):
                                           "def good(api, payload):\n    return len(payload['names'])\n")
         point = p.api("greeter").point("greeter:greeted")
         handlers = point.handlers()
-        self.assertEqual([cid for cid, _ in handlers], ["local:bad", "local:good", "local:gone"])
+        self.assertEqual([cid for cid, _ in handlers], ["local:bad", "local:gone", "local:good"])
         with self.assertRaisesRegex(RuntimeError, "broken"):
             handlers[0][1]({"names": []})
-        self.assertEqual(handlers[1][1]({"names": ["a", "b"]}), 2)  # the other one runs on its own
         with self.assertRaises(AttributeError):  # loaded by handlers(): one that cannot load fails its own run
-            handlers[2][1]({"names": []})
+            handlers[1][1]({"names": []})
+        self.assertEqual(handlers[2][1]({"names": ["a", "b"]}), 2)  # the others run on their own
         with self.assertRaisesRegex(EchoError, "is a data point"):
             p.api("greeter").point("greeter:names").handlers()
 

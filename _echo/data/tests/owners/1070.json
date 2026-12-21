@@ -4,6 +4,7 @@
  "areas": [],
  "tests": [
   "echo:agents/test_client.Calls.test_client_result_carries_short_why_for_busy_limit_and_unmatched_tags",
+  "echo:agents/test_client.Calls.test_resume_combines_source_and_alternative_reasons_and_dedupes_models",
   "echo:runner/test_runner.RunnerTests.test_a_task_held_by_a_full_instance_shows_the_instance_and_its_limit"
  ]
 }

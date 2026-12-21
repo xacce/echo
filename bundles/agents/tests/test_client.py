@@ -1405,6 +1405,7 @@ if mode == "start" and name == "x":
 if mode == "note" and config.get("ignore"):
     time.sleep(30)
 if mode == "note" and config.get("note_linger"):
+    Path(name + ".slow_probe").touch()
     time.sleep(30)
 if mode == "resume" and config.get("slow_refusal"):
     time.sleep(1)
@@ -1637,22 +1638,22 @@ def final_event(inst, log):
     return "answer" in Path(log).read_text()
 """, active_poll_seconds=1)
         self.p.write("worker.py", """
-from pathlib import Path
 import time
 print("answer", flush=True)
-time.sleep(1.8)
-Path("late").touch()
+time.sleep(30)
 """)
         with mock.patch.object(supervision, "LINGER_SECONDS", 1):
             result = self.invoke()
         self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
-        self.assertFalse((self.p.root / "late").exists())
+        self.assertEqual(len((self.p.root / "x.final_calls").read_text()), 2)
         self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
 
     def test_note_inspection_is_bounded_by_the_early_note_deadline(self):
         self.configure({"x": {"live": True, "note_linger": True}, "y": {}}, extra="""
 def final_event(inst, log):
-    if Path(log).read_text().strip().endswith("note"):
+    marker = Path(inst["home"]).with_suffix(".slow_probe")
+    if marker.exists():
+        marker.unlink()
         time.sleep(5)
     return False
 """, note_seconds=2)

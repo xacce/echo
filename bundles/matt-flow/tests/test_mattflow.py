@@ -1000,9 +1000,10 @@ class ChainRedTests(TestCase):
         self.tests_task = {"id": 8, "fields": {"work": 7, "check": 9}, "sections": []}
         shown = {8: self.tests_task, 9: self.check, 7: self.work}
         self.flow.tasks = lambda *a: self.calls.append(a) or (shown[int(a[1])] if a[0] == "show" else None)
-        self.outs = []
+        self.outs, self.cli = [], []
         self.flow.suite = lambda cwd, *select, **kw: (self.suites.append((select, kw)) or
                                                       (self.codes.pop(0), self.outs.pop(0)))
+        self.flow.tests_cli = lambda *a, **k: self.cli.append(a)  # `tests perma add` would come through here
 
     step = TestsStepTests.step
 
@@ -1027,7 +1028,7 @@ class ChainRedTests(TestCase):
         self.assertIn("timed out at test_timeout 300s at 5tart00000 too, where #7 started: not #7's change", finding)
         self.assertEqual(json.loads(next(c[3] for c in self.calls if c[:3] == ("field", "8", "chain_red"))),
                          {"commit": "5tart0000000", "tests": {self.SIB: 73}})
-        self.assertFalse(any(c[:2] == ("perma", "add") for c in self.calls))
+        self.assertEqual(self.cli, [])  # never perma red: the chain owns it
 
     def test_passed_before_the_change_goes_back_naming_its_owner_and_the_timeout(self):
         self.there = {self.SIB: "passed"}
@@ -1092,12 +1093,30 @@ class ChainRedTests(TestCase):
         self.assertEqual(self.checked, [("5tart0000000", [self.SIB])])
         self.assertEqual((self.backs, len(self.prs)), ([], 1))
 
+    def test_deep_on_own_red_goes_back_and_a_sibling_the_work_broke_goes_back_named(self):
+        """test_deep_performance on: the same rule in the work's run (budgeted) as with it off."""
+        self.flow.deep = lambda: True
+        self.outs = [self.red(self.OWN, result="failed")]
+        self.step(1)
+        ((_, failed),) = self.backs
+        self.assertTrue(failed.startswith("The tests of your task fail. "))
+        self.assertIn(f"- {self.OWN}: failed\n", failed)
+        self.assertEqual(self.checked, [])
+        self.backs, self.there = [], {self.SIB: "passed"}
+        self.outs = [self.red(self.SIB)]
+        self.step(1)
+        ((_, failed),) = self.backs
+        self.assertIn("your change broke them", failed)
+        self.assertIn(f"- {self.SIB}: timed out at test_timeout 300s (a test of #73)", failed)
+        self.assertEqual((self.findings(), self.cli, self.prs), ([], [], []))
+
     def test_deep_the_project_s_run_skips_a_sibling_judged_not_the_work_s(self):
         self.flow.deep = lambda: True
         self.outs = [self.red(self.SIB, result="failed"), self.red(self.SIB, result="failed")]
         self.step(1, 1)
         self.assertEqual(self.checked, [("5tart0000000", [self.SIB])])  # once: the FAST run knows it then
-        self.assertEqual((self.backs, len(self.prs)), ([], 1))
+        self.assertEqual((self.backs, len(self.prs), self.cli), ([], 1, []))
+        self.assertEqual(len(self.findings()), 1)
 
 
 class AtCommitTests(TestCase):

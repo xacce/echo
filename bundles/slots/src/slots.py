@@ -241,7 +241,7 @@ class Slots:
         Those entries are refreshed (`add` of the same blob stages nothing), so the slot handed out is clean; a file
         whose blob differs stays a change."""
         p = self.path(n)
-        for rel in self.git("diff", "--name-only", "-z", cwd=p).split("\0"):
+        for rel in self.git("diff-files", "--name-only", "-z", cwd=p).split("\0"):
             if not rel or not (p / rel).is_file():
                 continue
             if self.git("hash-object", "--", rel, cwd=p) == self.git("rev-parse", f":{rel}", cwd=p, check=False):

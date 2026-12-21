@@ -916,8 +916,8 @@ def select(tests: list[Test], tags: list[str], nots: list[str], mine: set[str] |
         tags, nots, new_free = [x for x in tags if x not in SPEED], [x for x in nots if x not in SPEED], True
     out = []
     for t in tests:
-        eff = t.effective_tags(own=new_free or (mine is not None and t.id in mine))
         named = ids is not None and t.id in ids
+        eff = t.effective_tags(own=new_free or named or (mine is not None and t.id in mine))
         if all(x in eff for x in tags) and not any(x in eff for x in nots) and (mine is None or t.id in mine) \
                 and (ids is None or named) and (t.id not in perma or t.id in (mine or ()) or named):
             out.append(t)

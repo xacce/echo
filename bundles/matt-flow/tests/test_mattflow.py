@@ -1717,6 +1717,57 @@ class MergeDevGitTests(TestCase):
         self.flow.refresh_owners_base(task, self.repo)
         self.assertEqual(self.rev("HEAD"), head)  # no base record, no commit
         self.assertFalse((self.repo / stamp).exists())  # the empty store's stamp is not left dirty
+        self.assertEqual(task["fields"]["owners_head"], head)
+
+    def test_a_failed_first_selection_changes_nothing_and_is_an_error(self):
+        base = "_echo/data/tests/owners/base.json"
+        self.flow.tests_info = lambda: {"base": base}
+        asked = []
+        def cli(*a, **k):
+            if a[:2] == ("list", "--task"):
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="adapter broke")
+            asked.append(a)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.flow.tests_cli = cli
+        task = {"id": 8, "fields": {"chain": "chain/x"}, "sections": []}
+        with self.assertRaisesRegex(self.flow.FlowError, "tests list --task"):
+            self.flow.refresh_owners_base(task, self.repo)
+        self.assertEqual(asked, [])  # owners base never ran, no ownership changed
+        self.assertNotIn("owners_head", task["fields"])
+
+    def test_a_failed_second_selection_keeps_the_required_ids_persisted(self):
+        base = "_echo/data/tests/owners/base.json"
+        path = self.repo / base
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"tests": ["t:base"]}, indent=1) + "\n", encoding="utf-8")
+        git(self.repo, "add", base)
+        git(self.repo, "commit", "-q", "-m", "base catalog")
+        self.flow.tests_info = lambda: {"base": base}
+        lists = [0]
+        def cli(*a, **k):
+            if a[:2] == ("list", "--task"):
+                lists[0] += 1
+                if lists[0] == 1:
+                    rows = [{"id": "t:task"}, {"id": "t:new"}]
+                    return types.SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="adapter broke")
+            if a[:2] == ("owners", "base"):
+                path.write_text(json.dumps({"tests": ["t:base", "t:new"]}, indent=1) + "\n", encoding="utf-8")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            self.fail(a)
+        self.flow.tests_cli = cli
+        task = {"id": 8, "fields": {"chain": "chain/x"}, "sections": []}
+        self.flow.refresh_owners_base(task, self.repo)
+        self.assertIn("t:new", task["fields"]["owners_required"])  # kept, not erased by the failed listing
+        self.assertEqual(task["fields"]["owners_head"], self.rev("HEAD"))
+
+    def test_bring_dev_does_not_retry_a_pending_merge_it_did_not_resolve(self):
+        calls = []
+        self.flow.merging = lambda cwd: True
+        self.flow.unmerged = lambda cwd: []
+        self.flow.git = lambda *a, **k: calls.append(a) or ""
+        self.assertEqual(self.flow.bring_dev(self.task, self.repo), [])
+        self.assertFalse([a for a in calls if a[:1] == ("commit",)])  # left for the agent
 
     def test_a_base_json_conflict_without_a_tests_unit_is_left_to_the_agent_as_before(self):
         base = "_echo/data/tests/owners/base.json"
@@ -1972,7 +2023,8 @@ class FlowFixture:
     def echo(self, *a, **k):
         self.runs.append(a)
         code = self.release_code if a[:2] == ("slots", "release") else 0
-        return types.SimpleNamespace(returncode=code, stdout="", stderr="")
+        stdout = "[]" if a[:2] == ("tests", "list") else ""
+        return types.SimpleNamespace(returncode=code, stdout=stdout, stderr="")
 
     def subprocess_run(self, cmd, **k):  # fetching dev
         return types.SimpleNamespace(returncode=self.fetch_code, stdout="", stderr="fatal: no network")
@@ -2288,7 +2340,8 @@ class MergeDevTests(FlowFixture, TestCase):
         self.flow.git = fake_git
         self.finish()
         self.assertEqual(self.runs, [("tests", "list", "--task", "--json", "--base", "develop"),
-                                     ("tests", "owners", "base")])
+                                     ("tests", "owners", "base"),
+                                     ("tests", "list", "--task", "--json", "--base", "develop")])
         self.assertIn(("status", "--porcelain", "--", base), calls)
         self.assertIn(("add", "--", base, stamp), calls)
         self.assertIn(("commit", "-q", "-m", "#8 tests: owners base", "--", base, stamp), calls)
@@ -2367,18 +2420,24 @@ class AfterMergeTests(FlowFixture, TestCase):
         self.assertEqual([s for s, _ in selections], [("--task",), ("--id", "t:new", "--allow-missing")])
         self.assertEqual(selections[0][1]["base"], "origin/develop")
 
-    def test_a_late_clean_dev_advance_refreshes_owners_base_before_the_tests(self):
+    def test_a_late_clean_dev_advance_refreshes_until_the_tree_is_refreshed(self):
         called = []
-        heads = iter(["aaa", "bbb"])
-        self.flow.git = lambda *a, **k: next(heads) if a[:2] == ("rev-parse", "HEAD") else ""
         self.flow.bring_dev = lambda task, cwd: []
-        self.flow.refresh_owners_base = lambda task, cwd: called.append((task["id"], cwd))
+        self.flow.git = lambda *a, **k: "bbb" if a[:2] == ("rev-parse", "HEAD") else ""
+        self.flow.tests_info = lambda: TESTS
+        def refresh(task, cwd):
+            called.append(task["id"])
+            if len(called) == 1:
+                raise self.flow.FlowError("git fetch: no network")
+            task["fields"]["owners_head"] = "bbb"
+        self.flow.refresh_owners_base = refresh
+        self.task["fields"]["owners_head"] = "aaa"
+        with self.assertRaises(self.flow.FlowError):
+            self.flow.bring_dev_refreshed(self.task, Path(self.slot))
+        self.assertEqual(self.flow.bring_dev_refreshed(self.task, Path(self.slot)), [])  # same HEAD, retried
+        self.assertEqual(called, [8, 8])
         self.assertEqual(self.flow.bring_dev_refreshed(self.task, Path(self.slot)), [])
-        self.assertEqual(called, [(8, Path(self.slot))])
-        called.clear()
-        heads = iter(["aaa", "aaa"])
-        self.assertEqual(self.flow.bring_dev_refreshed(self.task, Path(self.slot)), [])
-        self.assertEqual(called, [])  # no new tree: no refresh
+        self.assertEqual(called, [8, 8])  # refreshed tree: no call
 
     # --- post-merge-tests ---
 

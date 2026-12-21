@@ -1582,17 +1582,18 @@ def contains(cwd: Path, commit: str) -> bool:
                           capture_output=True).returncode == 0
 
 
-def union_base_files(cwd: Path, files: list[str]) -> list[str]:
+def union_base_files(cwd: Path, files: list[str]) -> tuple[list[str], bool]:
     """A base.json conflict is never left to an agent: its two sides' records are unioned, staged, and the remaining
-    conflicts returned (no discovery here: no new test is claimed before its task records it)."""
+    conflicts returned (no discovery here: no new test is claimed before its task records it). The bool says this
+    call resolved a base.json conflict."""
     if stopped(files):
-        return files
+        return files, False
     info = tests_info()
     base = info.get("base") if info else None
     if base and base in files:
         write_base_union(cwd, base)
-        files = unmerged(cwd)
-    return files
+        return unmerged(cwd), True
+    return files, False
 
 
 def bring_dev(task: dict, cwd: Path) -> list[str]:
@@ -1601,11 +1602,12 @@ def bring_dev(task: dict, cwd: Path) -> list[str]:
     fields: `before` (the chain's commit before its first merge: the tests run again when the chain moved from it),
     `dev_at` (the dev commit merged), `merge_head` (HEAD after a merge without conflicts, or with nothing new: past it
     the agent changed something), `conflicts` (once true it stays: the actuality merge decays more) and
-    `conflict_files`. A merge already under way is the agent's: its files in conflict, nothing merged again."""
+    `conflict_files`. A merge already under way is the agent's: its files in conflict, nothing merged again; only a
+    base.json conflict this call resolved is committed, another pending merge stays for the agent."""
     tid, chain = str(task["id"]), task["fields"]["chain"]
     if merging(cwd):
-        files = union_base_files(cwd, unmerged(cwd))
-        if not files and merging(cwd):
+        files, resolved = union_base_files(cwd, unmerged(cwd))
+        if resolved and not files and merging(cwd):
             git("commit", "--no-edit", "-q", cwd=cwd)
         return files
     if has_origin(cwd) and not dirty(cwd):
@@ -1621,7 +1623,7 @@ def bring_dev(task: dict, cwd: Path) -> list[str]:
             set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
         return []
     files = start_merge(cwd, at, f"Merge {dev_branch()} into {chain}")
-    files = union_base_files(cwd, files)
+    files, resolved = union_base_files(cwd, files)
     if stopped(files):
         return files
     if files:
@@ -1629,7 +1631,7 @@ def bring_dev(task: dict, cwd: Path) -> list[str]:
         task["fields"]["conflicts"] = True
         set_field(task, "conflict_files", sorted(set(task["fields"].get("conflict_files") or []) | set(files)))
     else:
-        if merging(cwd):
+        if resolved and merging(cwd):
             git("commit", "--no-edit", "-q", cwd=cwd)
         set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
     return files
@@ -2227,9 +2229,11 @@ def finish_merge(data: dict) -> None:
 def refresh_owners_base(task: dict, cwd: Path) -> None:
     """At the merge into dev: every listed test in no catalog file goes into base.json (`tests owners base`) and is
     committed on the chain's branch with the merge, so later hand-ins of other chains find it owned; nothing without
-    a tests unit, and no commit when base.json changed nothing. Tests the refresh takes out of the chain's task
-    selection are kept in the field `owners_required` so its required run still includes them; merge_head moves only
-    when it was HEAD before the refresh (an agent's commits past the merge stay visible as the agent's)."""
+    a tests unit, and no commit when base.json changed nothing. The first `tests list --task` must succeed (else
+    nothing changes ownership); the tests it selects are persisted in `owners_required` before `owners base` runs,
+    so the required run still includes them and a failed listing or retry cannot erase them. The field `owners_head`
+    records the tree the refresh succeeded on; merge_head moves only when it was HEAD before the refresh (an agent's
+    commits past the merge stay visible as the agent's)."""
     info = tests_info()
     if not info:
         return
@@ -2237,24 +2241,29 @@ def refresh_owners_base(task: dict, cwd: Path) -> None:
     stamp = (Path(base).parent / ".format").as_posix()
     ref = chain_base(cwd, dev_branch())
     before = task_test_ids(cwd, ref)
+    if before is None:
+        raise FlowError(f"`tests list --task` failed in {cwd}: base.json was not refreshed")
+    prior = set(task["fields"].get("owners_required") or [])
+    if prior | before != prior:
+        set_field(task, "owners_required", sorted(prior | before))  # kept before ownership changes
     head_before = git("rev-parse", "HEAD", cwd=cwd)
     tests_cli("owners", "base", cwd=cwd)
     if not git("status", "--porcelain", "--", base, cwd=cwd):
         if git("status", "--porcelain", "--", stamp, cwd=cwd).startswith("??"):
             (cwd / stamp).unlink(missing_ok=True)  # a fresh empty store's stamp alone is no record
+        if task["fields"].get("owners_required") != sorted(prior):
+            set_field(task, "owners_required", sorted(prior))
+        set_field(task, "owners_head", git("rev-parse", "HEAD", cwd=cwd))
         return
     files = [base] + ([stamp] if (cwd / stamp).exists() else [])
     git("add", "--", *files, cwd=cwd)
     git("commit", "-q", "-m", f"#{task['id']} tests: owners base", "--", *files, cwd=cwd)
     if task["fields"].get("merge_head") == head_before:
         set_field(task, "merge_head", git("rev-parse", "HEAD", cwd=cwd))
-    if before is not None:
-        after = task_test_ids(cwd, ref)
-        if after is not None:
-            lost = sorted(before - after)
-            if lost:
-                set_field(task, "owners_required",
-                          sorted(set(task["fields"].get("owners_required") or []) | set(lost)))
+    after = task_test_ids(cwd, ref)
+    if after is not None:  # failed after listing keeps the persisted selection: never erase the evidence
+        set_field(task, "owners_required", sorted((prior | before) - after))
+    set_field(task, "owners_head", git("rev-parse", "HEAD", cwd=cwd))
 
 
 def task_test_ids(cwd: Path, base: str) -> set[str] | None:
@@ -2270,11 +2279,13 @@ def task_test_ids(cwd: Path, base: str) -> set[str] | None:
 
 
 def bring_dev_refreshed(task: dict, cwd: Path) -> list[str]:
-    """bring_dev, then `tests owners base` refreshed on a clean merge that moved the chain (a late dev advance during
-    the tests or landing), before the new tree is tested; a conflict is returned for the agent as bring_dev says."""
-    before = git("rev-parse", "HEAD", cwd=cwd)
+    """bring_dev, then `tests owners base` refreshed when the tree was not refreshed successfully yet (a late dev
+    advance during the tests or landing, or a refresh that failed and is retried), before the new tree is tested or
+    landed; a conflict is returned for the agent as bring_dev says."""
     files = bring_dev(task, cwd)
-    if not files and git("rev-parse", "HEAD", cwd=cwd) != before:
+    if files:
+        return files
+    if tests_info() and task["fields"].get("owners_head") != git("rev-parse", "HEAD", cwd=cwd):
         refresh_owners_base(task, cwd)
     return files
 

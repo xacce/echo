@@ -1,0 +1,18 @@
+{
+ "task": 1050,
+ "chain": "chain/housekeeping",
+ "areas": [],
+ "tests": [
+  "echo:core/test_release.ReleaseTests.test_a_branchs_change_needs_a_note_over_its_base",
+  "echo:core/test_release.ReleaseTests.test_a_change_needs_a_note_and_a_changed_contract_a_bigger_api",
+  "echo:core/test_release.ReleaseTests.test_a_failed_push_or_github_release_is_finished_by_releasing_again",
+  "echo:core/test_release.ReleaseTests.test_a_tag_is_published_once",
+  "echo:core/test_release.ReleaseTests.test_a_tampered_get_echo_core_is_refused",
+  "echo:core/test_release.ReleaseTests.test_get_echo_puts_the_release_on_a_new_machine",
+  "echo:core/test_release.ReleaseTests.test_no_tag_or_no_yes_nothing_is_published",
+  "echo:core/test_release.ReleaseTests.test_release_check_lists_the_notes_it_checks",
+  "echo:core/test_release.ReleaseTests.test_the_notes_and_the_check_feed_versions",
+  "echo:core/test_release.ReleaseTests.test_the_tree_runs_its_own_installer",
+  "echo:core/test_release.ReleaseTests.test_without_a_key_its_signature_or_the_owner_nothing_is_published"
+ ]
+}

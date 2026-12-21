@@ -42,6 +42,23 @@ def under_test() -> tuple[dict, Path]:
     return json.loads(Path(s).read_text(encoding="utf-8")), Path(b)
 
 
+def _set_env(name: str, value: str | None) -> None:
+    if value is None:
+        os.environ.pop(name, None)
+        return
+    os.environ[name] = value
+    if value == "" and os.name == "nt":
+        # os.environ[name] = "" leaves the key in Python's mapping but removes it from the Windows process environment;
+        # an empty inherited process variable (GIT_CONFIG_VALUE_0) must stay there for child git processes.
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.SetEnvironmentVariableW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+        kernel.SetEnvironmentVariableW.restype = wintypes.BOOL
+        if not kernel.SetEnvironmentVariableW(name, ""):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
 @contextmanager
 def environ(changes: dict[str, str | None]):
     """Set the named environment variables (`None`: unset them) for the block, and on exit restore only those names.
@@ -51,17 +68,11 @@ def environ(changes: dict[str, str | None]):
     saved = {k: os.environ.get(k) for k in changes}
     try:
         for k, v in changes.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+            _set_env(k, v)
         yield
     finally:
         for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+            _set_env(k, v)
 
 
 class Project:

@@ -1,2 +1,5 @@
 {"time": "2026-12-21T13:20:38.007684+00:00", "sha": "3f6e97fdd2b96643fa8b498b79acf772564ee3d5", "areas": [], "tags": ["code", "tests"], "served": [["*", "code"], ["*", "tests"]], "missing": []}
 {"time": "2026-12-21T13:20:40.767949+00:00", "sha": "3f6e97fdd2b96643fa8b498b79acf772564ee3d5", "areas": ["tasks"], "tags": ["code", "tests"], "served": [["*", "code"], ["*", "tests"], ["tasks", null]], "missing": []}
+{"time": "2026-12-21T13:27:56.989894+00:00", "sha": "862dfede605d5424795f69e06b45741bb1077f46", "areas": ["tasks"], "tags": ["tests", "merge"], "served": [["*", "tests"], ["*", "merge"], ["tasks", null]], "missing": []}
+{"time": "2026-12-21T13:28:24.121169+00:00", "sha": "862dfede605d5424795f69e06b45741bb1077f46", "areas": [], "tags": ["tests"], "served": [["*", "tests"]], "missing": []}
+{"time": "2026-12-21T13:28:28.900942+00:00", "sha": "862dfede605d5424795f69e06b45741bb1077f46", "areas": [], "tags": ["tests"], "served": [["*", "tests"]], "missing": []}

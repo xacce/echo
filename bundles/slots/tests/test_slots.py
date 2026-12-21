@@ -79,11 +79,11 @@ class SlotsTest(TestCase):
         self.gh_log = self.tmp / "gh.log"
         self.slot_log = self.tmp / "slot.log"
 
-    def proj(self, slots=None, pr=None, origin=True):
+    def proj(self, slots=None, pr=None, origin=True, units=("slots",)):
         configure = {"slots": {"count": 2, **(slots or {})}}
         if pr:
             configure["pr"] = pr
-        p = self.project(units=["slots"], extra=[self.tmp / "hook"],
+        p = self.project(units=list(units), extra=[self.tmp / "hook"],
                          local={"requires": {"slots": ">=1", "pr": ">=1"}, "configure": configure})
         if origin:
             self.origin = p.tmp / "origin.git"
@@ -115,6 +115,48 @@ class SlotsTest(TestCase):
 
     def holder(self, p, n: int) -> Path:
         return Path(p.git("rev-parse", "--path-format=absolute", "--git-common-dir")) / f"echo/data/slots/slots/{n}.json"
+
+    def old_hook_proj(self):
+        """Base branch tracks echo's old generated .codex/hooks.json (an old sync writes it); `new` is the new
+        branch: `agents` sync writes the hook locally and `.codex/.gitignore` ignores it."""
+        p = self.proj(slots={"count": 1}, units=("slots", "agents"))
+        local = p.root / "_echo" / "local"
+        original = (local / "unit.json").read_text(encoding="utf-8")
+        data = json.loads(original)
+        data.setdefault("requires", {})["agents"] = ">=1"
+        data["disable"] = ["agents:agent-files"]
+        data["contrib"] = {"core:sync": [{"id": "old-hook", "run": "old:sync"}]}
+        (local / "unit.json").write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8", newline="\n")
+        (local / "src").mkdir(exist_ok=True)
+        old_group = [{"matcher": "startup|resume|clear|compact",
+                      "hooks": [{"type": "command", "command": 'old-python -c "old"'}]}]
+        (local / "src" / "old.py").write_text(
+            "from echo_ext.agents.session import LINE\n\n"
+            "GROUP = " + repr(old_group) + "\n\n"
+            "def sync(api, payload):\n"
+            "    return {'fragments':\n"
+            "            [{'path': f, 'marker': 'agents', 'text': LINE} for f in ('CLAUDE.md', 'AGENTS.md')] +\n"
+            "            [{'path': f, 'json': ['hooks', 'SessionStart'], 'value': GROUP}\n"
+            "             for f in ('.claude/settings.local.json', '.codex/hooks.json')]}\n",
+            encoding="utf-8", newline="\n")
+        codex = p.root / ".codex"
+        codex.mkdir(exist_ok=True)
+        (codex / "hooks.json").write_text(
+            json.dumps({"hooks": {"SessionStart": old_group}}, indent=2) + "\n", encoding="utf-8", newline="\n")
+        out(p.root, "add", "-A")
+        out(p.root, "commit", "-q", "-m", "base branch tracks the old generated hook")
+        out(p.root, "push", "-q", "origin", "main")
+        out(p.root, "checkout", "-q", "-b", "new")
+        (local / "unit.json").write_text(original, encoding="utf-8", newline="\n")
+        (local / "src" / "old.py").unlink()
+        out(p.root, "rm", "-q", ".codex/hooks.json")
+        codex.mkdir(exist_ok=True)
+        (codex / ".gitignore").write_text("/hooks.json\n", encoding="utf-8", newline="\n")
+        out(p.root, "add", "-A")
+        out(p.root, "commit", "-q", "-m", "echo's generated codex hook is local")
+        out(p.root, "push", "-q", "origin", "new")
+        out(p.root, "checkout", "-q", "main")
+        return p, old_group
 
     def lock(self, p, n: int):
         state = module("slots.state")
@@ -444,6 +486,35 @@ class SlotsTest(TestCase):
         r = p.run("hook", "after", "task/t2", cwd=self.slots / "1", env=self.env())
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(self.holder(p, 1).exists())
+
+    def test_a_slot_switching_back_to_a_branch_tracking_the_old_hook_syncs_again(self):
+        p, old_group = self.old_hook_proj()
+        r = self.slots_cmd(p, "reserve", "t1", "--base", "new")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.slots_cmd(p, "release", "--slot", "1", "--force")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.slots_cmd(p, "reserve", "t2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("reserved slot 1 for t2", r.stdout)
+        slot1 = self.slots / "1"
+        doc = json.loads((slot1 / ".codex/hooks.json").read_text(encoding="utf-8"))
+        self.assertEqual(doc["hooks"]["SessionStart"], old_group)
+        self.assertEqual(out(slot1, "status", "--porcelain"), "",
+                         out(slot1, "diff", "--", ".codex/hooks.json"))
+
+    def test_a_local_edit_of_the_restored_hook_is_still_refused_by_sync(self):
+        p, _ = self.old_hook_proj()
+        self.assertEqual(self.slots_cmd(p, "reserve", "t1", "--base", "new").returncode, 0)
+        self.assertEqual(self.slots_cmd(p, "release", "--slot", "1", "--force").returncode, 0)
+        self.assertEqual(self.slots_cmd(p, "reserve", "t2").returncode, 0)
+        slot1 = self.slots / "1"
+        hook = slot1 / ".codex/hooks.json"
+        doc = json.loads(hook.read_text(encoding="utf-8"))
+        doc["hooks"]["SessionStart"][0]["hooks"][0]["command"] = 'edited -c "x"'
+        hook.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
+        slots_mod = module("slots.slots")
+        with self.assertRaisesRegex(slots_mod.SlotError, "changed since echo wrote it"):
+            slots_mod.Slots(p.api("slots")).sync(1, "task/t2")
 
     def test_a_reserved_handler_may_write_the_slot(self):
         """slots:reserved runs outside the guard: a write under the slot's guard, bound to the reservation, passes."""

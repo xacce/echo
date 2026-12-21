@@ -16,7 +16,7 @@ from pathlib import Path
 from . import build, release, runtime, schema, sets, stores, trees, units
 from .errors import EchoError
 from .commands import STDIN_HOOKS
-from .host import active_runs, common_dir, git, remove_tree, owner_confirm
+from .host import active_runs, common_dir, git, python_launcher, remove_tree, owner_confirm
 
 RELEASES = "https://github.com/xacce/echo/releases/download"
 REPO = "https://github.com/xacce/echo"
@@ -353,7 +353,7 @@ class Installer:
                     f'if [ -x "$0.local" ]; then {feed}"$0.local" "$@" || exit $?; fi\n'
                     'root=$(git rev-parse --show-toplevel) || exit 0\n'
                     '[ -f "$root/_echo/client/echo.py" ] || exit 0\n'
-                    f'{feed}exec python "$root/_echo/client/echo.py" git-hook {hook} "$@"\n')
+                    f'{feed}exec {python_launcher()} "$root/_echo/client/echo.py" git-hook {hook} "$@"\n')
             p.write_bytes(stub.encode())
             p.chmod(0o755)
 
@@ -491,9 +491,10 @@ def write_shim(home: Path, core_hash: str) -> None:
           'sys.path.insert(0, str(HOME / "store" / "core" / CORE / "py"))\n'
           'from echo import install\nsys.exit(install.main(HOME, sys.argv[1:]))\n')
     stores.write_atomic(bin_ / "echo-install.py", py.encode())
-    stores.write_atomic(bin_ / "echo-install.cmd", b'@python -P "%~dp0echo-install.py" %*\r\n')
+    exe = python_launcher()
+    stores.write_atomic(bin_ / "echo-install.cmd", f'@{exe} -P "%~dp0echo-install.py" %*\r\n'.encode())
     sh = bin_ / "echo-install"
-    stores.write_atomic(sh, b'#!/bin/sh\nexec python -P "$(dirname "$0")/echo-install.py" "$@"\n')
+    stores.write_atomic(sh, f'#!/bin/sh\nexec {exe} -P "$(dirname "$0")/echo-install.py" "$@"\n'.encode())
     sh.chmod(0o755)
 
 

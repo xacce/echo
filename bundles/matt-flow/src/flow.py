@@ -229,6 +229,7 @@ import json
 import math
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -1065,10 +1066,30 @@ def fix() -> str:
 
 class Ran(NamedTuple):
     """A `tests run --report`: its exit code, its whole output and each selected test's entry in the run's report
-    ({result, started?, listed?, cached?}, by its full id; empty: the run wrote none, it broke)."""
+    ({result, started?, listed?, cached?, bound?}, by its full id; empty: the run wrote none, it broke)."""
     rc: int
     out: str
     report: dict[str, dict]
+
+
+class Bad(str):
+    """A bad test's result in an answer, carrying the own test_timeouts bound the run stopped it at (None: none)."""
+    bound: float | None = None
+
+    def __new__(cls, result: str, bound: float | None = None):
+        obj = super().__new__(cls, result)
+        obj.bound = bound
+        return obj
+
+
+def bad_result(result: str, entry: dict | None = None) -> str:
+    """A report entry's result as a bad map value, keeping its applied own bound for a timeout."""
+    bound = None
+    if entry and result == "timeout":
+        b = entry.get("bound")
+        if isinstance(b, (int, float)) and not isinstance(b, bool):
+            bound = float(b)
+    return Bad(result, bound) if bound is not None else result
 
 
 def reported(cwd: Path, *select: str, **kw) -> Ran:
@@ -1111,12 +1132,12 @@ def cut(entry: dict) -> bool:
 
 def bad_of(ran: Ran, marked: set[str]) -> dict[str, str]:
     """The tests of a run not as the tests unit expects them (passed or skipped; a test marked red: failed), each with
-    its result in words; the ones the budget cut are not here."""
+    its result in words (a timeout keeps its applied own bound); the ones the budget cut are not here."""
     bad = {}
     for t, e in ran.report.items():
         res = str(e.get("result"))
         if not cut(e) and not tests_engine.as_expected(res, t in marked):
-            bad[t] = f"{res}, though marked red" if t in marked and res in tests_engine.OK else res
+            bad[t] = f"{res}, though marked red" if t in marked and res in tests_engine.OK else bad_result(res, e)
     return bad
 
 
@@ -1128,7 +1149,7 @@ def at_start(entry: dict | None) -> str:
     res = str(entry.get("result"))
     if cut(entry) or (res == "missing" and entry.get("listed") is not False):
         return "incomplete"
-    return res
+    return bad_result(res, entry)
 
 
 FINE, BEFORE, UNCHECKED = "fine", "before", "unchecked"  # a test at the commit the work started from
@@ -1180,11 +1201,15 @@ def hang_bound() -> float:
         return 0.0
 
 
-def said(result: str) -> str:
-    """A test's result in the words of an answer: a timeout is named as one, at the tests unit's test_timeout (a test
-    stopped there says nothing of its code but that it did not end in time)."""
+def said(result: str, bound: float | None = None) -> str:
+    """A test's result in the words of an answer: a timeout is named as one, at its own test_timeouts bound when the
+    run applied one, else at the tests unit's test_timeout (a test stopped there says nothing of its code but that it
+    did not end in time)."""
     if result != "timeout":
         return result
+    own = bound if bound is not None else getattr(result, "bound", None)
+    if own is not None:
+        return f"timed out at its bound {own:g}s" if own else "timed out"
     bound = hang_bound()
     return f"timed out at test_timeout {bound:g}s" if bound else "timed out"
 
@@ -1479,6 +1504,32 @@ def task_red(task: dict, work: dict, cwd: Path, base: str, ran: Ran, marked: set
 
 
 FILLER_FAILED = "failed: "  # a line of the filler's section: the full id follows
+FILLER_TIMEOUT = "timeout: "  # a line for a test stopped at its own bound (the full id, optional bound suffix)
+
+
+def filler_bad(lines: list[str]) -> dict[str, str]:
+    """The filler's finished bad tests for `judge`: a failure, or a timeout stopped at its own bound (kept with its
+    bound in Bad). A budget kill has no line and stays out."""
+    bad = {}
+    for line in lines:
+        if line.startswith(FILLER_FAILED):
+            bad[line[len(FILLER_FAILED):]] = "failed"
+            continue
+        if not line.startswith(FILLER_TIMEOUT):
+            continue
+        rest = line[len(FILLER_TIMEOUT):]
+        tid = filler_test_id("timeout", rest)
+        bound = None
+        marker = " (its bound "
+        if rest.endswith(")") and (i := rest.rfind(marker)) > 0:
+            text = rest[i + len(marker):-1]
+            if text.endswith(" s"):
+                try:
+                    bound = float(text[:-2])
+                except ValueError:
+                    pass
+        bad[tid] = Bad("timeout", bound) if bound is not None else "timeout"
+    return bad
 
 
 def task_tests_plain(task: dict, work: dict, cwd: Path, base: str, window: float, skip: list[str]) -> str | Arc:
@@ -1497,10 +1548,9 @@ def task_tests_plain(task: dict, work: dict, cwd: Path, base: str, window: float
     skip = skipped(task, cwd, base)  # with what the work's run judged just now
     rc, out = suite(cwd, "--task", *skip, base=base, budget=max(window, 1.0), never=(), fill=True, whole=True)
     found = filler_found(out)
-    failed = {line[len(FILLER_FAILED):]: "failed" for line in (found[1] if found else [])
-              if line.startswith(FILLER_FAILED)}
-    if failed:
-        return judge(task, work, cwd, base, failed, out[-TAIL:], own_run=False, lead=FILLER_RED)
+    bad = filler_bad(found[1] if found else [])
+    if bad:
+        return judge(task, work, cwd, base, bad, out[-TAIL:], own_run=False, lead=FILLER_RED)
     return ""
 
 
@@ -1519,7 +1569,8 @@ def slow_again(cwd: Path, base: str, ran: Ran, bad: dict[str, str], clock: Clean
         if not again.rc:
             del left[test]
         else:
-            left[test] = str((again.report.get(test) or {}).get("result") or left[test])
+            entry = again.report.get(test) or {}
+            left[test] = bad_result(str(entry.get("result") or left[test]), entry)
     return Ran(ran.rc, out, ran.report), left
 
 
@@ -1675,6 +1726,9 @@ def to_arc(task: dict, work: dict, cwd: Path, arc: Arc) -> None:
     labels = [a for label in task["labels"] for a in ("--label", label)]
     data = {"work": work["id"], "tests_task": task["id"], "out": arc.out, "owners": arc.owners, "bad": arc.bad,
             "mine": arc.mine, "over": arc.over}
+    bounds = {t: r.bound for d in (arc.bad, arc.mine) for t, r in d.items() if getattr(r, "bound", None) is not None}
+    if bounds:
+        data["bounds"] = bounds
     explicit = ["--field", "explicit=true"] if (arc_unit() or {}).get("explicit") else []
     made = tasks("spawn", str(task["id"]), f"ARC: other tests of #{work['id']}", "--type", arc_type(), *labels,
                  "--field", f"chain={work['fields']['chain']}", "--field", "tests=" + json.dumps(arc.ids),
@@ -1703,9 +1757,16 @@ def arc_result(data: dict) -> str:
     check = check_of(old, work)
     cwd = Path(work["fields"]["slot"])
     owners = {t: int(o) for t, o in (given.get("owners") or {}).items()}
-    now, mine = given.get("bad") or {}, given.get("mine") or {}
+    work_bounds = given.get("bounds") or {}
+
+    def with_bounds(bad: dict, bounds: dict) -> dict:
+        return {t: Bad(r, bounds.get(t)) if r == "timeout" and isinstance(bounds.get(t), (int, float))
+                and not isinstance(bounds.get(t), bool) else r for t, r in bad.items()}
+    now = with_bounds(given.get("bad") or {}, work_bounds)
+    mine = with_bounds(given.get("mine") or {}, work_bounds)
     error = req.get("error")
-    res = {} if error else req.get("results") or {}
+    raw_res = {} if error else req.get("results") or {}
+    res = with_bounds(raw_res, req.get("bounds") or {})
     start = req["commit"]
     marked = marked_at(cwd, start)
     judged = {t: verdict(res.get(t), t in marked) for t in req["tests"]}
@@ -2089,13 +2150,31 @@ def filler_found(out: str) -> tuple[str, list[str]] | None:
     return commit, lines
 
 
+def filler_test_id(kind: str, rest: str) -> str:
+    """The full id of a filler line's `KIND: ID (...)` rest: strips only the line's own suffix, keeping spaces and
+    parentheses in the test id (as `py:case one (its bound 2 s)`)."""
+    suffix = {"order-dependent": " (failed in the shuffled order, passed alone)",
+              "flaky": " (failed with the others, passed alone; its runner ignores the order)"}.get(kind)
+    if suffix and rest.endswith(suffix):
+        return rest[:-len(suffix)]
+    if kind == "too-slow":
+        i = rest.rfind(" (")
+        if i > 0:
+            return rest[:i]
+    if kind == "timeout":
+        i = rest.rfind(" (its bound ")
+        if i > 0 and rest.endswith(")"):
+            return rest[:i]
+    return rest
+
+
 def filler_task(end: dict, commit: str, line: str) -> str:
     """A draft task for the filler's line `KIND: ID (...)` of a chain's hand-in (labelled with the chain: a label only,
     it is no dependency of the chain, nothing waits for it) or of a tests refresh (`end` has no chain). One task per
     test and kind: when one that is not gone (GONE: done, dropped, closed) has the title, this run's line and commit
     go into its section `seen again`. What was done, a line for the section `filler`."""
     kind, _, rest = line.partition(": ")
-    test = rest.split(" ", 1)[0]
+    test = filler_test_id(kind, rest)
     title = FILLER_TITLES.get(kind, "fix test {}").format(test)
     chain = end["fields"].get("chain")
     source = f"{chain}'s hand-in" if chain else "the tests refresh"
@@ -2109,7 +2188,7 @@ def filler_task(end: dict, commit: str, line: str) -> str:
             return f"{line}: task #{sid} is already there (this commit added to it)"
         body = (f"The filler of {source} (task #{end['id']}) ran test {test} at commit {commit}: {line}. Find "
                 "out whether the code or the test is wrong and fix that cause; never loosen or skip a test, never tag "
-                f"a speed. Run it: `{CLIENT} {tests_unit()} run --id {test}`.")
+                f"a speed. Run it: `{CLIENT} {tests_unit()} run --id {shlex.quote(test)}`.")
         # `tests`: as tests.py's "make test ID faster" drafts; `tasks list --label tests` lists every test to fix
         labels = (*(("--label", f"chain:{chain.split('/', 1)[1]}") if chain else ()), "--label", "tests")
         made = tasks("add", title, "--model-tag", TEST_MAINTENANCE_MODEL_TAG, *labels, "--body", body)

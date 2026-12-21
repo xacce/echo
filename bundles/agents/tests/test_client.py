@@ -330,28 +330,28 @@ class Calls(TestCase):
                               f"busy: a 1/1 (max_parallel); limit until {clock}"))
 
         # Both full: neither named reason is lost merely because it has no release time.
-        api = self.configure({"a": self.instance("a", .9), "b": self.instance("b", .8)})
+        api = self.configure({"c": self.instance("c", .9), "d": self.instance("d", .8)})
         first = client.call(self.config, api=api)
         with ExitStack() as leases:
-            for name in ("holder-a", "holder-b"):
+            for name in ("holder-c", "holder-d"):
                 channel, answer = self.decide_call(api, job, name)
                 self.assertEqual(answer["chosen"][0], name[-1])
                 leases.enter_context(channel.lease(answer["key"]))
             follow = client.call(dict(self.config, session=first["session"]), api=api)
             self.assertEqual((follow["outcome"], follow["free_at"], follow["why"]),
-                             ("no_candidate", None, "busy: a 1/1 (max_parallel); busy: b 1/1 (max_parallel)"))
+                             ("no_candidate", None, "busy: c 1/1 (max_parallel); busy: d 1/1 (max_parallel)"))
 
         # Two matching models on one full instance are one named reason, not two.
         models = {**self.models, "other": {"tags": {"high": 1}, "runs_on": {"demo": self.binding}}}
-        api = self.configure({"a": self.instance("a", 1)}, models)
+        api = self.configure({"m": self.instance("m", 1)}, models)
         with ExitStack() as leases:
             channel, answer = self.decide_call(api, job, "model-holder")
-            self.assertEqual(answer["chosen"][0], "a")
+            self.assertEqual(answer["chosen"][0], "m")
             leases.enter_context(channel.lease(answer["key"]))
             busy = client.call(self.config, api=api)
             self.assertEqual((busy["outcome"], busy["why"]),
-                             ("no_candidate", "busy: a 1/1 (max_parallel)"))
-        fact = {"name": "a", "reasons": ["limit"], "problem": None, "busy": None, "reserved_at": None}
+                             ("no_candidate", "busy: m 1/1 (max_parallel)"))
+        fact = {"name": "m", "reasons": ["limit"], "problem": None, "busy": None, "reserved_at": None}
         times = [datetime(2030, 1, 1, 14, 5, tzinfo=timezone.utc),
                  datetime(2030, 1, 1, 14, 5, tzinfo=timezone.utc),
                  datetime(2030, 1, 1, 15, 0, tzinfo=timezone.utc)]

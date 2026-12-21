@@ -19,7 +19,7 @@ import json
 import sqlite3
 from dataclasses import dataclass, field
 
-ENDS = ("done", "dropped", "draft", "closed")  # a task here holds nothing (but while its finish runs)
+ENDS = ("done", "dropped", "draft", "closed")  # a task here holds nothing (but while its finish runs or waits to)
 CLAIMED = "taken by the runner"  # the reason of the runner's claim: a move to work that is not a start yet
 CANDIDATES = ("open", "repeat", "work")  # statuses of a task the runner may start, repeat or continue
 
@@ -179,7 +179,7 @@ def spans(db, tids, statuses: dict, created: dict) -> dict[int, Span]:
             # repeat), not before the moves of that second
             seq = min((i + 0.5 for t, i in launches if t == r["started"]), default=0)
             events.append((r["started"], seq, "run", "{}"))
-            running = running or r["ended"] is None or r["finish"] == "running"
+            running = running or r["ended"] is None or r["finish"] in ("running", "pending")
         span, last, moved_once = Span(), None, False
         for time, seq, event, data in sorted(events, key=lambda e: (e[0], e[1])):
             moved = _moved(data) if event == "moved" else {}
@@ -236,7 +236,7 @@ def build(store) -> Exclusion:
     for tid, st, type_, made in db.execute("SELECT id, status, type, created FROM tasks"):
         status[tid], types[tid], created[tid] = st, type_, made
     # a session or a finish of it runs
-    busy = {r[0] for r in db.execute("SELECT DISTINCT task FROM runs WHERE ended IS NULL OR finish='running'")}
+    busy = {r[0] for r in db.execute("SELECT DISTINCT task FROM runs WHERE ended IS NULL OR finish IN ('running','pending')")}
     going = lambda t: status.get(t) not in ENDS or t in busy  # noqa: E731
     own: dict[int, set] = {}
     for tid, type_ in types.items():

@@ -203,14 +203,112 @@ if step == "finish":
         task = r.store.get(1)
         r.store.move(1, "work")
         rid = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=old)
-        r.runs.update_run(rid, finish="running")
         r.start_finish(task, rid, 0)
-        self.assertIn(rid, r.held_finishes)
+        self.assertIn(rid, r.pending_finishes)
+        self.assertEqual(r.runs.run(rid)["finish"], "pending")
         self.assertFalse(marker.exists())
         r.store.rebuild(1)
         r.watch_finishes()
-        self.assertNotIn(rid, r.held_finishes)
+        self.assertNotIn(rid, r.pending_finishes)
         self.assertIn(rid, r.finishing)
+        deadline = time.time() + 30
+        while r.finishing and time.time() < deadline:
+            r.watch_finishes()
+            time.sleep(0.05)
+        self.assertFalse(r.finishing)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
+
+    def test_a_dropped_task_cancels_its_pending_finish_and_recovery_closes_it(self):
+        marker = self.tmp / "finish-ran"
+        self.type_script("quick", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "quick")
+        self.tasks("release", "1")
+        r = self.runner(wait_seconds=0)
+        r.store.move(1, "work")
+        rid = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid, "ended", 0)
+        r.mark_pending(rid, 1, 0)
+        r.store.move(1, "dropped")
+        r.watch_finishes()
+        self.assertEqual(r.runs.run(rid)["finish"], "cancelled")
+        self.assertNotIn(rid, r.pending_finishes)
+        self.assertFalse(marker.exists())
+        # a pending finish left in the table for a dropped task is closed on recovery too
+        rid2 = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid2, "ended", 0, finish="pending")
+        recovered = self.runner(wait_seconds=0)
+        recovered.recover()
+        self.assertEqual(r.runs.run(rid2)["finish"], "cancelled")
+        self.assertNotIn(rid2, recovered.pending_finishes)
+        recovered.watch_finishes()
+        self.assertFalse(marker.exists())
+
+    def test_pending_finishes_take_free_places_one_by_one(self):
+        marks = self.tmp / "finish-marks"
+        self.type_script("quick", f"""import json, pathlib, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    folder = pathlib.Path({str(marks)!r})
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / str(data["task"]["id"])).write_text("ran", encoding="utf-8")
+""")
+        self.add("A", "--type", "quick")
+        self.add("B", "--type", "quick")
+        self.tasks("release", "1")
+        self.tasks("release", "2")
+        r = self.runner(threads=1, wait_seconds=0)
+        runs = {}
+        for tid in (1, 2):
+            rid = r.runs.add_run(tid, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+            r.runs.end_run(rid, "ended", 0)
+            r.mark_pending(rid, tid, 0)
+            runs[tid] = rid
+
+        class Busy:
+            def poll(self):
+                return None
+        r.finishing[999] = loop.Finishing(999, 99, 0, Busy(), io.StringIO(), self.tmp / "busy.log")
+        r.watch_finishes()
+        self.assertEqual(set(r.pending_finishes), set(runs.values()))
+        del r.finishing[999]
+        r.watch_finishes()
+        self.assertEqual(len(r.finishing), 1)
+        self.assertEqual(len(r.pending_finishes), 1)
+        deadline = time.time() + 30
+        while (r.finishing or r.pending_finishes) and time.time() < deadline:
+            r.watch_finishes()
+            time.sleep(0.05)
+        self.assertFalse(r.finishing)
+        self.assertFalse(r.pending_finishes)
+        self.assertEqual({p.name for p in marks.iterdir()}, {"1", "2"})
+
+    def test_a_suspended_chain_keeps_its_pending_finish_until_resume(self):
+        marker = self.tmp / "finish-ran"
+        self.type_script("quick", f"""import json, sys
+step, data = sys.argv[1], json.loads(sys.stdin.read())
+if step == "finish":
+    open({str(marker)!r}, "w", encoding="utf-8").write("ran")
+""")
+        self.add("A", "--type", "quick")
+        self.tasks("release", "1")
+        r = self.runner(wait_seconds=0)
+        rid = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))
+        r.runs.end_run(rid, "ended", 0)
+        r.mark_pending(rid, 1, 0)
+        r.store.suspend(1, True)
+        r.watch_finishes()
+        self.assertIn(rid, r.pending_finishes)
+        self.assertEqual(r.runs.run(rid)["finish"], "pending")
+        self.assertFalse(marker.exists())
+        self.assertEqual(r.runs.finishing(), [])
+        self.assertEqual(r.runs.in_flight(), [])
+        self.assertEqual(loop.status(r.store)["finishing"], [])
+        r.store.suspend(1, False)
+        r.watch_finishes()
         deadline = time.time() + 30
         while r.finishing and time.time() < deadline:
             r.watch_finishes()

@@ -63,7 +63,7 @@ def _snapshot(store: Store, ids: set[int]) -> dict | None:
     if provide is None:
         return None
     live = dict(provide({"ids": sorted(ids)}))
-    for key in ("runs", "waiting"):
+    for key in ("runs", "waiting", "pending_finishes"):
         live[key] = {int(k): v for k, v in (live.get(key) or {}).items()}
     return live
 
@@ -141,6 +141,13 @@ class _View:
     def runner_wait(self, tid: int) -> str:
         """The runner's last `waiting` reason for the task, when it is a current one (live.py keeps only those)."""
         return _text(self.live.get("waiting", {}).get(tid))
+
+    def pending_finish(self, tid: int) -> str | None:
+        """Why the task's finish waits to start ("" when no reason was said); None when it has no pending finish."""
+        pending = self.live.get("pending_finishes") or {}
+        if tid not in pending:
+            return None
+        return _text(pending[tid])
 
 
 def _task(unit: dict, ref) -> dict | None:
@@ -276,9 +283,16 @@ def _waiters(view: _View, unit: dict) -> list[tuple[dict, str]]:
     out = []
     for task in sorted(unit["tasks"], key=lambda t: t["id"]):
         tid = task["id"]
-        if task["status"] not in WAITING or tid in running or not view.deps_done(task):
+        if tid in running:
             continue
         if view.suspended_root(tid) is not None:  # suspended: the chain's state is the current fact, not an old wait
+            continue
+        pending = view.pending_finish(tid)
+        if pending is not None:
+            if task["status"] != "dropped":
+                out.append((task, pending or "waits for its finish"))
+            continue
+        if task["status"] not in WAITING or not view.deps_done(task):
             continue
         reason = view.exclusion_wait(tid) or view.runner_wait(tid)
         if reason:
@@ -308,6 +322,9 @@ def _why(view: _View, task: dict) -> str:
         return "the runner is not running"  # stopped: its old runs are not "runs that cannot be read"
     if view.live.get("runs_unavailable"):
         return "the runner runs, but its runs cannot be read: the runner and tasks units of the set do not match"
+    pending = view.pending_finish(task["id"])
+    if pending is not None:
+        return pending or "waits for its finish"
     key = view.exclusion_wait(task["id"])
     if key:
         return key
@@ -336,7 +353,7 @@ def _now(view: _View, tasks: list[dict], primary: dict | None, waiters: list[tup
         parts.append(f"#{task['id']} blocked: {_blocked_reason(view.store, task['id']) or 'blocked'}")
     parts += [f"#{task['id']} ждёт: {reason}" for task, reason in waiters]
     if primary is None:
-        return "done", ""
+        return "done", (" · ".join(parts) if waiters else "")
     if not parts:
         parts.append("ждёт: " + _why(view, primary))
     return view.steps.get(primary["type"], primary["type"]), " · ".join(parts)

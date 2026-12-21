@@ -178,7 +178,7 @@ class Runner:
         self.retries: dict[int, int] = {}  # task -> network errors in a row
         self.excluded: dict[int, str] = {}  # task -> why it waits for an exclusion key (said once in the log)
         self.unchecked: dict[int, str] = {}  # task -> why its branch pin was not checked (said once in the log)
-        self.held_finishes: dict[int, tuple[int, int | None]] = {}  # run -> (task, session's exit code)
+        self.pending_finishes: dict[int, tuple[int, int | None]] = {}  # run -> (task, exit code of its session)
         self.prepared: dict[int, dict] = {}  # never persist the environment a step supplied
         self.deadlines: dict[int, float] = {}  # broker free_at, or the next check if unknown
         self.last_prune = 0.0
@@ -300,8 +300,9 @@ class Runner:
         return True
 
     def busy_tasks(self) -> set[int]:
-        """Tasks with a session or a `finish` running."""
-        return {a.task for a in self.active.values()} | {f.task for f in self.finishing.values()}
+        """Tasks with a session, a pending or a running `finish`: none of them runs again or lets its dependents go."""
+        return ({a.task for a in self.active.values()} | {f.task for f in self.finishing.values()}
+                | {tid for tid, _ in self.pending_finishes.values()})
 
     def block(self, tid: int, reason: str) -> None:
         try:
@@ -703,8 +704,9 @@ class Runner:
         if "reply" in result:
             Path(log).with_suffix(".reply").write_text(result["reply"], encoding="utf-8")
         self.retries.pop(tid, None)
-        # Keep exclusion keys held from the session through the finish.
-        mark = {"finish": "running", "finish_started": now()} if self.step_of(task) else {}
+        # Keep exclusion keys held from the session through the finish; it starts pending and becomes running only
+        # when a place and its chain's set allow.
+        mark = {"finish": "pending", "finish_started": now()} if self.step_of(task) else {}
         self.runs.end_run(rid, "ended", code, **mark, **cols)
         self.start_finish(task, rid, code)
 
@@ -725,23 +727,48 @@ class Runner:
 
     # --- finish: in the background, the loop goes on ---
 
+    def mark_pending(self, rid: int, tid: int, code: int | None) -> None:
+        """Persist a finish that waits to start: not a process, but its task's finish is not concluded."""
+        self.pending_finishes[rid] = (tid, code)
+        run = self.runs.run(rid)
+        if run["finish"] != "pending":
+            self.runs.update_run(rid, finish="pending", finish_started=run["finish_started"] or now())
+
+    def cancel_pending_finish(self, rid: int, tid: int) -> None:
+        """Close a finish whose task was dropped: no process starts, and its keys are released."""
+        self.runs.update_run(rid, finish="cancelled")
+        self.pending_finishes.pop(rid, None)
+        self.waiting.pop(tid, None)
+        self.deadlines.pop(tid, None)
+
+    def has_pending_finish(self, tid: int) -> bool:
+        return any(t == tid for t, _ in self.pending_finishes.values())
+
     def start_finish(self, task: dict, rid: int, code: int | None) -> None:
+        tid = task["id"]
+        self.pending_finishes.pop(rid, None)
         ref = self.step_of(task)
         if not ref:
-            self.after_finish(task["id"], rid, code, 0, "")
+            self.waiting.pop(tid, None)
+            self.after_finish(tid, rid, code, 0, "")
+            return
+        if task["status"] == "dropped":
+            self.cancel_pending_finish(rid, tid)
+            return
+        if tid in self.store.suspended_tasks():
+            self.mark_pending(rid, tid, code)
             return
         held = self.chain_hold(task)
         if held:
-            self.held_finishes[rid] = (task["id"], code)
-            self.wait(task["id"], held)
+            self.mark_pending(rid, tid, code)
+            self.wait(tid, held)
             return
-        self.held_finishes.pop(rid, None)
-        self.waiting.pop(task["id"], None)
-        build = self.store.chain_build(task["id"])
+        self.waiting.pop(tid, None)
+        build = self.store.chain_build(tid)
         try:
             argv, env = self.api.command(*ref, ["finish"], build), self.api.env(build)
         except self.api.EchoError as e:
-            self.after_finish(task["id"], rid, code, 1, f"the chain's set cannot run: {e}")
+            self.after_finish(tid, rid, code, 1, f"the chain's set cannot run: {e}")
             return
         payload = self.logs / f"{rid}.finish.json"
         payload.write_text(json.dumps({"task": task, "run": self.runs.run(rid)}, ensure_ascii=False), encoding="utf-8")
@@ -751,19 +778,25 @@ class Runner:
         with open(payload, encoding="utf-8") as stdin:
             proc = subprocess.Popen(argv, stdin=stdin, stdout=out, stderr=subprocess.STDOUT, cwd=self.root, env=env,
                                     start_new_session=os.name != "nt")
-        self.finishing[rid] = Finishing(rid, task["id"], code, proc, out, log)
-        self.event("finishing", task["id"], rid)
+        self.finishing[rid] = Finishing(rid, tid, code, proc, out, log)
+        self.event("finishing", tid, rid)
 
-    def watch_finishes(self) -> None:
-        for rid, (tid, code) in list(self.held_finishes.items()):
-            if self.resting(tid):
-                continue
+    def admit_finishes(self) -> None:
+        """Start the pending finishes that may go now, each taking a place of its own. A dropped task closes its
+        pending finish, a suspended chain and a full runner keep waiting, and a chain behind its branch waits with
+        its reason."""
+        for rid, (tid, code) in list(self.pending_finishes.items()):
             task = self.store.get(tid)
             if task["status"] == "dropped":
-                del self.held_finishes[rid]
-                self.waiting.pop(tid, None)
+                self.cancel_pending_finish(rid, tid)
+                continue
+            if self.resting(tid) or tid in self.store.suspended_tasks():
+                continue
+            if self.cfg["threads"] - len(self.active) - len(self.finishing) <= 0:
                 continue
             self.start_finish(task, rid, code)
+
+    def watch_finishes(self) -> None:
         for f in list(self.finishing.values()):
             rc, why = f.proc.poll(), ""
             if rc is None:
@@ -772,6 +805,7 @@ class Runner:
                 client.stop(f.proc)
                 rc, why = f.proc.returncode or 1, f"the finish ran over {self.cfg['finish_minutes']} min and was stopped"
             self.end_finish(f, rc, why)
+        self.admit_finishes()
 
     def end_finish(self, f: Finishing, rc: int, why: str = "") -> None:
         f.out.close()
@@ -828,8 +862,10 @@ class Runner:
     # --- the loop ---
 
     def recover(self) -> None:
-        """The client supervisor stops with its parent. Recover recorded sessions and unfinished steps."""
+        """The client supervisor stops with its parent. Recover recorded sessions and unfinished steps: a finish
+        that was running with the old runner or waiting in the table comes back pending for admission."""
         finishing = self.runs.finishing()
+        pending = self.runs.pending_finishes()
         replayed = set()
         for r in self.runs.open_runs():
             result = read_client(Path(r["log"]).with_suffix(".client.jsonl")) if r["log"] else {}
@@ -839,14 +875,23 @@ class Runner:
             else:
                 self.runs.end_run(r["id"], "interrupted", None, "the runner stopped",
                                   **self.client_columns(r["task"], result))
-        for r in finishing:
-            self.event("recover-finish", r["task"], r["id"])
-            self.start_finish(self.store.get(r["task"]), r["id"], r["code"])
+        for r in [*finishing, *pending]:
+            rid, tid = r["id"], r["task"]
+            if rid in self.pending_finishes:
+                continue  # complete just queued it
+            task = self.store.get(tid)
+            if task["status"] == "dropped":
+                self.cancel_pending_finish(rid, tid)
+                continue
+            if self.runs.run(rid)["finish"] == "running":
+                self.runs.update_run(rid, finish="pending")
+            self.mark_pending(rid, tid, r["code"])
+            self.event("recover-finish", tid, rid)
         for t in self.store.find(statuses=["work"]):
             if t["id"] in replayed:
                 continue
             if t["handed_in"]:
-                if not any(r["task"] == t["id"] for r in finishing):
+                if not self.has_pending_finish(t["id"]):
                     run = self.runs.last_run(t["id"])
                     if self.runs.has_run(t["handed_in"]["run"]):
                         run = self.runs.run(t["handed_in"]["run"])

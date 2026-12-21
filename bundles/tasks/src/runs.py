@@ -5,7 +5,7 @@ exclusion read them as its own; the runner writes them through `Runs`, any reade
 read-only store reads, never writes).
 
 A run: task, backend (the instance name), model (the registry key), session (the echo ID), chat, log, cwd, pid, build (the set it ran on), started, ended, code, state
-(running, ended, failed, stuck, limited_wait, no_candidate, interrupted, cancelled, unfinished), note, finish (running, ok, failed),
+(running, ended, failed, stuck, limited_wait, no_candidate, interrupted, cancelled, unfinished), note, finish (pending, running, ok, failed, cancelled),
 finish_started, spend (JSON, what its agent spent), request (JSON, client filters and retry data)."""
 import json
 import os
@@ -172,11 +172,17 @@ class Runs:
         return [dict(r) for r in self.db.execute("SELECT * FROM runs WHERE ended IS NULL ORDER BY id")]
 
     def finishing(self) -> list[dict]:
-        """Runs whose session ended and whose type's `finish` has not."""
+        """Runs whose finish process is going."""
         return [dict(r) for r in self.db.execute("SELECT * FROM runs WHERE finish='running' ORDER BY id")]
 
+    def pending_finishes(self) -> list[dict]:
+        """Runs whose finish waits to start (the chain's set is behind its branch, it is suspended, or no place is
+        free): not an active process, but its task's finish is not concluded."""
+        return [dict(r) for r in self.db.execute("SELECT * FROM runs WHERE finish='pending' ORDER BY id")]
+
     def in_flight(self, tasks: list[int] | None = None) -> list[dict]:
-        """Every session and every `finish` going (of `tasks`, all when None), oldest first."""
+        """Every session and every running `finish` (of `tasks`, all when None), oldest first. A pending finish has no
+        process: it is not here."""
         out = []
         for part in self._slices(tasks):
             q, args = "SELECT * FROM runs WHERE (ended IS NULL OR finish='running')", ()

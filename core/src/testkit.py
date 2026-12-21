@@ -26,6 +26,7 @@ from . import units as units_
 
 CLIENT = Path(__file__).resolve().parent / "client.py"
 TEMP_PREFIX = "echo-test-"  # every testkit temporary root; sweep_temp_dirs removes only these
+LEGACY_TESTS_PREFIX = "echo-tests-"  # bundles/tests fixtures made before testkit.temp_root
 TEMP_MAX_AGE = 24 * 60 * 60  # a day: old enough that no run still owns it
 
 
@@ -37,8 +38,8 @@ def temp_root() -> Path:
 
 def sweep_temp_dirs(root: Path | None = None, max_age: float = TEMP_MAX_AGE) -> int:
     """Remove testkit's temporary roots older than `max_age` seconds from a previous run. Only directories named
-    with TEMP_PREFIX are touched: a fresh directory of a concurrent run and anything else are left alone.
-    Returns how many were removed."""
+    with TEMP_PREFIX, and legacy bundles/tests fixture directories with the old prefix and its clone layout, are
+    touched: a fresh directory of a concurrent run and anything else are left alone. Returns how many were removed."""
     base = Path(root) if root is not None else Path(tempfile.gettempdir())
     cutoff = time.time() - max_age
     removed = 0
@@ -48,7 +49,7 @@ def sweep_temp_dirs(root: Path | None = None, max_age: float = TEMP_MAX_AGE) -> 
     except OSError:
         return 0
     for entry in entries:
-        if not entry.name.startswith(TEMP_PREFIX):
+        if not entry.name.startswith((TEMP_PREFIX, LEGACY_TESTS_PREFIX)):
             continue
         try:
             if not entry.is_dir(follow_symlinks=False):
@@ -57,6 +58,10 @@ def sweep_temp_dirs(root: Path | None = None, max_age: float = TEMP_MAX_AGE) -> 
                 continue
         except OSError:
             continue
+        if entry.name.startswith(LEGACY_TESTS_PREFIX):
+            path = Path(entry.path)
+            if not ((path / "origin.git").is_dir() and (path / "project").is_dir()):
+                continue
         try:
             remove_tree(Path(entry.path))
         except OSError:

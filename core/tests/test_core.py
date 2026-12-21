@@ -190,7 +190,7 @@ def count(api, argv):
 '''
 
 
-class ProjectTests(TestCase, Tmp):
+class ProjectTests(Tmp):
     def greeter(self, **local):
         g = unit_dir(self.tmp / "units", GREETER, {"src/__init__.py": "", "src/cli.py": GREETER_CLI,
                                                    "src/lib.py": "", "notes/a.md": "note a"})

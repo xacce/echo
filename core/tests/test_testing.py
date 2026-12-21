@@ -158,6 +158,23 @@ class TempRootTests(TestCase):
         self.assertEqual(testkit.sweep_temp_dirs(base), 0)
         self.assertTrue(foreign.exists())
 
+    def test_sweep_removes_an_old_legacy_tests_fixture_with_the_clone_layout(self):
+        base = self.temp_root()
+        old, fresh, unrelated = (base / "echo-tests-old", base / "echo-tests-fresh",
+                                 base / "echo-tests-unrelated")
+        for d in (old, fresh):
+            (d / "origin.git").mkdir(parents=True)
+            (d / "project").mkdir()
+        unrelated.mkdir()
+        (unrelated / "notes.txt").write_text("x", encoding="utf-8")
+        old_time = self.old_time()
+        for d in (old, unrelated):
+            os.utime(d, (old_time, old_time))
+        self.assertEqual(testkit.sweep_temp_dirs(base), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue(unrelated.exists())
+
     def test_a_locked_file_does_not_fail_the_sweep(self):
         base = self.temp_root()
         locked, other = base / (testkit.TEMP_PREFIX + "locked"), base / (testkit.TEMP_PREFIX + "other")

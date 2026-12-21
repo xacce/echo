@@ -1,10 +1,10 @@
 {
  "echo:tests/test_machine_load.CloseTests.test_a_run_closes_it_when_psutil_is_importable": {
   "since": "d834f0c44dfde84375ae48dff5163de1b2d1d4dc",
-  "why": "failed at 41cb1a680b, before the change of #963 (ARC #987)"
+  "why": "failed at 41cb1a680b, before the change of #963 (ARC #987) and failed at 1440c9c6c7, before the change of #970 (ARC #994, since 70c3002db3989adc3e45306a853a30ae8dc7b561)"
  },
  "echo:tests/test_machine_load.CloseTests.test_a_run_without_psutil_keeps_the_problem_open": {
   "since": "c10a900a7e13aa99e2d8a7035c439e35b0fb7607",
-  "why": "failed at 41cb1a680b, before the change of #977 (ARC #990) and before the change of #963 (ARC #992, since 0125340fe38a3c16ab17965d18276c7b5603433a)"
+  "why": "failed at 41cb1a680b, before the change of #977 (ARC #990) and before the change of #963 (ARC #992, since 0125340fe38a3c16ab17965d18276c7b5603433a) and failed at 1440c9c6c7, before the change of #970 (ARC #986, since 84d8c90b9c413351665cc7076543f6b9a9153b95)"
  }
 }

@@ -25,6 +25,7 @@ transport = module("agents.transport")
 broker = module("agents.broker")
 registry = module("agents.registry")
 channel_module = module("agents.channel")
+supervision = module("agents.supervision")
 
 CUSTOM = """
 import json
@@ -1403,6 +1404,9 @@ if mode == "start" and name == "x":
             time.sleep(.025)
 if mode == "note" and config.get("ignore"):
     time.sleep(30)
+if mode == "note" and config.get("note_linger"):
+    Path(name + ".slow_probe").touch()
+    time.sleep(30)
 if mode == "resume" and config.get("slow_refusal"):
     time.sleep(1)
     sys.exit(1)
@@ -1533,6 +1537,273 @@ def export(inst, session):
         self.assertIn("old task", self.rows[-1][-1])
         self.assertIn("handoff note:\nnote", self.rows[-1][-1])
         self.assertNotIn("interrupted", self.rows[-1][-1])
+
+    def test_custom_adapter_final_event_is_stopped_within_isolation(self):
+        self.configure({"x": {}}, extra="""
+def final_event(inst, log):
+    return Path(log).read_text().strip().startswith("start")
+""")
+        self.p.write("worker.py", "import time\nprint('start', flush=True)\ntime.sleep(30)\n")
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke(timeout=8)
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+
+    def test_completed_note_resume_lingers_and_is_stopped_after_grace(self):
+        self.configure({"x": {"live": True, "note_linger": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return Path(log).read_text().strip().endswith("note")
+""", note_seconds=2)
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("private progress", self.rows[-1][-1])
+        events = [e["event"] for e in self.events]
+        self.assertIn("lingered_after_answer", events)
+        self.assertNotIn("note_timeout", events)
+
+    def test_note_deadline_earlier_than_grace_still_times_out(self):
+        self.configure({"x": {"live": True, "note_linger": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return Path(log).read_text().strip().endswith("note")
+""", note_seconds=1)
+        with mock.patch.object(supervision, "LINGER_SECONDS", 5):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        events = [e["event"] for e in self.events]
+        self.assertIn("note_timeout", events)
+        self.assertNotIn("lingered_after_answer", events)
+        note, = [e for e in self.events if e["event"] == "note_finished"]
+        self.assertFalse(note["written"])
+
+    def test_completed_live_notification_lingering_is_stopped_after_grace(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+
+
+def notify(inst, session, command):
+    with Path(inst["_call"]["log"]).open("a") as out:
+        out.write("answer\\n")
+""", note_seconds=2)
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
+        events = [e["event"] for e in self.events]
+        self.assertIn("lingered_after_answer", events)
+        self.assertNotIn("note_timeout", events)
+
+    def test_final_answer_during_reservation_releases_the_grant(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+""")
+        self.p.write("worker.py", """
+from pathlib import Path
+import time
+print("start", flush=True)
+while not Path("reserve_started").exists():
+    time.sleep(.01)
+print("answer", flush=True)
+Path("answer_written").touch()
+time.sleep(30)
+""")
+        original = client.Invocation.reserve
+        reserve_started, answered = self.p.root / "reserve_started", self.p.root / "answer_written"
+
+        def slow_reserve(invocation, source, key):
+            reserve_started.touch()
+            end = time.monotonic() + 5
+            while not answered.exists() and time.monotonic() < end:
+                time.sleep(.01)
+            return original(invocation, source, key)
+
+        with mock.patch.object(client.Invocation, "reserve", slow_reserve), \
+                mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        events = [e["event"] for e in self.events]
+        self.assertLess(events.index("reservation_released"), events.index("lingered_after_answer"))
+        self.assertNotIn("note_requested", events)
+        self.assertFalse(any(row[0] == "y" for row in self.rows))
+
+    def test_answer_timer_is_not_lost_to_a_probe_at_the_grace_boundary(self):
+        self.configure({"x": {}}, extra="""
+def final_event(inst, log):
+    marker = Path(inst["home"]).with_suffix(".final_calls")
+    calls = marker.read_text() if marker.exists() else ""
+    marker.write_text(calls + "x")
+    if calls:
+        time.sleep(.4)
+    return "answer" in Path(log).read_text()
+""", active_poll_seconds=1)
+        self.p.write("worker.py", """
+import time
+print("answer", flush=True)
+time.sleep(30)
+""")
+        with mock.patch.object(supervision, "LINGER_SECONDS", 1):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        self.assertEqual(len((self.p.root / "x.final_calls").read_text()), 2)
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+
+    def test_note_inspection_is_bounded_by_the_early_note_deadline(self):
+        self.configure({"x": {"live": True, "note_linger": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    marker = Path(inst["home"]).with_suffix(".slow_probe")
+    if marker.exists():
+        marker.unlink()
+        time.sleep(5)
+    return False
+""", note_seconds=2)
+        with mock.patch.object(supervision, "LINGER_SECONDS", 5):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        note_start = [e for e in self.events if e["event"] == "start" and e["instance"] == "x"][-1]
+        timeout = next(e for e in self.events if e["event"] == "note_timeout")
+        elapsed = (datetime.fromisoformat(timeout["at"]) - datetime.fromisoformat(note_start["at"])).total_seconds()
+        self.assertLess(elapsed, 3)
+        events = [e["event"] for e in self.events]
+        self.assertIn("note_timeout", events)
+        self.assertIn("observation_failed", events)
+        self.assertNotIn("lingered_after_answer", events)
+
+    def test_one_off_snapshot_error_does_not_stop_the_running_cli(self):
+        self.configure({"x": {}}, active_poll_seconds=1)
+        self.p.write("worker.py", """
+from pathlib import Path
+import time
+Path("raise_snapshot").touch()
+time.sleep(1.6)
+Path("tracked").write_text("finished")
+""")
+        original = client.Channel.snapshot
+
+        def flaky(channel):
+            marker = self.p.root / "raise_snapshot"
+            if marker.exists():
+                marker.unlink()
+                raise OSError("one-off")
+            return original(channel)
+
+        with mock.patch.object(client.Channel, "snapshot", flaky):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
+        self.assertEqual((self.p.root / "tracked").read_text(), "finished")
+        failures = [e for e in self.events if e["event"] == "observation_failed"]
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["reason"], "OSError")
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_custom_popen_start_new_session_group_is_stopped_after_leader_exit(self):
+        self.configure({"x": {}}, extra="""
+import subprocess, sys
+def start(inst, model, call):
+    with open(call["log"], "w") as out:
+        proc = subprocess.Popen([sys.executable, "orphan.py"], cwd=call["cwd"], stdout=out,
+                                start_new_session=True)
+    return proc, "orphan-id"
+
+
+def resume(inst, model, session, message):
+    return start(inst, model, inst["_call"])
+
+
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+""")
+        self.p.write("orphan.py", """
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+Path("child.pid").write_text(str(child.pid))
+time.sleep(.1)
+print("answer", flush=True)
+""")
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+        pid = int((self.p.root / "child.pid").read_text())
+        end = time.monotonic() + 3
+        while client.process.birth(pid) is not None and time.monotonic() < end:
+            time.sleep(.025)
+        self.assertIsNone(client.process.birth(pid))
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_failing_wrapper_with_lingering_child_keeps_failure_status(self):
+        self.configure({"x": {}}, extra="""
+import subprocess, sys
+def start(inst, model, call):
+    with open(call["log"], "w") as out:
+        proc = subprocess.Popen([sys.executable, "orphan.py"], cwd=call["cwd"], stdout=out,
+                                start_new_session=True)
+    return proc, "orphan-id"
+
+
+def resume(inst, model, session, message):
+    return start(inst, model, inst["_call"])
+
+
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+""")
+        self.p.write("orphan.py", """
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+Path("child.pid").write_text(str(child.pid))
+time.sleep(.1)
+print("answer", flush=True)
+sys.exit(1)
+""")
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["code"]), ("failed", 1))
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+        pid = int((self.p.root / "child.pid").read_text())
+        end = time.monotonic() + 3
+        while client.process.birth(pid) is not None and time.monotonic() < end:
+            time.sleep(.025)
+        self.assertIsNone(client.process.birth(pid))
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_dead_leader_tool_after_note_timeout_is_not_forced_before_it_finishes(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return False
+
+
+def safe_point(inst, session):
+    return not Path(inst["home"]).with_name("tool_writing").exists()
+""", note_seconds=1)
+        self.p.write("worker.py", """
+import json, subprocess, sys, time
+from pathlib import Path
+name, mode = sys.argv[1:]
+config = json.loads(Path(name + ".json").read_text())
+if mode == "note":
+    Path("tool_writing").touch()
+    subprocess.Popen([sys.executable, "tool.py"])
+    time.sleep(.1)
+    sys.exit(0)
+print(mode, flush=True)
+if mode == "start" and name == "x" and config.get("live"):
+    while not Path("stop").exists():
+        time.sleep(.025)
+""")
+        self.p.write("tool.py", """
+import time
+from pathlib import Path
+time.sleep(2)
+Path("tracked").write_text("tool finished")
+Path("tool_writing").unlink()
+""")
+        result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertEqual((self.p.root / "tracked").read_text(), "tool finished")
+        self.assertIn("note_timeout", [e["event"] for e in self.events])
 
     def test_slow_resume_refusal_then_failed_clean_start_preserves_source_for_z(self):
         self.configure({"x": {"live": True}, "y": {"slow_refusal": True, "start_failure": True}, "z": {}})
@@ -3410,7 +3681,7 @@ def session_binding(inst):
 
 
 FAKE = r"""
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 
 kind, *args = sys.argv[1:]
@@ -3431,6 +3702,15 @@ def check_session(initial_flag, resume_flag):
 
 def emit(**event):
     print(json.dumps(event), flush=True)
+
+
+def after_answer():
+    if orphan := os.environ.get("FAKE_CLI_ORPHAN"):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        Path(orphan).write_text(str(child.pid))
+        return
+    if delay := os.environ.get("FAKE_CLI_LINGER"):
+        time.sleep(float(delay))
 
 if args[0] == "auth":
     if kind == "claude":
@@ -3484,13 +3764,21 @@ elif os.environ.get("FAKE_CLI_ERROR"):
     print(os.environ["FAKE_CLI_ERROR"])
     sys.exit(1)
 elif os.environ.get("FAKE_CLI_EVENT"):
-    print(os.environ["FAKE_CLI_EVENT"])
+    print(os.environ["FAKE_CLI_EVENT"], flush=True)
+    after_answer()
 elif kind == "claude":
     check_session("--session-id", "--resume")
-    assert args[args.index("--tools") + 1] == "" and "stream-json" in args
+    if "--tools" in args:
+        assert args[args.index("--tools") + 1] == ""
+    else:
+        assert "--dangerously-skip-permissions" in args
+    assert "stream-json" in args
+    denied = args[args.index("--disallowedTools") + 1:]
+    assert denied == ["ScheduleWakeup", "CronCreate", "CronDelete", "Monitor", "RemoteTrigger"], denied
     emit(type="rate_limit_event", rate_limit_info={"status": "allowed", "utilization": .4,
                                                  "resetsAt": int(time.time()) + 1800})
     emit(type="result", result=sys.stdin.read().strip())
+    after_answer()
 elif kind == "codex":
     assert "--json" in args and "native" in args
     tools = "--dangerously-bypass-approvals-and-sandbox" in args
@@ -3506,6 +3794,7 @@ elif kind == "codex":
     emit(type="thread.started", thread_id="server-thread")
     emit(type="item.completed", item={"type": "agent_message", "text": sys.stdin.read().strip()})
     emit(type="turn.completed")
+    after_answer()
 else:
     check_session("--session", "--session")
     assert "--standalone" in args and args[args.index("-m") + 1] in ("native#high", "test/native#high", "go/native#high")
@@ -3517,6 +3806,7 @@ else:
         print(agent or "-", file=out)
     emit(type="text", part={"text": Path(args[args.index("-f") + 1]).read_text()})
     emit(type="step_finish", part={"reason": "stop"})
+    after_answer()
 """
 
 
@@ -3732,6 +4022,69 @@ class FakeCLI(TestCase):
                 imported = target.import_(dest, exported)
                 self.assertTrue(target.safe_point(dest, imported))
                 self.assertIn("second", Path(target.export(dest, imported)).read_text())
+
+    def test_claude_disallows_tools_that_defer_work(self):
+        api = self.account("claude")
+        for tools in (False, True):
+            with self.subTest(tools=tools):
+                (self.p.root / "claude.session").unlink(missing_ok=True)
+                result = client.call(dict(self.job, tools=tools), api=api)
+                self.assertEqual(result["outcome"], "done", result)
+                self.assertEqual(result.get("reply"), "private prompt")
+
+    def test_every_cli_is_stopped_after_its_answer_lingers(self):
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            for kind in ("claude", "codex", "opencode"):
+                with self.subTest(kind=kind):
+                    api = self.account(kind)
+                    started = time.monotonic()
+                    result = client.call(dict(self.job, env={"FAKE_CLI_LINGER": "30"}), api=api)
+                    self.assertLess(time.monotonic() - started, 8)
+                    self.assertEqual((result["outcome"], result["code"]), ("done", 0), result)
+                    self.assertEqual(self.answer(result), "private prompt")
+                    events = client.Machine(api).journal(None, None, 1)
+                    self.assertEqual([e["instance"] for e in events
+                                      if e["event"] == "lingered_after_answer"], [kind])
+
+    def test_cli_that_exits_after_its_final_event_is_not_stopped(self):
+        with mock.patch.object(supervision, "LINGER_SECONDS", 2):
+            for kind in ("claude", "codex", "opencode"):
+                with self.subTest(kind=kind):
+                    api = self.account(kind)
+                    result = client.call(dict(self.job, env={"FAKE_CLI_LINGER": ".7"}), api=api)
+                    self.assertEqual((result["outcome"], self.answer(result)), ("done", "private prompt"))
+                    events = client.Machine(api).journal(None, None, 1)
+                    self.assertNotIn("lingered_after_answer", [e["event"] for e in events])
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_exited_wrapper_lingering_child_is_stopped_after_grace(self):
+        api = self.account("claude")
+        pidfile = self.p.root / "orphan.pid"
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            started = time.monotonic()
+            result = client.call(dict(self.job, env={"FAKE_CLI_ORPHAN": str(pidfile)}), api=api)
+            self.assertLess(time.monotonic() - started, 8)
+        self.assertEqual((result["outcome"], result["code"], result["reply"]),
+                         ("done", 0, "private prompt"), result)
+        pid = int(pidfile.read_text())
+        end = time.monotonic() + 3
+        while client.process.birth(pid) is not None and time.monotonic() < end:
+            time.sleep(.025)
+        self.assertIsNone(client.process.birth(pid))
+        events = client.Machine(api).journal(None, None, 1)
+        self.assertIn("lingered_after_answer", [e["event"] for e in events])
+
+    def test_final_error_event_that_lingers_still_classifies_as_failed(self):
+        api = self.account("claude")
+        event = json.dumps({"type": "result", "is_error": True, "result": "invalid argument"})
+        plain = client.call(dict(self.job, env={"FAKE_CLI_EVENT": event}), api=api)
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            lingering = client.call(dict(self.job, env={"FAKE_CLI_EVENT": event, "FAKE_CLI_LINGER": "30"}),
+                                    api=api)
+        self.assertEqual((lingering["outcome"], lingering["code"]), (plain["outcome"], plain["code"]))
+        self.assertEqual((lingering["outcome"], lingering["code"]), ("failed", 1))
+        events = client.Machine(api).journal(None, None, 1)
+        self.assertIn("lingered_after_answer", [e["event"] for e in events])
 
     def test_claude_requires_explicit_login_but_email_is_optional(self):
         api = self.account("claude")

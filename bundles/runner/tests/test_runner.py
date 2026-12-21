@@ -561,8 +561,8 @@ if step == "finish":
         r.mark_pending(rid1, 1, 0)
         reason = (f"chain #1 runs on release:0.0.0 but its branch needs tests api 5 (has 4): "
                   f"python _echo/client/echo.py tasks chain 1 build")
-        r.runs.event("waiting", 1, why=reason)
         r.runs.event("noise", 1)
+        r.runs.event("waiting", 1, why=reason)
         prepare_wait = "no free slot: all 9 are taken"
         r.runs.event("waiting", 3, why=prepare_wait)
         rid2 = r.runs.add_run(2, cwd=str(self.p.root), request="{}", build=str(self.p.set_path))

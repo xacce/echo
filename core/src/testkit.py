@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -24,6 +25,79 @@ from .host import remove_tree
 from . import units as units_
 
 CLIENT = Path(__file__).resolve().parent / "client.py"
+TEMP_PREFIX = "echo-test-"  # every testkit temporary root; sweep_temp_dirs removes only these
+LEGACY_TESTS_PREFIX = "echo-tests-"  # bundles/tests fixtures made before testkit.temp_root
+TEMP_MAX_AGE = 24 * 60 * 60  # a day: old enough that no run still owns it
+
+
+def temp_root() -> Path:
+    """A new temporary directory for a test fixture. Its name marks it as testkit's, so an old one left by a
+    killed run is removed by sweep_temp_dirs; remove it with remove_tree when the test ends."""
+    return Path(tempfile.mkdtemp(prefix=TEMP_PREFIX))
+
+
+def cleanup_temp_root(path: Path) -> None:
+    """Remove a fixture's temporary root at teardown. A file another process still holds is left for a later
+    sweep_temp_dirs instead of failing the test."""
+    try:
+        remove_tree(path)
+    except OSError:
+        pass
+
+
+def _rename_legacy_root(path: Path) -> Path:
+    """Move a verified stale legacy fixture root under testkit's prefix before deleting it, so a partial deletion
+    stays recognizable to the next sweep."""
+    for n in range(10):
+        target = path.with_name(f"{TEMP_PREFIX}legacy-{os.getpid()}-{time.time_ns()}-{n}")
+        if target.exists():
+            continue
+        try:
+            os.rename(path, target)
+        except FileExistsError:
+            continue
+        return target
+    raise OSError(f"no free name to claim legacy root {path}")
+
+
+def sweep_temp_dirs(root: Path | None = None, max_age: float = TEMP_MAX_AGE) -> int:
+    """Remove testkit's temporary roots older than `max_age` seconds from a previous run. Only directories named
+    with TEMP_PREFIX, and legacy bundles/tests fixture directories with the old prefix and its clone layout, are
+    touched: a fresh directory of a concurrent run and anything else are left alone. Returns how many were removed."""
+    base = Path(root) if root is not None else Path(tempfile.gettempdir())
+    cutoff = time.time() - max_age
+    removed = 0
+    try:
+        with os.scandir(base) as it:
+            entries = list(it)
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith((TEMP_PREFIX, LEGACY_TESTS_PREFIX)):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            stat = entry.stat(follow_symlinks=False)
+            if stat.st_mtime >= cutoff:
+                continue
+            path = Path(entry.path)
+            if entry.name.startswith(LEGACY_TESTS_PREFIX):
+                if not ((path / "origin.git").is_dir() and (path / "project").is_dir()):
+                    continue
+                path = _rename_legacy_root(path)
+        except OSError:
+            continue
+        try:
+            remove_tree(path)
+        except OSError:
+            try:
+                os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # keep a partial deletion retryable
+            except OSError:
+                pass
+            continue
+        removed += 1
+    return removed
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -50,7 +124,7 @@ class Project:
         directories built into the project's store and added to its set (fixture units); `local`: the project's
         unit.json beyond its name; `files`: more files of the project, committed with it; `under`: (a set, the store
         layout of its artifacts) in place of the set under test (`echo release` checks its artifacts so)."""
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-test-"))
+        self.tmp = temp_root()
         self.home = self.tmp / "home"
         self.root = self.tmp / "project"
         doc, builds = under or under_test()
@@ -139,7 +213,7 @@ class Project:
     def close(self) -> None:
         for rt in self._runtimes:
             rt.close()
-        remove_tree(self.tmp)
+        cleanup_temp_root(self.tmp)
 
 
 # A stand-in agent (a unit command): `stand_in` puts the script
@@ -255,6 +329,12 @@ def _stub(name: str, entry: dict, builds: Path):
 
 
 class TestCase(unittest.TestCase):
+    def temp_root(self) -> Path:
+        """A temporary root for this test, removed with remove_tree when it ends."""
+        d = temp_root()
+        self.addCleanup(cleanup_temp_root, d)
+        return d
+
     def project(self, **kw) -> Project:
         p = Project(**kw)
         self.addCleanup(p.close)

@@ -1829,7 +1829,7 @@ def final_event(inst, log):
 def notify(inst, session, command):
     with Path(inst["_call"]["log"]).open("a") as out:
         out.write("answer\\n")
-""", note_seconds=2)
+""", note_seconds=10)
         with mock.patch.object(supervision, "LINGER_SECONDS", .2):
             result = self.invoke(timeout=None)
         self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))

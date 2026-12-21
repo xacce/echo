@@ -3,7 +3,6 @@ import io
 import os
 import subprocess
 import sys
-import tempfile
 import time
 import types
 import unittest
@@ -11,7 +10,7 @@ from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
-from echo.testkit import module
+from echo.testkit import cleanup_temp_root, module, temp_root
 from fixture import scripts_api
 
 
@@ -473,9 +472,8 @@ class BudgetRunTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        cls.addClassCleanup(tmp.cleanup)
-        cls.folder = Path(tmp.name)
+        cls.folder = temp_root()
+        cls.addClassCleanup(cleanup_temp_root, cls.folder)
         adapters = cls.folder
         (adapters / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
         (adapters / "spawner.py").write_text(SPAWNER, encoding="utf-8")

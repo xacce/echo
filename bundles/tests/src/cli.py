@@ -157,8 +157,6 @@ def run(args, argv: list[str]) -> int:
         return e.cmd_merged(args.branch, args.into, args.conflicts, args.no_decay)
     if args.cmd == "adapter":
         return e.cmd_adapter_check(args.name)
-    if args.cmd == "owners" and not args.action:
-        return e.cmd_owners(args.task, args.chain, args.areas, args.json)
     if args.cmd == "perma" and args.action == "clear":
         return e.cmd_perma(None, args.action, args.ids, None, False)
     if args.cmd == "red":
@@ -176,7 +174,9 @@ def run(args, argv: list[str]) -> int:
             return e.cmd_owners_bind(tests, args.task, args.chain, args.ids)
         if args.action == "record":
             return e.cmd_owners_record(tests, args.task, args.chain, args.areas)
-        return e.cmd_owners_base(tests)
+        if args.action == "base":
+            return e.cmd_owners_base(tests)
+        return e.cmd_owners(tests, args.task, args.chain, args.areas, args.json)
     c = e.chosen(args.cmd, args.tag, args.nots, args.task, args.ids, args.unmeasured,
                  allow_missing=args.allow_missing, no_marked=args.no_marked)
     if args.cmd == "list":

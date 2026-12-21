@@ -4,10 +4,8 @@ seconds)."""
 import copy
 import json
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
 import types
 from pathlib import Path
 
@@ -159,8 +157,7 @@ class TestsProject:
 
     def setUp(self):
         super().setUp()
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-tests-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmp = self.temp_root()
         self.origin = self.tmp / "origin.git"
         repo = self.tmp / "project"
         subprocess.run(["git", "clone", "-q", "--bare", str(self.template.root), str(self.origin)], check=True)

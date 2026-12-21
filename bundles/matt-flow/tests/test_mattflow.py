@@ -663,8 +663,7 @@ class MarksOffTests(TestCase):
     def setUp(self):
         self.flow = load_flow()
         self.flow.tests_info = lambda: {**TESTS, "marks": "_echo/data/tests/marks"}
-        self.repo = Path(tempfile.mkdtemp(prefix="echo-marks-"))
-        self.addCleanup(testkit.remove_tree, self.repo)
+        self.repo = self.temp_root()
         git(self.repo, "init", "-q")
         for k, v in (("user.email", "test@echo"), ("user.name", "echo test")):
             git(self.repo, "config", k, v)
@@ -1389,9 +1388,7 @@ class BringChainTests(TestCase):
     """The chain's branch merged into a work's branch before its tests, in a real folder."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(tmp.cleanup)
-        self.repo = repo = Path(tmp.name).resolve()
+        self.repo = repo = self.temp_root().resolve()
         git(repo, "init", "-q", "-b", "chain/x")
         for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
             git(repo, "config", k, v)
@@ -2011,9 +2008,7 @@ class MergeDevGitTests(TestCase):
     and the agent's merge is checked before anything is pushed."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(tmp.cleanup)
-        self.repo = repo = Path(tmp.name).resolve()
+        self.repo = repo = self.temp_root().resolve()
         git(repo, "init", "-q", "-b", "main")
         for k, v in (("user.email", "t@t"), ("user.name", "t"), ("core.autocrlf", "false")):
             git(repo, "config", k, v)
@@ -2302,9 +2297,7 @@ class FlowFixture:
     def setUp(self):
         self.flow = f = load_flow()
         self.calls, self.runs, self.tested, self.triggered, self.gits = [], [], [], [], []
-        slot = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # a folder that exists: its slot is released
-        self.addCleanup(slot.cleanup)
-        self.slot = slot.name
+        self.slot = str(self.temp_root())  # a folder that exists: its slot is released
         self.task = {"id": 8, "type": "merge-dev", "status": "done", "deps": [7], "sections": [],
                      "fields": {"slot": self.slot, "chain": "chain/login", "before": "aaa", "merge_head": "aaa"}}
         self.end = {"id": 7, "type": "chain-end", "fields": {"pr": "https://x/pr/1"}}
@@ -3647,9 +3640,7 @@ class ReleaseTests(TestCase):
     def setUp(self):
         self.flow = f = load_flow()
         self.calls, self.runs, self.versions, self.staged, self.answers, self.other = [], [], [], [], [], []
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve() / "repo"
+        self.root = self.temp_root().resolve() / "repo"
         self.slot = str(self.root.parent / "repo.slots" / "1")
         self.task = {"id": 5, "type": "release", "status": "done", "deps": [], "sections": [],
                      "fields": {"slot": self.slot, "model_tag": "high"}}
@@ -3935,6 +3926,8 @@ class ReleaseTests(TestCase):
         self.assertIn(("slot_for", "release5", "release/5", "develop"), self.calls)  # its own branch from dev
         self.assertEqual(out["cwd"], self.slot)
         self.assertIn("bump patch", out["input"])
+        self.assertIn("the release notes or changelog", out["input"])
+        self.assertNotIn("migrations", out["input"])
         self.assertIn(("field", "5", "start", '"h1"'), self.calls)
         self.assertIn(("field", "5", "test_count", "3"), self.calls)
         self.assertNotIn("list", [c[0] for c in self.calls])
@@ -3973,10 +3966,9 @@ class ReleaseGitTests(TestCase):
     holds the release's branch release/5 made from dev; without origin dev is the local branch."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(tmp.cleanup)
-        self.main = main = Path(tmp.name).resolve() / "main"
-        self.slot = Path(tmp.name).resolve() / "slot"
+        tmp = self.temp_root().resolve()
+        self.main = main = tmp / "main"
+        self.slot = tmp / "slot"
         main.mkdir()
         git(main, "init", "-q", "-b", "main")
         with open(main / ".git/config", "a", encoding="utf-8") as cfg:  # as three `git config` calls, no processes

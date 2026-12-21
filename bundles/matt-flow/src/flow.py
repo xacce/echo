@@ -3116,7 +3116,7 @@ def release_input(task: dict, cwd: Path, dev: str, staging: str, conflicts: list
                  "conflicts in:\n" + "\n".join(f"- {f}" for f in conflicts) + "\n" + RESOLVE +
                  "Then conclude the merge with a commit.\n")
     return text + (
-        f"Read what came into {dev} since the last version (`git log` from the last `v*` tag, the migrations or "
+        f"Read what came into {dev} since the last version (`git log` from the last `v*` tag, the release notes or "
         f"changelog the project keeps). Build the project, run its checks and `{CLIENT} {tests_unit()} "
         "lint`; fix what is broken and commit. When the project's versioning (versions' setting `scheme`) "
         f"is semver without a bump script, choose the bump from what came in: `{run} field {tid} bump patch` (or "

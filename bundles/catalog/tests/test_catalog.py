@@ -1,13 +1,12 @@
 """catalog: areas, tags and knowledge of every unit; index, prompt, search, writes of the project's own knowledge,
 hints and requests, stats, catalog skills, the checks."""
 import json
-import tempfile
 from pathlib import Path
 
-from echo.host import remove_tree
 from echo.testkit import TestCase, module
 
 search = module("catalog.search")
+common = module("agents.adapters.common")
 Cat = module("catalog.catalog").Catalog
 
 CMD = "python _echo/client/echo.py catalog"
@@ -24,9 +23,7 @@ def area(desc: str) -> str:
 
 class Catalog(TestCase):
     def tmpdir(self) -> Path:
-        d = Path(tempfile.mkdtemp(prefix="echo-catalog-"))
-        self.addCleanup(remove_tree, d)
-        return d
+        return self.temp_root()
 
     def kb(self, **files) -> Path:
         d = self.tmpdir() / "kb"
@@ -89,6 +86,85 @@ class Reading(Catalog):
         p = self.proj()
         r = p.run("agents", "session", input='{"source": "startup"}', env=HUMAN)
         self.assertIn("# echo: project knowledge", r.stdout, r.stderr)
+
+    def test_the_agent_index_comes_from_the_worktree_it_runs_in(self):
+        p = self.proj(files={"_echo/local/areas/main.json": area("Main checkout area."),
+                             "_echo/local/areas/gone.json": area("Area removed in a slot.")})
+        slot = p.tmp / "slot"
+        p.git("worktree", "add", "-q", "-b", "slot", str(slot))
+        (slot / "_echo/local/areas/gone.json").unlink()
+        (slot / "_echo/local/areas/slot.json").write_text(area("Slot area."), encoding="utf-8")
+        p.git("-C", str(slot), "add", "-A")
+        p.git("-C", str(slot), "commit", "-q", "-m", "slot area")
+        api = p.api("agents")
+        session = module("agents.session")
+        main = session.context(api, p.root)
+        self.assertIn("- `main`: Main checkout area.", main)
+        self.assertIn("- `gone`: Area removed in a slot.", main)
+        self.assertNotIn("- `slot`:", main)
+        in_slot = session.context(api, slot)
+        self.assertIn("- `slot`: Slot area.", in_slot)
+        self.assertIn("- `main`: Main checkout area.", in_slot)
+        self.assertNotIn("- `gone`:", in_slot)
+        self.assertNotIn("Area removed in a slot.", in_slot)
+
+    def test_a_fresh_task_prompt_from_a_subdirectory_uses_that_worktrees_index(self):
+        p = self.proj(files={"_echo/local/areas/main.json": area("Main checkout area.")})
+        slot = p.tmp / "slot"
+        p.git("worktree", "add", "-q", "-b", "slot", str(slot))
+        (slot / "_echo/local/areas/main.json").unlink()
+        (slot / "_echo/local/areas/slot.json").write_text(area("Slot area."), encoding="utf-8")
+        p.git("-C", str(slot), "add", "-A")
+        p.git("-C", str(slot), "commit", "-q", "-m", "slot area")
+        (p.root / "sub").mkdir()
+        (slot / "sub").mkdir()
+        prompt = p.tmp / "prompt.md"
+        prompt.write_text("PROMPT", encoding="utf-8")
+        api = p.api("agents")
+        for cwd, want, absent in ((p.root / "sub", "Main checkout area.", "Slot area."),
+                                  (slot / "sub", "Slot area.", "Main checkout area.")):
+            with self.subTest(cwd=cwd):
+                inst = {"_api": api}
+                call = {"job": "task", "cwd": str(cwd), "prompt_file": str(prompt)}
+                text = common.prompt(inst, call, None, include_context=True)
+                self.assertNotIn("_warning", inst)
+                self.assertIn(want, text)
+                self.assertNotIn(absent, text)
+
+    def test_a_fresh_task_prompt_from_another_clone_uses_the_apis_project_context(self):
+        p = self.project(units=["catalog", "problems"],
+                         local={"requires": {"catalog": ">=1", "problems": ">=1"}},
+                         files={"_echo/local/areas/main.json": area("Main checkout area.")})
+        other = p.tmp / "other"
+        (other / "sub").mkdir(parents=True)
+        p.git("-C", str(other), "init", "-q")
+        prompt = p.tmp / "prompt.md"
+        prompt.write_text("PROMPT", encoding="utf-8")
+        api = p.api("agents")
+        inst = {"_api": api}
+        call = {"job": "task", "cwd": str(other / "sub"), "prompt_file": str(prompt)}
+        text = common.prompt(inst, call, None, include_context=True)
+        self.assertNotIn("_warning", inst)
+        self.assertIn("- `main`: Main checkout area.", text)
+        self.assertIn("echo itself failed", text)
+        self.assertIn("PROMPT", text)
+
+    def test_the_agent_index_without_a_root_in_the_payload_uses_the_apis_project(self):
+        p = self.proj(files={"_echo/local/areas/main.json": area("Main checkout area.")})
+        slot = p.tmp / "slot"
+        p.git("worktree", "add", "-q", "-b", "slot", str(slot))
+        (slot / "_echo/local/areas/slot.json").write_text(area("Slot area."), encoding="utf-8")
+        api = p.api("catalog")
+        index = module("catalog.index")
+        self.assertEqual(index.context(api, {}), index.text(api, True))
+        self.assertIn("- `main`: Main checkout area.", index.context(api, {}))
+        self.assertNotIn("- `slot`:", index.context(api, {}))
+
+    def test_the_agent_index_is_empty_when_the_worktree_has_no_areas_or_tags(self):
+        p = self.project(units=["catalog"], local={"requires": {"catalog": ">=1"}})
+        slot = p.tmp / "slot"
+        p.git("worktree", "add", "-q", "-b", "slot", str(slot))
+        self.assertEqual(module("agents.session").context(p.api("agents"), slot), "")
 
     def test_search_by_name_and_text_and_keys(self):
         p = self.proj()

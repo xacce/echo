@@ -37,10 +37,13 @@
                             call is bounded (list 15s, the test the very-slow limit plus a minute) and its whole
                             tree killed at the bound
   owners [--task N] [--chain C] [--area A] [--json]
-                            each test's owner from the catalog (nothing is listed or run): the task that added it,
-                            its chain and areas, or `base` (it was there before the catalog); the filters together
+                            each test's owner from the catalog (nothing is run; the adapters are listed only to know
+                            which ids still exist): the task that added it, its chain and areas, or `base` (it was
+                            there before the catalog); an id no adapter lists any more is marked `(no longer listed)`
+                            (`listed: false` in --json); the filters together
   owners base               every listed test in no catalog file goes into base.json (once, on the dev branch, when
-                            the catalog ships; again only for tests that came in without an owner)
+                            the catalog ships; again only for tests that came in without an owner); base.json ids the
+                            adapters no longer list leave it (an adapter error drops nothing)
   owners record --task N [--chain C] [--area A ...] [--base REF]
                             the tests listed now that are in no catalog file and in a file the branch changed
                             since its base (--base, else the dev branch) are the task's: added to its file,
@@ -161,8 +164,11 @@ Actuality: a number 0..1 per test and branch, kept in the journal (actuality.jso
 test (passed, failed or too-slow) sets it to 1 on the current branch; a test killed by the budget, skipped or missing,
 a run that is not recorded (uncommitted changes) and a detached HEAD (no branch) change nothing. A test the file does
 not hold is at 0. Like the runs it is local to the clone: another clone, a colleague's or CI's, has its own. `merged
-BRANCH --into B` (called by whoever merged: a squash merge leaves no ancestry to read): each test that ran on BRANCH
-since its last merge is at the higher of the two on B; when B is the dev branch every other test then loses 0.1, 0.2
+BRANCH --into B` (called by whoever merged): git ancestry says which commits of BRANCH are in B (matt-flow merges with
+--merge, a merge commit), but which tests ran on BRANCH, their results and the per-branch actuality come only from this
+clone's journal, so the merge is handed in from there (a squash merge has no ancestry to read, but needs the same
+hand-in); each test that ran on BRANCH since its last merge is at the higher of the two on B; when B is the dev branch
+every other test then loses 0.1, 0.2
 with --conflicts, floor 0 (--no-decay: nothing is lost, for BRANCH that merged no code, such as a refresh run on its
 own branch). Merges into other branches never decay; they hand BRANCH's runs on to B (a task's runs count for its
 chain), but a merge out of the dev or staging branch (bringing a branch up to date) hands none on. Then BRANCH's
@@ -194,8 +200,13 @@ NAME, "command": C}, C a command of the contributing unit (tests-python, tests-d
 local unit). A name is one adapter's: two contributions of one name are an error naming both. Test ids are NAME:ID.
 echo calls `<unit> C ...` on its set, in the folder (the worktree or a borrowed slot) it names:
   C list FOLDER             stdout: JSON [{"id": ID, "file": REPO_PATH, "tags": [TAG, ...], "group": G}, ...]
+                            or {"tests": [...], "incomplete": WHY}: a listing that could not discover every test
+                            says so (an item may carry `"incomplete": true|WHY`, e.g. a module that failed to import
+                            stays a runnable failing test); the object form needs WHY (true or a nonblank string);
+                            owners/base/record refuse to mark or drop ids on an incomplete listing
                             id: unique in the adapter; file: the test's file from FOLDER, forward slashes
-                            ("tests/test_x.py"); group: optional, a name of the group inside the adapter
+                            ("tests/test_x.py"); group: optional, a name of the group inside the adapter;
+                            stdout is strict UTF-8 (invalid bytes are bad list output, never replaced)
   C run FOLDER IDS REPORT   IDS: a file, one ID per line, in the order to run them (as far as the framework can
                             order tests: the filler's order is shuffled). Writes REPORT: JSON {ID: {"result":
                             "passed" | "failed" | "skipped", "seconds": N}}. A test missing from the report did not
@@ -207,6 +218,9 @@ echo calls `<unit> C ...` on its set, in the folder (the worktree or a borrowed 
                             Optional per test: "load": machine_load.between() over the test itself, in its
                             process; null: the adapter could not measure it (psutil missing). Without a load
                             the test's limit is not scaled.
+                            Env: ECHO_TEST_TIMEOUT (test_timeout, seconds); ECHO_TEST_SLOTS: the slots this run
+                            borrowed when it split the tests over this folder and them (0: this folder alone),
+                            so the adapter shares the machine's cores among the parts.
 An adapter with no test yet is fine (`list` prints `[]`). `adapter NAME` bounds both calls: list 15s, the one test
 the very-slow limit plus a minute; the whole process tree is killed at the bound (an adapter that starts a build
 holds the pipes, so the kill comes first and the reading after) and the timeout is the problem it names.
@@ -219,8 +233,12 @@ a file the branch changed since its base (--base, else the dev branch) are new a
 echo commits there; it travels with the branch into dev like any change. Any other id in no catalog file (a record
 that failed, a branch from before the catalog) is not this task's: it stays unowned, named in the output (`owners:
 unowned ...`), until `owners base` takes it. A renamed test is a new id. Nothing is read from test code: an adapter
-only lists an id and its file. Without base.json `record` refuses (every test would be new): `owners base` on the dev
-branch first. --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the
+only lists an id and its file. `owners` reads the adapters' list to mark catalog ids they no longer list `(no longer
+listed)` (`listed: false` in --json); invalid adapter output and a failing adapter fail the command, and an incomplete
+listing (an adapter says some tests could not be discovered) is refused: no id is known to be gone. `owners base` also
+drops base.json's ids no longer listed when discovery is complete; `owners record` and `owners` refuse too, while
+`owners bind` still adds the explicit listed ids it is given. Without base.json `record` refuses (every test would be
+new): `owners base` on the dev branch first. --task: the tests of each catalog file (not base.json) that changed between the branch's fork from the
 dev branch and HEAD (its chain's tasks: on a task's branch off its chain's branch, its own file and those merged into
 the chain's branch before it), plus the new tests `record` would take now. Areas are recorded only; no selection
 reads them. Without base.json every test is unrecorded, so only that new-test rule decides: --task is then the tests
@@ -475,25 +493,119 @@ def adapters() -> list[Adapter]:
     return [found[k] for k in sorted(found)]
 
 
+class Discovered(list):
+    """The tests discovery lists, and the reasons an adapter's listing was incomplete (a module that failed to
+    import): a list, so callers that only run tests keep working; owner marking and pruning refuse on it."""
+
+    def __init__(self, tests=(), incomplete=()):
+        super().__init__(tests)
+        self.incomplete = list(incomplete)
+
+
+def inspect_list(text: str, check_files: bool = False) -> tuple[list[dict], list[str], list[str]]:
+    """Parse and validate an adapter's `list` stdout: (its test objects, the reasons the listing is incomplete, what
+    breaks the contract). The JSON is a list of tests (a complete listing), or {"tests": [TEST, ...], "incomplete":
+    WHY} (incomplete: WHY true or a nonblank string, required for that form); a TEST has a nonblank string id and file,
+    tags a list of strings and group a string; an id names one test. A test marked `incomplete` (true or WHY) says
+    some tests could not be discovered; the test itself stays runnable (a module that failed to import). check_files:
+    the files must exist in the repo (the adapter checker; discover only uses the rows)."""
+    try:
+        printed = json.loads(text)
+    except ValueError as e:
+        return [], [], [f"stdout is not JSON: {e}"]
+    reasons: list[str] = []
+    problems: list[str] = []
+    if isinstance(printed, dict):
+        if not isinstance(printed.get("tests"), list):
+            return [], [], ["JSON object with no tests list"]
+        raw = printed["tests"]
+        reason = printed.get("incomplete")
+        if not (reason is True or (isinstance(reason, str) and reason.strip())):
+            problems.append('JSON object without an incomplete reason: {"tests": [...], "incomplete": true|WHY}')
+        else:
+            reasons.append("listing incomplete" if reason is True else reason.strip())
+    elif isinstance(printed, list):
+        raw = printed
+    else:
+        return [], [], [f"JSON is {type(printed).__name__}, not a list of tests"]
+    items = [it for it in raw if isinstance(it, dict)]
+    if len(items) != len(raw):
+        problems.append(f"{len(raw) - len(items)} item(s) are not objects")
+    ids: list[str] = []
+    for i, it in enumerate(raw):
+        if not isinstance(it, dict):
+            continue
+        tid = it.get("id")
+        if not isinstance(tid, str) or not tid.strip():
+            problems.append(f"item {i} has no id")
+            continue
+        ids.append(tid)
+        f = it.get("file")
+        if not isinstance(f, str) or not f.strip():
+            problems.append(f"{tid}: no file (the test's file from the repo root)")
+        elif Path(f).is_absolute() or f.startswith("/") or "\\" in f or Path(f).as_posix() != f:
+            problems.append(f"{tid}: file {f!r} is not repo-relative with forward slashes (e.g. 'tests/test_x.py')")
+        elif check_files and not (ROOT / f).exists():
+            problems.append(f"{tid}: no such file: {f}")
+        if "tags" in it and not (isinstance(it["tags"], list) and all(isinstance(t, str) for t in it["tags"])):
+            problems.append(f"{tid}: tags must be a list of strings")
+        if "group" in it and not isinstance(it["group"], str):
+            problems.append(f"{tid}: group must be a string")
+        inc = it.get("incomplete")
+        if inc is not None and inc is not False:
+            if not (inc is True or (isinstance(inc, str) and inc.strip())):
+                problems.append(f"{tid}: incomplete is not true or a nonempty string")
+            else:
+                reasons.append(f"{tid}: {'incomplete' if inc is True else inc.strip()}")
+    for dup in sorted({i for i in ids if ids.count(i) > 1}):
+        problems.append(f"id {dup} is listed {ids.count(dup)} times; an id names one test")
+    return items, reasons, problems
+
+
+def parse_list(a: Adapter, text: str) -> tuple[list[dict], list[str]]:
+    """An adapter's `list` stdout validated for discovery: (the test objects, the reasons the listing is incomplete);
+    invalid output is an error before anything is marked or written."""
+    items, reasons, problems = inspect_list(text)
+    if problems:
+        raise TestsError(f"adapter {a.name} ({a.cid}): bad list output: {problems[0]}")
+    return items, reasons
+
+
 def discover() -> list[Test]:
-    tests = []
+    tests = Discovered()
+    reasons: list[str] = []
     for a in adapters():
-        r = subprocess.run(a.argv("list", ROOT), cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", env=API.env())
+        r = subprocess.run(a.argv("list", ROOT), cwd=ROOT, capture_output=True, env=API.env())
         if r.returncode != 0:
-            raise TestsError(f"adapter {a.name} ({a.cid}): list failed: {(r.stderr or r.stdout).strip()}")
-        try:
-            items = json.loads(r.stdout)
-            tests += [Test(f"{a.name}:{t['id']}", a.name, t["file"], frozenset(t.get("tags", [])),
-                           group=str(t.get("group") or "")) for t in items]
-        except (ValueError, KeyError, TypeError) as e:
-            raise TestsError(f"adapter {a.name} ({a.cid}): bad list output: {e}")
+            detail = (r.stderr or r.stdout)
+            if isinstance(detail, bytes):
+                detail = detail.decode("utf-8", errors="replace")
+            raise TestsError(f"adapter {a.name} ({a.cid}): list failed: {detail.strip()}")
+        out = r.stdout
+        if isinstance(out, bytes):
+            try:
+                out = out.decode("utf-8")
+            except UnicodeDecodeError as e:
+                raise TestsError(f"adapter {a.name} ({a.cid}): bad list output: stdout is not UTF-8: {e}")
+        items, why = parse_list(a, out)
+        reasons += [f"adapter {a.name}: {w}" for w in why]
+        tests += [Test(f"{a.name}:{t['id']}", a.name, t["file"], frozenset(t.get("tags", [])),
+                       group=str(t.get("group") or "")) for t in items]
     sizes: dict[str, int] = {}
     for t in tests:
         sizes[t.group_id] = sizes.get(t.group_id, 0) + 1
     for t in tests:
         t.group_size = sizes[t.group_id]
+    tests.incomplete = reasons
     return tests
+
+
+def require_complete_discovery(tests: list[Test]) -> None:
+    """Owner commands act on the listed ids: an incomplete listing (a module that failed to import) cannot tell a
+    missing test from one not discovered, so refuse before marking or dropping any id."""
+    incomplete = getattr(tests, "incomplete", [])
+    if incomplete:
+        raise TestsError("incomplete test discovery; no id is known to be gone: " + "; ".join(incomplete))
 
 
 def journal():
@@ -1092,16 +1204,18 @@ class Run:
             self.procs.add(p)
             return p
 
-    def call(self, folder: Path, adapter: str, tests: list[Test]) -> tuple[dict[str, dict], dict[str, dict]]:
+    def call(self, folder: Path, adapter: str, tests: list[Test],
+             slots: int = 0) -> tuple[dict[str, dict], dict[str, dict]]:
         """The adapter of `folder` on the tests: (the tests' results, the groups' times by group id). Over the budget:
-        killed, the tests it did not report time out."""
+        killed, the tests it did not report time out. slots: the borrowed slots the run is split over (0: solo), so
+        the adapter sizes its processes to its share of the cores."""
         got, started, hung = {}, False, False
         if not self.over.is_set():
             with tempfile.TemporaryDirectory() as d:
                 ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
                 ids.write_text("".join(t.local_id + "\n" for t in tests), encoding="utf-8")
                 extra = {} if os.name == "nt" else {"start_new_session": True}
-                env = {**API.env(), TIMEOUT_ENV: f"{self.timeout:g}"}
+                env = {**API.env(), TIMEOUT_ENV: f"{self.timeout:g}", SLOTS_ENV: str(slots)}
                 p = self.start(KNOWN[adapter].argv("run", folder, ids, report), folder, env=env, **extra)
                 if p is not None:
                     started = True
@@ -1275,6 +1389,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
     want = cap if clean and total > PARALLEL_FROM else 0
     # a part is worth a slot only while the longest group leaves room for it
     extra = borrow(min(want, len(groups) - 1, math.ceil(total / longest) - 1 if longest else 0))
+    slots = len(extra)
     results: dict[str, dict] = {}
     walls: dict[str, dict] = {}
     lock = threading.Lock()
@@ -1289,7 +1404,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
 
         def part(folder: Path, tests: list[Test]) -> None:
             for adapter, group in batches(tests):
-                took(run.call(folder, adapter, group))
+                took(run.call(folder, adapter, group, slots=slots))
         threads = [threading.Thread(target=part, args=(f, p))
                    for f, p in zip([ROOT, *extra], split(shared, 1 + len(extra), cost))]
         for th in threads:
@@ -1603,6 +1718,7 @@ def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
 
 AUTO = "auto"  # run --budget auto: sized by the tests the run takes
 TIMEOUT_ENV = "ECHO_TEST_TIMEOUT"  # the adapter's env: setting test_timeout, one test's hard bound in seconds (0: none)
+SLOTS_ENV = "ECHO_TEST_SLOTS"  # the adapter's env: the borrowed slots a split run shares the cores over (0: solo)
 RUN_MARGIN = 60.0  # seconds an auto budget has beyond the tests' bounds and preparation: adapters' start, discovery
 
 
@@ -1879,43 +1995,16 @@ def cmd_adapter_check(name: str) -> int:
     a = found[0]
     problems: list[str] = []
     items: list[dict] = []
+    reasons: list[str] = []
     listed = bounded(a.argv("list", ROOT), LIST_TIMEOUT)
     if listed is None:
         problems.append(f"list: no answer in {LIST_TIMEOUT:g}s (a list that waits on stdin, on a lock or on a build?)")
     elif listed[0] != 0:
         problems.append(f"list: exit {listed[0]}: {(listed[2] or listed[1]).strip()}")
     else:
-        try:
-            printed = json.loads(listed[1])
-        except ValueError as e:
-            problems.append(f"list: stdout is not JSON: {e}")
-            printed = None
-        if printed is not None and not isinstance(printed, list):
-            problems.append(f"list: JSON is {type(printed).__name__}, not a list of tests")
-        items = [it for it in printed if isinstance(it, dict)] if isinstance(printed, list) else []
-        if isinstance(printed, list) and len(items) != len(printed):
-            problems.append(f"list: {len(printed) - len(items)} item(s) are not objects")
-    ids: list[str] = []
-    for i, it in enumerate(items):
-        tid = it.get("id")
-        if not isinstance(tid, str) or not tid.strip():
-            problems.append(f"list: item {i} has no id")
-            continue
-        ids.append(tid)
-        f = it.get("file")
-        if not isinstance(f, str) or not f.strip():
-            problems.append(f"list: {tid}: no file (the test's file from the repo root)")
-        elif Path(f).is_absolute() or f.startswith("/") or "\\" in f or Path(f).as_posix() != f:
-            problems.append(f"list: {tid}: file {f!r} is not repo-relative with forward slashes (e.g. "
-                            "'tests/test_x.py')")
-        elif not (ROOT / f).exists():
-            problems.append(f"list: {tid}: no such file: {f}")
-        if "tags" in it and not (isinstance(it["tags"], list) and all(isinstance(t, str) for t in it["tags"])):
-            problems.append(f"list: {tid}: tags must be a list of strings")
-        if "group" in it and not isinstance(it["group"], str):
-            problems.append(f"list: {tid}: group must be a string")
-    for dup in sorted({i for i in ids if ids.count(i) > 1}):
-        problems.append(f"list: id {dup} is listed {ids.count(dup)} times; an id names one test")
+        items, reasons, found = inspect_list(listed[1], check_files=True)
+        problems += [f"list: {p}" for p in found]
+    ids = [it["id"] for it in items if isinstance(it.get("id"), str) and it["id"].strip()]
     ran = ""
     if items and ids:
         problems += check_run(a, ids[0])
@@ -1924,7 +2013,8 @@ def cmd_adapter_check(name: str) -> int:
         for p in problems:
             print(f"adapter {name} ({a.cid}): {p}", file=sys.stderr)
         return 1
-    print(f"adapter {name} ({a.cid}): list {len(ids)} test(s){ran}: the contract holds")
+    incomplete = f", incomplete: {'; '.join(reasons)}" if reasons else ""
+    print(f"adapter {name} ({a.cid}): list {len(ids)} test(s){incomplete}{ran}: the contract holds")
     return 0
 
 
@@ -2245,8 +2335,11 @@ def cmd_owners_bind(tests: list[Test], task: int, chain: str | None, ids: list[s
     return 0
 
 
-def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: bool) -> int:
-    """Each test's owner as the catalog holds it; a filter (all of them together) leaves base.json's tests out."""
+def cmd_owners(tests: list[Test], task: int | None, chain: str | None, areas: list[str], as_json: bool) -> int:
+    """Each test's owner as the catalog holds it, marked when adapters no longer list the id; a filter (all of them
+    together) leaves base.json's tests out."""
+    require_complete_discovery(tests)
+    listed = {t.id for t in tests}
     rows = []
     for name, rec in catalog().items():
         mine = name != BASE
@@ -2257,35 +2350,45 @@ def cmd_owners(task: int | None, chain: str | None, areas: list[str], as_json: b
         if areas and not (mine and all(a in (rec.get("areas") or []) for a in areas)):
             continue
         rows += [{"id": tid, "task": rec.get("task") if mine else None, "chain": rec.get("chain") if mine else None,
-                  "areas": list(rec.get("areas") or []) if mine else []} for tid in rec["tests"]]
+                  "areas": list(rec.get("areas") or []) if mine else [], "listed": tid in listed}
+                 for tid in rec["tests"]]
     rows.sort(key=lambda r: (r["id"], r["task"] or 0))
     if as_json:
-        print(json.dumps(rows))
+        print(json.dumps([{k: v for k, v in r.items() if k != "listed" or not v} for r in rows]))
         return 0
     if not (owners_dir() / f"{BASE}.json").exists():
         print(f"no owner catalog in {rel(owners_dir())}/ yet: `{CMD} owners base` starts it", file=sys.stderr)
     for r in rows:
         print(f"{r['id']}  " + (f"#{r['task']}  {r['chain'] or '-'}  {', '.join(r['areas']) or '-'}"
-                                if r["task"] is not None else "base"))
+                                if r["task"] is not None else "base")
+              + ("" if r["listed"] else "  (no longer listed)"))
     print(f"{len(rows)} test{'s' * (len(rows) != 1)}")
     return 0
 
 
 def cmd_owners_base(tests: list[Test]) -> int:
-    """Every listed test in no catalog file into base.json: no owner. Not committed: run on the dev branch, by hand."""
+    """Every listed test in no catalog file into base.json: no owner; base.json ids no adapter lists any more leave it.
+    Not committed: run on the dev branch, by hand."""
+    require_complete_discovery(tests)
     cat = catalog()
-    new = {t.id for t in tests} - owned(cat)
-    if not new:
+    listed = {t.id for t in tests}
+    new = listed - owned(cat)
+    base = cat.get(BASE, {}).get("tests", [])
+    gone = set(base) - listed
+    if not new and not gone:
         print("owners: every listed test is in the catalog already")
         return 0
-    path = write_owners(BASE, {**cat.get(BASE, {}), "tests": sorted(set(cat.get(BASE, {}).get("tests", [])) | new)})
-    print(f"owners: {len(new)} test(s) into {rel(path)} (no owner); commit it")
+    path = write_owners(BASE, {**cat.get(BASE, {}), "tests": sorted((set(base) - gone) | new)})
+    what = ([f"{len(new)} test(s) into {rel(path)} (no owner)"] if new else [])
+    what += [f"{len(gone)} test(s) no longer listed out of {rel(path)}"] if gone else []
+    print(f"owners: {'; '.join(what)}; commit it")
     return 0
 
 
 def cmd_owners_record(tests: list[Test], task: int, chain: str | None, areas: list[str]) -> int:
     """The listed tests in no catalog file whose file the branch changed since its base are the task's: into its file,
     committed on the current branch. Any other id in no catalog file is not the task's: it stays unowned, named."""
+    require_complete_discovery(tests)
     cat = catalog()
     if BASE not in cat:
         raise TestsError(f"no {rel(owners_dir())}/{BASE}.json: every test would be new; run `{CMD} owners base` on "

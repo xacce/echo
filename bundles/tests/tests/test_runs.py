@@ -149,7 +149,7 @@ class RunTests(TestsProject, TestCase):
         results = {test.id: run.judge(test, {"result": "passed", "seconds": 0.1, "load": None})}
         out = io.StringIO()
         with mock.patch.multiple(tests_script, execute=lambda *a, **k: (results, {}),
-                                 settle=lambda *a, **k: []), \
+                                 settle=lambda *a, **k: [], marked_red=lambda: {}), \
                 mock.patch.object(tests_script, "record") as record, contextlib.redirect_stdout(out):
             rc = tests_script.run_selected([test], types.SimpleNamespace(by_test={}), run, ["wip.txt"],
                                            verdict=False)

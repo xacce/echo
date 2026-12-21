@@ -95,10 +95,17 @@ selecting tests holds only with it on. Off, a speed is a statistic: measured fro
 never a verdict. No too-slow (a passed test passes whatever its time), no selection by speed (a speed in --tag, --not
 or ECHO_TESTS_NOT is left out, unmeasured tests are never hidden), no draft "make test ID faster", no moved speeds in
 `check`, no load accounting (`load_cap` counts as 1), no group costs after a run; the filler picks from every test
-(very-slow and unmeasured too) and `--budget auto` bounds each test by `test_timeout`.
+(very-slow and unmeasured too) and `--budget auto` bounds each test by its own bound when setting `test_timeouts`
+gives it one, else by `test_timeout`.
 Hang bound (setting `test_timeout`, seconds, default 300; 0: none): the adapter gets it as ECHO_TEST_TIMEOUT and stops
 a test that runs longer, reporting it `timeout`; echo kills an adapter call that outlives test_timeout x its tests plus
 a minute, and its unreported tests are `timeout`. Such a timeout is a red result like failed, recorded in the journal.
+Setting `test_timeouts` gives chosen tests their own bound: {test id or fnmatch glob of ids: seconds} (0: no bound for
+those); a test matching none keeps `test_timeout`; when several match, the most specific wins (an exact id over a glob;
+among globs the longest pattern). The adapter still gets one bound per call, so echo sends tests with the same bound
+together, in a call whose ECHO_TEST_TIMEOUT is that bound and whose kill is that bound x its tests plus a minute, and
+splits tests of other bounds into calls of their own. `tests list` shows a test's own bound (`bound` in --json); a test
+stopped at its own bound is reported `timeout (its bound N s)`.
 
 Tags are the test framework's categories. Speed is measured, never tagged: fast, medium, slow, very-slow, each a
 limit on one test's time: fast 1.5s, medium 5s, slow 15s, very-slow 150s (setting `limits` changes them). A test's
@@ -220,7 +227,8 @@ echo calls `<unit> C ...` on its set, in the folder (the worktree or a borrowed 
                             Optional per test: "load": machine_load.between() over the test itself, in its
                             process; null: the adapter could not measure it (psutil missing). Without a load
                             the test's limit is not scaled.
-                            Env: ECHO_TEST_TIMEOUT (test_timeout, seconds); ECHO_TEST_SLOTS: the slots this run
+                            Env: ECHO_TEST_TIMEOUT (the bound of the tests in this call: their test_timeouts bound,
+                            else test_timeout, seconds); ECHO_TEST_SLOTS: the slots this run
                             borrowed when it split the tests over this folder and them (0: this folder alone),
                             so the adapter shares the machine's cores among the parts.
 An adapter with no test yet is fine (`list` prints `[]`). `adapter NAME` bounds both calls: list 15s, the one test
@@ -442,8 +450,8 @@ def measure(records: list[dict], limits: dict[str, float]) -> Speed:
 
 
 def settings() -> dict:
-    """The unit's settings: limits, load_cap, parallel, ignore, test_deep_performance, test_timeout (unit.json gives
-    the defaults)."""
+    """The unit's settings: limits, load_cap, parallel, ignore, test_deep_performance, test_timeout, test_timeouts
+    (unit.json gives the defaults)."""
     return API.settings
 
 
@@ -456,6 +464,26 @@ def deep() -> bool:
 def hard_timeout() -> float:
     """Setting `test_timeout`: the seconds one test may take before it is stopped as `timeout` (0: no bound)."""
     return float(settings().get("test_timeout", 300) or 0)
+
+
+def match_timeout(test_id: str, timeouts: dict[str, float]) -> float | None:
+    """The bound `test_id` matches in setting `test_timeouts`: an exact id over a glob, among globs the longest
+    pattern; None when no pattern matches (0 is a bound: no bound)."""
+    if test_id in timeouts:
+        return float(timeouts[test_id])
+    patterns = [p for p in timeouts if fnmatch.fnmatchcase(test_id, p)]
+    return float(timeouts[max(patterns, key=len)]) if patterns else None
+
+
+def own_timeout(test_id: str, timeouts: dict[str, float] | None = None) -> float | None:
+    """The test's own bound from setting `test_timeouts` (None: no pattern matches); `timeouts` given avoids reading
+    the settings (and lets calls without an API fall back to none)."""
+    if timeouts is None:
+        try:
+            timeouts = settings().get("test_timeouts") or {}
+        except AttributeError:  # engine.Run called alone in a unit test: no project settings
+            return None
+    return match_timeout(test_id, timeouts)
 
 
 def rel(p: Path) -> str:
@@ -1156,13 +1184,15 @@ class Run:
 
     def __init__(self, budget: float | None, limits: dict[str, float], cap: float = machine_load.CAP,
                  clock: "machine_load.Budget | None" = None, tick: float = machine_load.TICK,
-                 parallel: int | None = None, deep: bool = True, timeout: float = 0.0):
+                 parallel: int | None = None, deep: bool = True, timeout: float = 0.0,
+                 timeouts: dict[str, float] | None = None):
         self.budget = budget
         self.limits = limits
         self.cap = cap
         self.parallel = parallel
         self.deep = deep  # setting test_deep_performance: False, a passed test is never too-slow
-        self.timeout = timeout  # setting test_timeout: one test's hard bound (0: none)
+        self.timeout = timeout  # setting test_timeout: one test's hard bound when it has none of its own (0: none)
+        self.timeouts = None if timeouts is None else {str(k): float(v) for k, v in timeouts.items()}
         self.over = threading.Event()
         self.unordered: set[str] = set()  # adapters whose report did not say the order of the ids was kept
         self.clock = None if budget is None else clock or machine_load.Budget(budget, cap)
@@ -1201,6 +1231,15 @@ class Run:
         """The clean seconds the budget has left (None: no budget)."""
         return None if self.clock is None else self.clock.left()
 
+    def own_bound(self, test_id: str) -> float | None:
+        """The test's own bound from setting `test_timeouts` (None: no pattern matches; 0: no bound)."""
+        return own_timeout(test_id, self.timeouts)
+
+    def bound(self, t: Test) -> float:
+        """The test's hang bound: its own from setting `test_timeouts` when one matches, else `test_timeout`."""
+        own = self.own_bound(t.id)
+        return self.timeout if own is None else own
+
     def start(self, args: list[str], folder: Path, **extra) -> subprocess.Popen | None:
         """An adapter started; None when the budget is spent."""
         with self.lock:
@@ -1216,17 +1255,18 @@ class Run:
         killed, the tests it did not report time out. slots: the borrowed slots the run is split over (0: solo), so
         the adapter sizes its processes to its share of the cores."""
         got, started, hung = {}, False, False
+        bound = self.bound(tests[0]) if tests else self.timeout  # every test of one call has the same bound
         if not self.over.is_set():
             with tempfile.TemporaryDirectory() as d:
                 ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
                 ids.write_text("".join(t.local_id + "\n" for t in tests), encoding="utf-8")
                 extra = {} if os.name == "nt" else {"start_new_session": True}
-                env = {**API.env(), TIMEOUT_ENV: f"{self.timeout:g}", SLOTS_ENV: str(slots)}
+                env = {**API.env(), TIMEOUT_ENV: f"{bound:g}", SLOTS_ENV: str(slots)}
                 p = self.start(KNOWN[adapter].argv("run", folder, ids, report), folder, env=env, **extra)
                 if p is not None:
                     started = True
                     try:  # the clock kills it when the budget is spent; the hard bound when the adapter hangs
-                        p.wait(timeout=self.timeout * len(tests) + RUN_MARGIN if self.timeout else None)
+                        p.wait(timeout=bound * len(tests) + RUN_MARGIN if bound else None)
                     except subprocess.TimeoutExpired:
                         kill_tree(p)
                         hung = True
@@ -1247,7 +1287,7 @@ class Run:
         out = {}
         for t in tests:
             r = got.get(t.local_id)
-            if isinstance(r, dict) and r.get("result") == TIMEOUT:  # the adapter stopped it at test_timeout
+            if isinstance(r, dict) and r.get("result") == TIMEOUT:  # the adapter stopped it at its bound
                 out[t.id] = {**r, "hard": True}
                 continue
             if hung and not (isinstance(r, dict) and r.get("result") in ("passed", "failed", "skipped")):
@@ -1292,15 +1332,17 @@ def why_slow(r: dict) -> str:
     return f" ({r['seconds']:.1f}s {sign} {r['limit']:g}s x{m:g} = {r['limit'] * m:.1f}s; load {busy})"
 
 
-def batches(tests: list[Test]) -> list[tuple[str, list[Test]]]:
-    """Per adapter: the shared tests in one call; then every exclusive test alone."""
-    shared, alone = {}, []
+def batches(tests: list[Test], bound=None) -> list[tuple[str, list[Test]]]:
+    """Per adapter: the shared tests in one call per bound (bound(test); None: one call for all); then every
+    exclusive test alone."""
+    shared: dict[tuple[str, float | None], list[Test]] = {}
+    alone: list[tuple[str, list[Test]]] = []
     for t in tests:
         if "exclusive" in t.tags:
             alone.append((t.adapter, [t]))
         else:
-            shared.setdefault(t.adapter, []).append(t)
-    return list(shared.items()) + alone
+            shared.setdefault((t.adapter, bound(t) if bound else None), []).append(t)
+    return [(a, group) for (a, _), group in shared.items()] + alone
 
 
 def by_group(tests: list[Test]) -> list[list[Test]]:
@@ -1409,7 +1451,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
             print(f"running in parallel: this folder and {len(extra)} slot(s)", flush=True)
 
         def part(folder: Path, tests: list[Test]) -> None:
-            for adapter, group in batches(tests):
+            for adapter, group in batches(tests, run.bound):
                 took(run.call(folder, adapter, group, slots=slots))
         threads = [threading.Thread(target=part, args=(f, p))
                    for f, p in zip([ROOT, *extra], split(shared, 1 + len(extra), cost))]
@@ -1419,7 +1461,7 @@ def execute(todo: list[Test], runs: "Runs", run: Run,
             th.join()
     finally:
         give_back(extra)
-    for adapter, group in batches(alone):
+    for adapter, group in batches(alone, run.bound):
         took(run.call(ROOT, adapter, group))
     return results, walls
 
@@ -1483,7 +1525,8 @@ def fill(pool: list[Test], runs: "Runs", run: Run, rng: random.Random) -> Run | 
         run.clock.tick()
         left = run.left() or 0.0
         run.clock.grow(max(0.0, need - left))  # the verdict names it: "of Bs + Gs for the filler"
-    window = Run(max(left, need), run.limits, run.cap, parallel=run.parallel, deep=run.deep, timeout=run.timeout)
+    window = Run(max(left, need), run.limits, run.cap, parallel=run.parallel, deep=run.deep, timeout=run.timeout,
+                 timeouts=run.timeouts)
     grown = f"; the window grows by {need - left:.1f}s for {FILL_MIN} tests" if need > left else ""
     rng.shuffle(picked)
     print(f"filler: {len(picked)} test(s) by the lowest actuality on {dev}, shuffled{grown}", flush=True)
@@ -1608,15 +1651,23 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str |
     """branch: whose actuality is shown (default: the dev branch)."""
     branch = branch or dev_branch()
     actual = runs.actuality.of(branch)
+    timeouts = settings().get("test_timeouts") or {}
     if as_json:
-        print(json.dumps([{"id": t.id, "file": t.file, "tags": sorted(t.tags), "group": t.group_id,
-                           "group_size": t.group_size, "setup": round(overhead(t, runs), 3),
-                           "speed": t.speed.name, "median": t.speed.median,
-                           "measured": t.speed.runs,
-                           "state": runs.state(t.id), "runs": len(runs.by_test.get(t.id, [])),
-                           "last": last_run(runs.by_test.get(t.id, [])), "flaky": flaky_of(runs, t.id),
-                           "problems": t.lint(),
-                           "actuality": actual.get(t.id, 0.0), "branch": branch} for t in tests]))
+        rows = []
+        for t in tests:
+            row = {"id": t.id, "file": t.file, "tags": sorted(t.tags), "group": t.group_id,
+                   "group_size": t.group_size, "setup": round(overhead(t, runs), 3),
+                   "speed": t.speed.name, "median": t.speed.median,
+                   "measured": t.speed.runs,
+                   "state": runs.state(t.id), "runs": len(runs.by_test.get(t.id, [])),
+                   "last": last_run(runs.by_test.get(t.id, [])), "flaky": flaky_of(runs, t.id),
+                   "problems": t.lint(),
+                   "actuality": actual.get(t.id, 0.0), "branch": branch}
+            own = own_timeout(t.id, timeouts)
+            if own is not None:
+                row["bound"] = own
+            rows.append(row)
+        print(json.dumps(rows))
         return 0
     for t in tests:
         n = len(runs.by_test.get(t.id, []))
@@ -1625,8 +1676,10 @@ def cmd_list(tests: list[Test], runs: Runs, as_json: bool = False, branch: str |
         group = f"group {t.group}  " if t.group else ""
         flaky = len(runs.flaky.get(t.id, []))
         seen = f", flaky {flaky}x" if flaky else ""
+        own = own_timeout(t.id, timeouts)
+        bound = f", its bound {own:g} s" if own is not None else ""
         print(f"{t.id}  {t.speed.text()}  [{' '.join(sorted(t.tags))}]  {group}{runs.state(t.id)}, "
-              f"{n} run{'s' * (n != 1)}, actuality {actual.get(t.id, 0.0):g} on {branch}{seen}{mark}")
+              f"{n} run{'s' * (n != 1)}, actuality {actual.get(t.id, 0.0):g} on {branch}{bound}{seen}{mark}")
     print(f"{len(tests)} test{'s' * (len(tests) != 1)}")
     return 0
 
@@ -1723,7 +1776,7 @@ def write_report(path: str | Path | None, results: dict[str, dict]) -> None:
 
 
 AUTO = "auto"  # run --budget auto: sized by the tests the run takes
-TIMEOUT_ENV = "ECHO_TEST_TIMEOUT"  # the adapter's env: setting test_timeout, one test's hard bound in seconds (0: none)
+TIMEOUT_ENV = "ECHO_TEST_TIMEOUT"  # the adapter's env: the bound of the tests in this call, seconds (0: none)
 SLOTS_ENV = "ECHO_TEST_SLOTS"  # the adapter's env: the borrowed slots a split run shares the cores over (0: solo)
 RUN_MARGIN = 60.0  # seconds an auto budget has beyond the tests' bounds and preparation: adapters' start, discovery
 
@@ -1732,7 +1785,14 @@ def sized(tests: list[Test], runs: "Runs", limits: dict[str, float]) -> float:
     """An auto budget: each test's too-slow bound (a new test: very-slow's limit), each group's preparation once (its
     last run's) and RUN_MARGIN, so only a run past all of them is killed."""
     setups = {t.group_id: overhead(t, runs) for t in tests}
-    bound = (lambda t: t.allowed(limits)) if deep() else (lambda t: hard_timeout() or t.limit(limits))  # noqa: E731
+    if deep():
+        bound = lambda t: t.allowed(limits)  # noqa: E731
+    else:
+        timeouts, default = settings().get("test_timeouts") or {}, hard_timeout()
+
+        def bound(t: Test) -> float:
+            own = match_timeout(t.id, timeouts)
+            return (default if own is None else own) or t.limit(limits)
     return round(sum(map(bound, tests)) + sum(setups.values()) + RUN_MARGIN, 1)
 
 
@@ -1771,7 +1831,7 @@ def cmd_run(tests: list[Test], runs: Runs, force: bool, budget: float | str | No
               f"{RUN_MARGIN:g}s")
     on = deep()
     run = Run(budget, limits_of(cfg), float(cfg["load_cap"]) if on else 1.0, parallel=parallel, deep=on,
-              timeout=hard_timeout())
+              timeout=hard_timeout(), timeouts=cfg.get("test_timeouts") or {})
     try:
         if todo or missing_ids:
             code = run_selected(todo, runs, run, changed, verdict=pool is None, missing_ids=missing_ids,
@@ -1823,13 +1883,20 @@ def run_selected(todo: list[Test], runs: Runs, run: Run, changed: list[str], ver
             print(f"failed: {tid} (marked red, but it {r['result']}: make it catch what it is for, or take the mark "
                   f"off: `{CMD} red clear {tid}`)")
             continue
+        own = run.own_bound(tid) if r["result"] == TIMEOUT and r.get("hard") else None
         if tid in marks and r["result"] == TIMEOUT and r.get("hard"):
-            print(f"timeout: {tid} (marked red but timed out: it proves nothing; make it fail within test_timeout)")
+            if own:
+                print(f"timeout: {tid} (its bound {own:g} s; marked red but timed out: it proves nothing; make it fail "
+                      f"within its bound {own:g} s)")
+            else:
+                print(f"timeout: {tid} (marked red but timed out: it proves nothing; make it fail within test_timeout)")
             continue
         suffix = " (marked red)" if tid in marks else ""
-        if r["result"] == TIMEOUT and not r.get("hard"):  # the run's budget, not test_timeout
+        if r["result"] == TIMEOUT and not r.get("hard"):  # the run's budget, not the test's bound
             suffix = (" (the run's budget ran out before it started" if r.get("started") is False
                       else " (the run's budget killed it") + ("; marked red)" if tid in marks else ")")
+        elif own:
+            suffix = f" (its bound {own:g} s)" + ("; marked red" if tid in marks else "")
         print(f"{r['result']}: {tid}{why_slow(r) if r['result'] == TOO_SLOW else ''}{suffix}")
     if any(r["result"] == TOO_SLOW for r in bad.values()):
         print("note: too-slow is over the limit of the speed after the test's measured one. One run over it can be "
@@ -1935,11 +2002,14 @@ def cmd_check(tests: list[Test], runs: Runs, argv: list[str]) -> int:
         if t.id in excuse:
             continue
         state = runs.state(t.id)
+        own = own_timeout(t.id) if state == TIMEOUT else None
         if t.id in marks and state == TIMEOUT:
+            bound = f"its bound {own:g} s" if own else "test_timeout"
             pending.append(f"  {t.id}: timeout (marked red but timed out: it proves nothing; make it fail within "
-                           "test_timeout)")
+                           f"{bound})")
         else:
-            pending.append(f"  {t.id}: {state}" + (", but marked red" if t.id in marks else ""))
+            bound = f" (its bound {own:g} s)" if own is not None else ""
+            pending.append(f"  {t.id}: {state}{bound}" + (", but marked red" if t.id in marks else ""))
     if pending and ignored:
         errors.append(ignored)
     if pending:

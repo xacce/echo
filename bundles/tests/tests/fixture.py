@@ -50,6 +50,8 @@ def _adapter(argv, glob):
     ids = Path(argv[2]).read_text().split()
     log = lambda k, line: Path(f"{os.environ[k]}.{time.time_ns():020d}.{os.getpid()}").write_text(line)
     log("FAKE_RUN_LOG", " ".join(ids))
+    if os.environ.get("FAKE_TIMEOUT_LOG"):
+        log("FAKE_TIMEOUT_LOG", f"{os.environ.get('ECHO_TEST_TIMEOUT', '')} {' '.join(ids)}")
     if os.environ.get("FAKE_WHERE_LOG"):
         log("FAKE_WHERE_LOG", folder)
     pairs = lambda k: dict(x.split("=") for x in os.environ.get(k, "").split(",") if x)

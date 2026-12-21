@@ -17,8 +17,8 @@ and a new message to continue. With no available instance, free_at is the earlie
 known release in UTC, or null. Unknown quota ranks after known quota at equal model
 priority. The CLI exit code is the result's code.
 
-Claude supports tools=false. Codex exec and OpenCode run cannot guarantee this mode,
-so these pairs are rejected. OpenCode uses one active connection of the model's provider.
+Claude supports tools=false; OpenCode runs it as an agent with every permission denied. Codex
+exec cannot guarantee this mode, so codex pairs are rejected. OpenCode uses one active connection of the model's provider.
 Without a connection id it can start a session, but cannot verify it for resume.
 After a limit with no reset time one call may try again after retry_seconds (default 900).
 Use agents status to check occupancy. If a client disappeared before registering a PID,

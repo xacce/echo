@@ -65,7 +65,7 @@ class Point:
             if errs:
                 raise EchoError(f"{self.qname}: payload:\n  " + "\n  ".join(errs))
 
-    def _run(self, cid: str, unit, c: dict, payload):
+    def _run(self, cid: str, unit, c: dict, payload, fn=None):
         rt = self.api._rt
         if c.get("exec") == "process":
             r = subprocess.run([*python_m("echo.run"), str(rt.root), cid, self.qname],
@@ -76,7 +76,7 @@ class Point:
             if r.returncode != 0:
                 raise EchoError(f"{cid}: failed (exit code {r.returncode}):\n{r.stderr.strip()}")
             return json.loads(r.stdout) if r.stdout.strip() else None
-        result = rt.handler(unit, c["run"])(Api(rt, unit.name), payload)
+        result = (fn or rt.handler(unit, c["run"]))(Api(rt, unit.name), payload)
         if "result" in self.spec and self.spec["mode"] in ("call", "provide"):
             errs = schema.errors(result, self.spec["result"])
             if errs:
@@ -90,13 +90,24 @@ class Point:
 
     def handlers(self) -> list[tuple[str, object]]:
         """call: every contribution in order as `(id, run)`; `run(payload)` calls that one alone (payload and result
-        checked as `call` does): for an owner that runs them its own way, each failure its own."""
+        checked as `call` does): for an owner that runs them its own way, each failure its own. In-process handlers
+        are loaded here, in the caller's thread, so runs in threads never import at once (Python hands a thread that
+        imports beside another a partly initialized module); one that fails to load fails its own run."""
         self._mode("call")
 
         def one(cid, u, c):
+            fn, fault = None, None
+            if c.get("exec") != "process":
+                try:
+                    fn = self.api._rt.handler(u, c["run"])
+                except Exception as e:  # its own failure, raised by its run
+                    fault = e
+
             def run(payload=None):
+                if fault is not None:
+                    raise fault
                 self._check_payload(payload)
-                return self._run(cid, u, c, payload)
+                return self._run(cid, u, c, payload, fn)
             return run
         return [(cid, one(cid, u, c)) for cid, u, c in self.api._rt.effective(self.qname)]
 

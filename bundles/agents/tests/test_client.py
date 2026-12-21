@@ -1658,7 +1658,9 @@ if mode == "start" and config.get("start_failure"):
     sys.exit(1)
 """
 
-HANG_DEADLINE = 10  # a call cut while a hook hangs (60 s): it outlasts the spawns before the hang on a loaded machine
+# a call cut while a hook hangs (60 s): it outlasts the worker run and the hook's spawn before the hang on a loaded
+# machine (10 s ran out before the export hook started), under the workers' 30 s hangs and half the hooks' 60 s
+HANG_DEADLINE = 25
 # a whole call's safety net (several hops, each a few process spawns; 14 s ran out under a full suite's load), under
 # the workers' 30 s hangs: a linger or note bound that breaks still fails the call instead of waiting the hang out
 CALL_DEADLINE = 25

@@ -1,0 +1,2 @@
+bump: minor
+A chain task whose branch's `_echo/client/echo.pin` needs a newer unit or core api than the chain's build waits (prepare, agent start and finish do not run) with the reason naming the unit, api and `tasks chain ROOT build`; the same wait shows in `tasks status`. A missing or unreadable branch pin is not behind and a runner journal event says why it was not checked. A chain's build is never moved by the runner.

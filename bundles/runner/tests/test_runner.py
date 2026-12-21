@@ -29,6 +29,156 @@ class RunnerTests(RunnerProject, TestCase):
         self.addCleanup(store.close)
         return loop.Runner(api, store, {**api.settings, **cfg}, out=io.StringIO())
 
+    def old_build(self, changes: dict, release: str | None = None) -> str:
+        """A set document with `changes` applied (unit -> api, None removes it), in the temp folder."""
+        doc = json.loads(self.p.set_path.read_text(encoding="utf-8"))
+        for name, api in changes.items():
+            if name == "core":
+                doc["core"]["api"] = api
+            elif api is None:
+                doc["units"].pop(name, None)
+            else:
+                doc["units"][name]["api"] = api
+        if release is not None:
+            doc["core"]["from"] = release
+        path = self.tmp / f"build-{len(list(self.tmp.glob('build-*.json')))}.json"
+        path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        return str(path)
+
+    def branch_pin(self, branch: str, edit) -> None:
+        """A branch from main with its echo.pin edited and committed; main is checked out again."""
+        self.p.git("checkout", "-q", "-b", branch)
+        try:
+            edit(self.p.root / "_echo/client/echo.pin")
+            self.p.git("add", "-A", "--", "_echo/client/echo.pin")
+            self.p.git("commit", "-q", "-m", f"pin on {branch}")
+        finally:
+            self.p.git("checkout", "-q", "main")
+
+    def test_a_chain_behind_its_branch_pin_waits_and_shows_the_fix(self):
+        self.configure(threads=1, poll_seconds=0.05, wait_seconds=0.2)
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        current = json.loads(self.p.set_path.read_text(encoding="utf-8"))["units"]["tests"]["api"]
+        old_api = max(1, current - 1)
+        old = self.old_build({"tests": old_api}, "release:0.0.0")
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+
+        def newer(path):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc["units"]["tests"]["api"] = current
+            path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        self.branch_pin("chain/alpha", newer)
+        reason = (f"chain #1 runs on release:0.0.0 but its branch needs tests api {current} (has {old_api}): "
+                  f"python _echo/client/echo.py tasks chain 1 build")
+        p = self.bg()
+        self.wait(lambda: "waiting" in self.events_now(1), "the chain's build hold")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.task(1)["status"], "open")
+        self.assertEqual(self.sql("SELECT build FROM chains WHERE root=1")[0][0], old)
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        self.assertIn(reason, [e.get("why") for e in log if e["event"] == "waiting"])
+        card = self.echo("tasks", "status").stdout
+        self.assertIn(f"#{1} ждёт: {reason}", card)
+        self.assertIn(f"#{1} waits: {reason}", card)
+        self.tasks("chain", "1", "build")
+        self.wait(lambda: len(self.calls()) == 1 and self.task(1)["status"] == "done", "the agent after the move")
+        self.stop(p)
+
+    def test_a_branch_pin_with_the_same_api_and_another_hash_is_not_behind(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+
+        def other_hash(path):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc["units"]["tests"]["hash"] = "b" * 64
+            path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        self.branch_pin("chain/alpha", other_hash)
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        events = self.events(1)
+        self.assertNotIn("waiting", events)
+        self.assertNotIn("build-unchecked", events)
+
+    def test_a_unit_the_build_lacks_holds_the_chain(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        doc = json.loads(self.p.set_path.read_text(encoding="utf-8"))
+        missing = sorted(doc["units"])[0]
+        api = doc["units"][missing]["api"]
+        old = self.old_build({missing: None})
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+        self.run_once()
+        self.assertEqual(self.calls(), [])
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        why = next(e["why"] for e in log if e["event"] == "waiting")
+        self.assertIn(f"needs {missing} api {api} (has 0)", why)
+        self.assertIn("tasks chain 1 build", why)
+
+    def test_a_branch_without_a_pin_is_not_held_and_the_log_says_why(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        self.branch_pin("chain/alpha", lambda path: path.unlink())
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        unchecked = [e for e in log if e["event"] == "build-unchecked"]
+        self.assertEqual(len(unchecked), 1)
+        self.assertIn("not checked", unchecked[0]["why"])
+        self.assertIn("echo.pin", unchecked[0]["why"])
+        self.assertNotIn("waiting", [e["event"] for e in log])
+
+    def test_an_unreadable_branch_pin_is_not_held_and_the_log_says_why(self):
+        self.add("A", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        self.branch_pin("chain/alpha", lambda path: path.write_text("not json\n", encoding="utf-8"))
+        self.run_once()
+        self.assertEqual([c["task"] for c in self.calls()], [1])
+        self.assertEqual(self.task(1)["status"], "done")
+        log = json.loads(self.echo("runner", "log", "--task", "1", "--json").stdout)
+        unchecked = [e for e in log if e["event"] == "build-unchecked"]
+        self.assertEqual(len(unchecked), 1)
+        self.assertIn("not checked", unchecked[0]["why"])
+        self.assertIn("echo.pin", unchecked[0]["why"])
+        self.assertNotIn("waiting", [e["event"] for e in log])
+
+    def test_a_chain_behind_its_branch_pin_holds_its_finish_too(self):
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "chain=chain/alpha")
+        self.tasks("release", "1")
+        current = json.loads(self.p.set_path.read_text(encoding="utf-8"))["units"]["tests"]["api"]
+        old_api = max(1, current - 1)
+        old = self.old_build({"tests": old_api})
+        self.sql("UPDATE chains SET build=? WHERE root=1", (old,))
+
+        def newer(path):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc["units"]["tests"]["api"] = current
+            path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        self.branch_pin("chain/alpha", newer)
+        r = self.runner(wait_seconds=0)
+        task = r.store.get(1)
+        r.store.move(1, "work")
+        rid = r.runs.add_run(1, cwd=str(self.p.root), request="{}", build=old)
+        r.runs.update_run(rid, finish="running")
+        r.start_finish(task, rid, 0)
+        self.assertIn(rid, r.held_finishes)
+        self.assertIsNone(r.runs.run(rid)["finish"])
+        self.assertFalse(self.finish_log.exists())
+        r.store.rebuild(1)
+        r.watch_finishes()
+        self.assertNotIn(rid, r.held_finishes)
+        self.assertIn(rid, r.finishing)
+        self.gate.touch()
+        deadline = time.time() + 30
+        while r.finishing and time.time() < deadline:
+            r.watch_finishes()
+            time.sleep(0.05)
+        self.assertFalse(r.finishing)
+        self.assertEqual([h["step"] for h in self.holding()], ["finish"])
+
     def test_spend_per_run_round_task_model_and_chain(self):
         self.add("A")
         self.add("B", "--dep", "1")

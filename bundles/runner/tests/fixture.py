@@ -7,11 +7,13 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from echo.testkit import STAND_COMMANDS, module, stand_in, stand_registry
 
 CLIENT = "_echo/client/echo.py"
+TREE_ENV = "ECHO_TEST_FIXTURE_TREE"
 
 # A stand-in agent (backend `script`, testkit.stand_in): what it does is the task's field `mode`; `fail` always fails.
 FAKE_AGENT = """import json, os, subprocess, sys, time
@@ -62,12 +64,17 @@ if mode == "linger":  # handed in, its process goes on
 
 # The project's command `step`: runs the type's script `_echo/local/types/<type>.py <step>` in this process, the
 # payload on its stdin (the runner calls `local step prepare|finish`).
-STEP_PY = """import io, json, runpy, sys
+STEP_PY = """import io, json, os, runpy, sys
 
 
 def step(api, argv):
     data = sys.stdin.read()
-    script = api.project.root / "_echo/local/types" / (json.loads(data)["task"]["type"] + ".py")
+    task = json.loads(data)["task"]
+    started = os.environ.get("FINISH_STARTED")
+    if started and task.get("type") == "slow":
+        with open(started, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"task": int(task["id"]), "step": argv[0] if argv else "", "pid": os.getpid()}) + "\\n")
+    script = api.project.root / "_echo/local/types" / (task["type"] + ".py")
     sys.stdin, sys.argv = io.StringIO(data), [str(script), *argv]
     try:
         runpy.run_path(str(script), run_name="__main__")
@@ -180,6 +187,70 @@ PLAIN_TYPE = "import sys; sys.stdin.read()\n"
 BAD_TYPE = "import sys\nprint('no input')\nsys.exit(1)\n"
 RUN_SECONDS = 90  # a `start --once` of a handful of tasks: each session and step a few processes of the client
 
+# A fixture-side watchdog for the test process: if the adapter or a budget kills the test process without its
+# cleanups running, it kills every process left with this test's marker.
+WATCHDOG = r'''import os, sys, time
+from pathlib import Path
+
+parent, birth, token = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+needle = ("ECHO_TEST_FIXTURE_TREE=" + token).encode()
+
+
+def parent_gone():
+    proc = Path("/proc")
+    if (proc / "self" / "stat").is_file():
+        try:
+            text = (proc / str(parent) / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return True
+        try:
+            fields = text.rsplit(") ", 1)[1].split()
+        except IndexError:
+            return True
+        if fields[0] in ("Z", "X"):
+            return True
+        return birth not in ("", "unknown") and fields[19] != birth
+    try:
+        os.kill(parent, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def victims():
+    proc = Path("/proc")
+    if not (proc / "self").is_dir():
+        return []
+    found = []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            env = (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        if needle in env.split(b"\0"):
+            found.append(int(entry.name))
+    return found
+
+
+while not parent_gone():
+    time.sleep(0.05)
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    pids = victims()
+    if not pids:
+        break
+    for pid in pids:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    time.sleep(0.05)
+'''
+
 
 class RunnerProject:
     """Mixed into an echo.testkit TestCase: `self.p`, the project, and its helpers."""
@@ -205,12 +276,44 @@ class RunnerProject:
         stand_registry(self.p, {"medium": self.agent, "low": self.agent, "fail": self.fail_agent})
         self.agent_log = self.tmp / "agent.jsonl"
         self.finish_log, self.gate = self.tmp / "finish.jsonl", self.tmp / "gate"
+        self.finish_started = self.tmp / "finish.started.jsonl"
         self.finish_stop, self.finish_ack = self.tmp / "finish.stop", self.tmp / "finish.ack.jsonl"
-        self._held: dict[int, str | None] = {}  # the fake finishes' pids and birth identities
+        self.tree_token = uuid.uuid4().hex
+        self._held: dict[int, str | None] = {}  # slow step pids and birth identities
+        self._job = self._kernel = None
+        if os.name == "nt":
+            self._job, self._kernel = _new_job()
+            self.addCleanup(self._close_job, self._job, self._kernel)
+        else:
+            self._start_watchdog()
         for name in self.scripts:
             self.p.write(f"_echo/local/types/{name}.py", self.scripts[name])
         self.configure()
         self.db_path = self.p.api("tasks").store("tasks").path / "tasks.db"
+
+    def _start_watchdog(self) -> None:
+        p = subprocess.Popen([sys.executable, "-c", WATCHDOG, str(os.getpid()), str(_birth(os.getpid()) or ""),
+                              self.tree_token], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env={k: v for k, v in os.environ.items() if k != TREE_ENV},
+                             start_new_session=True)
+        self.addCleanup(self._stop_process, p)
+
+    @staticmethod
+    def _stop_process(p: subprocess.Popen) -> None:
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+
+    def _close_job(self, job, kernel) -> None:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and _job_active(job, kernel) != 0:
+            time.sleep(0.05)
+        if _job_active(job, kernel) != 0:
+            kernel.TerminateJobObject(job, 1)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and _job_active(job, kernel) != 0:
+                time.sleep(0.05)
+        kernel.CloseHandle(job)
 
     # --- the project's unit ---
 
@@ -242,10 +345,13 @@ class RunnerProject:
     # --- commands ---
 
     def env(self, **extra) -> dict:
-        return self.p.env(AGENT_LOG=str(self.agent_log), FINISH_LOG=str(self.finish_log),
-                          FINISH_GATE=str(self.gate), FINISH_DEADLINE=str(self.finish_deadline),
-                          FINISH_START_DELAY=str(self.finish_start_delay),
-                          FINISH_STOP=str(self.finish_stop), FINISH_ACK=str(self.finish_ack), **extra)
+        values = {"AGENT_LOG": str(self.agent_log), "FINISH_LOG": str(self.finish_log),
+                  "FINISH_GATE": str(self.gate), "FINISH_DEADLINE": str(self.finish_deadline),
+                  "FINISH_START_DELAY": str(self.finish_start_delay), "FINISH_STARTED": str(self.finish_started),
+                  "FINISH_STOP": str(self.finish_stop), "FINISH_ACK": str(self.finish_ack),
+                  TREE_ENV: self.tree_token}
+        values.update(extra)
+        return self.p.env(**values)
 
     def echo(self, *args, check=True, env=None, timeout=60, input=None) -> subprocess.CompletedProcess:
         r = subprocess.run([sys.executable, CLIENT, *args], cwd=self.p.root, input=input, capture_output=True,
@@ -271,13 +377,15 @@ class RunnerProject:
     def bg(self, *args) -> subprocess.Popen:
         p = subprocess.Popen([sys.executable, CLIENT, "runner", "start", *args], cwd=self.p.root,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env())
+        if os.name == "nt":
+            _job_assign(self._job, self._kernel, p)
         self.addCleanup(self.kill_tree, p)
         return p
 
     def kill_tree(self, p: subprocess.Popen) -> None:
-        """Stop the runner, its process tree, and any fake finish held from its test."""
-        initial = self.holding()  # remember the identities of held finishes not seen yet
-        initial_runs = {h.get("run") for h in initial}
+        """Stop the runner, its process tree, and any slow step of its test, waiting for them to exit."""
+        self.holding()
+        self.started()
         self.finish_stop.touch()
         runner_alive = p.poll() is None
         try:
@@ -288,22 +396,22 @@ class RunnerProject:
                 _stop_descendants(p.pid)
         finally:
             p.wait()
-        for pid, ident in list(self._held.items()):
-            if ident is None:
-                continue
-            current = _birth(pid)
-            if current is None or current not in (ident, "unknown"):
-                continue  # gone, or the pid now belongs to another process
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
-            else:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            self._wait_gone(pid, ident)
-        if not runner_alive:
-            self._settle_finishes(initial_runs)
+        if runner_alive:  # the tree kill reached them; finish any that survived it
+            for pid, ident in list(self._held.items()):
+                if ident is None:
+                    continue
+                current = _birth(pid)
+                if current is None or current not in (ident, "unknown"):
+                    continue  # gone, or the pid now belongs to another process
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+                else:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                self._wait_gone(pid, ident)
+        self._wait_tree_gone()
 
     def _wait_gone(self, pid: int, ident: str) -> None:
         def gone():
@@ -311,36 +419,58 @@ class RunnerProject:
             return current is None or (ident != "unknown" and current not in (ident, "unknown"))
         self.wait(gone, f"process {pid} to exit cleanup", seconds=10)
 
+    def _tracked_alive(self) -> list[int]:
+        alive = []
+        for pid, ident in self._held.items():
+            if ident is None:
+                continue
+            current = _birth(pid)
+            if current is not None and current in (ident, "unknown"):
+                alive.append(pid)
+        return alive
+
+    def _tree_pids(self) -> list[int]:
+        proc = Path("/proc")
+        if not (proc / "self").is_dir():
+            return []
+        needle = f"{TREE_ENV}={self.tree_token}".encode()
+        found = []
+        for entry in proc.iterdir():
+            if not entry.name.isdigit() or int(entry.name) == os.getpid():
+                continue
+            try:
+                env = (entry / "environ").read_bytes()
+            except OSError:
+                continue
+            if needle in env.split(b"\0"):
+                found.append(int(entry.name))
+        return found
+
+    def _wait_tree_gone(self) -> None:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if os.name == "nt":
+                active = _job_active(self._job, self._kernel)
+                left = [f"{active} job process(es)"] if active else []
+            else:
+                left = [f"pid {pid}" for pid in sorted(set(self._tree_pids()) | set(self._tracked_alive()))]
+            if not left:
+                return
+            time.sleep(0.05)
+        if os.name == "nt":
+            self._kernel.TerminateJobObject(self._job, 1)
+        else:
+            for pid in set(self._tree_pids()) | set(self._tracked_alive()):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        self.fail(f"processes left after runner test cleanup: {', '.join(left)}")
+
     def _acks(self) -> list[dict]:
         if not self.finish_ack.exists():
             return []
         return [json.loads(x) for x in self.finish_ack.read_text(encoding="utf-8").splitlines()]
-
-    def _settle_finishes(self, initial_runs: set) -> None:
-        """Wait for slow finishes of a dead runner: late ones check the stop signal and acknowledge exit."""
-        if not self.db_path.exists():
-            return
-        try:
-            runs = [r[0] for r in self.sql(
-                "SELECT DISTINCT e.run FROM runner_events e JOIN tasks t ON t.id=e.task "
-                "WHERE e.event='finishing' AND e.run IS NOT NULL AND t.type='slow' "
-                "AND NOT EXISTS (SELECT 1 FROM fields f WHERE f.task=e.task AND f.key='hold' "
-                "AND f.value!=?)", (json.dumps("finish"),))]
-        except sqlite3.OperationalError:
-            return
-        for rid in runs:
-            need_ack = rid not in initial_runs
-            deadline = time.monotonic() + 10
-            while True:
-                logs = [h for h in self.holding() if h.get("run") == rid]
-                acks = [a for a in self._acks() if a.get("run") == rid]
-                logs_gone = bool(logs) and all(_birth(h["pid"]) is None for h in logs)
-                acks_gone = bool(acks) and all(_birth(a["pid"]) is None for a in acks)
-                if (acks_gone and (need_ack or logs_gone)) or (logs_gone and not need_ack):
-                    break
-                if time.monotonic() >= deadline:
-                    self.fail(f"slow finish of run {rid} did not exit cleanup")
-                time.sleep(0.05)
 
     def stop(self, p: subprocess.Popen) -> None:
         self.echo("runner", "stop")
@@ -385,11 +515,21 @@ class RunnerProject:
         if not self.finish_log.exists():
             return []
         held = [json.loads(x) for x in self.finish_log.read_text(encoding="utf-8").splitlines()]
-        for h in held:
+        self._track(held)
+        return held
+
+    def started(self) -> list[dict]:
+        if not self.finish_started.exists():
+            return []
+        started = [json.loads(x) for x in self.finish_started.read_text(encoding="utf-8").splitlines()]
+        self._track(started)
+        return started
+
+    def _track(self, entries: list[dict]) -> None:
+        for h in entries:
             pid = int(h["pid"])
             if pid not in self._held:
                 self._held[pid] = _birth(pid)
-        return held
 
     def status(self) -> dict:
         return json.loads(self.echo("runner", "status", "--json").stdout)
@@ -423,6 +563,43 @@ def _birth(pid: int) -> str | None:
 
 
 _process = None
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = [("times", ctypes.c_int64 * 2), ("flags", wintypes.DWORD),
+                    ("working_set", ctypes.c_size_t * 2), ("count", wintypes.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+                    ("scheduling", wintypes.DWORD)]
+
+    class _Limits(ctypes.Structure):
+        _fields_ = [("basic", _BasicLimits), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+    class _Accounting(ctypes.Structure):
+        _fields_ = [("times", ctypes.c_int64 * 4), ("faults", wintypes.DWORD), ("total", wintypes.DWORD),
+                    ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]
+
+    def _new_job():
+        """A job whose processes die with the test process, even when its cleanups do not run."""
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        job = wintypes.HANDLE(kernel.CreateJobObjectW(None, None))
+        limits = _Limits(_BasicLimits(flags=0x2000))  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not job or not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return job, kernel
+
+    def _job_assign(job, kernel, proc: subprocess.Popen) -> None:
+        if not kernel.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _job_active(job, kernel) -> int | None:
+        info = _Accounting()
+        if not kernel.QueryInformationJobObject(job, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+            return None
+        return info.active
 
 
 def _children(pid: int) -> list[int]:

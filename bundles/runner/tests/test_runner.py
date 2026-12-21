@@ -1327,6 +1327,22 @@ class SuspendPriorityFinishProblemTests(RunnerTestCase):
         self.assertIsNone(loop.client.process.birth(held[0]["pid"]))
         self.assertEqual([a["run"] for a in self._acks()], [held[0]["run"]])
 
+    def test_bg_cleanup_stops_a_prepare_that_had_not_logged_its_pid(self):
+        self.finish_start_delay = 1
+        self.slow_type()
+        self.add("A", "--type", "slow", "--field", "hold=prepare")
+        self.tasks("release", "1")
+        p = self.bg()
+        self.wait(lambda: self.started(), "the prepare step to start")
+        self.assertEqual(self.holding(), [])  # the runner dies before the prepare step logs itself
+        pid = self.started()[0]["pid"]
+        p.kill()
+        p.wait()
+        self.kill_tree(p)
+        self.assertEqual([h["pid"] for h in self.holding()], [pid])
+        self.assertIsNone(loop.client.process.birth(pid))
+        self.assertEqual([a["pid"] for a in self._acks()], [pid])
+
     def test_the_slow_fake_exits_by_itself_past_its_deadline(self):
         self.finish_deadline = 0.5
         self.slow_type()

@@ -317,6 +317,18 @@ class OwnersCatalogTests(TestsProject, TestCase):
                 self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
         self.assertEqual(git_status(self.repo), "")
 
+    def test_owners_accepts_a_genuinely_empty_listing(self):
+        """An adapter with no tests is a complete listing: its ids are gone, not an error."""
+        self.seed_owners()
+        self.local(adapters={"fake": "contract:adapter"},
+                   files={"_echo/local/src/contract.py": adapter_source("json.dumps([])")})
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("fake:b1  base  (no longer listed)", r.stdout)
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": []})
+
     def test_incomplete_discovery_refuses_owners_marking_and_pruning(self):
         """A module that failed to import is still listed and runnable, but no missing id is known to be gone."""
         self.seed_owners()

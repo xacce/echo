@@ -13,7 +13,6 @@ from . import common
 from .common import events, launch, probe
 
 
-supports_no_tools = True
 # opencode has no flag that turns tools off: a call without tools runs as this agent, every permission denied.
 # opencode then sends the model no tool at all (checked on opencode 2.4.5).
 NO_TOOLS_AGENT = "echo-no-tools"

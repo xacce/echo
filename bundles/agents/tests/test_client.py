@@ -3493,6 +3493,12 @@ elif kind == "claude":
     emit(type="result", result=sys.stdin.read().strip())
 elif kind == "codex":
     assert "--json" in args and "native" in args
+    tools = "--dangerously-bypass-approvals-and-sandbox" in args
+    if not tools:
+        assert args[args.index("-s") + 1] == "read-only" and "--ignore-user-config" in args
+        assert args[args.index("shell_tool") - 1] == "--disable" and 'web_search="disabled"' in args
+    with Path(__file__).with_name("codex.modes").open("a") as out:
+        print("tools" if tools else "read-only", file=out)
     if native.exists():
         assert args[args.index("resume") + 1] == native.read_text()
     else:
@@ -3903,17 +3909,19 @@ class FakeCLI(TestCase):
                 wait = client.call(self.job, api=api)
                 self.assertEqual((wait["outcome"], wait["free_at"]), ("no_candidate", stopped["free_at"]))
 
-    def test_no_tools_rejects_unsupported_start_and_resume_before_launch(self):
+    def test_codex_without_tools_runs_where_no_tool_can_act(self):
+        # 2026-12-21: codex refused every call without tools; its model keeps a fixed tool set, so the call runs
+        # read-only, without the user's config and with the code-running features off.
         api = self.account("codex")
-        first = client.call(self.job, api=api)
+        first = client.call(dict(self.job, tools=False), api=api)
         self.assertEqual(first["outcome"], "done")
-        for session in (None, first["session"]):
-            with self.subTest(session=session):
-                result = client.call(dict(self.job, tools=False, session=session), api=api)
-                self.assertEqual((result["outcome"], result["hops"]), ("no_candidate", []))
-                events = client.Machine(api).journal(None, None, 1)
-                row, = next(e["candidates"] for e in events if e["event"] == "selection")
-                self.assertIn("cannot disable all tools", row["detail"])
+        again = client.call(dict(self.job, tools=False, session=first["session"], message="follow up"), api=api)
+        self.assertEqual(again["outcome"], "done")
+        self.assertIn("follow up", again["reply"])
+        fake = Path(self.executables["codex"])
+        fake.with_name("codex.session").unlink()  # the fake takes a known session as a resume
+        self.assertEqual(client.call(self.job, api=api)["outcome"], "done")
+        self.assertEqual(fake.with_name("codex.modes").read_text().split(), ["read-only", "read-only", "tools"])
 
     def test_opencode_without_tools_runs_as_an_agent_with_every_permission_denied(self):
         # 2026-12-21: opencode refused every call without tools, so text tasks never reached a model it serves.

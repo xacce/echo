@@ -102,6 +102,7 @@ def group(proc):
         return proc.echo_group
     try:
         if os.getpgid(proc.pid) == proc.pid:
+            proc.echo_group = proc.pid
             return proc.pid
     except ProcessLookupError:
         pass

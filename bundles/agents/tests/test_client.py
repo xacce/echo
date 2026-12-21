@@ -1626,6 +1626,108 @@ time.sleep(30)
         self.assertNotIn("note_requested", events)
         self.assertFalse(any(row[0] == "y" for row in self.rows))
 
+    def test_answer_timer_is_not_lost_to_a_probe_at_the_grace_boundary(self):
+        self.configure({"x": {}}, extra="""
+def final_event(inst, log):
+    marker = Path(inst["home"]).with_suffix(".final_calls")
+    calls = marker.read_text() if marker.exists() else ""
+    marker.write_text(calls + "x")
+    if calls:
+        time.sleep(.4)
+    return "answer" in Path(log).read_text()
+""", active_poll_seconds=1)
+        self.p.write("worker.py", """
+from pathlib import Path
+import time
+print("answer", flush=True)
+time.sleep(1.8)
+Path("late").touch()
+""")
+        with mock.patch.object(supervision, "LINGER_SECONDS", 1):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        self.assertFalse((self.p.root / "late").exists())
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+
+    def test_note_inspection_is_bounded_by_the_early_note_deadline(self):
+        self.configure({"x": {"live": True, "note_linger": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    if Path(log).read_text().strip().endswith("note"):
+        time.sleep(5)
+    return False
+""", note_seconds=2)
+        started = time.monotonic()
+        with mock.patch.object(supervision, "LINGER_SECONDS", 5):
+            result = self.invoke()
+        self.assertLess(time.monotonic() - started, 4.5)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        events = [e["event"] for e in self.events]
+        self.assertIn("note_timeout", events)
+        self.assertIn("observation_failed", events)
+        self.assertNotIn("lingered_after_answer", events)
+
+    def test_one_off_snapshot_error_does_not_stop_the_running_cli(self):
+        self.configure({"x": {}}, active_poll_seconds=1)
+        self.p.write("worker.py", """
+from pathlib import Path
+import time
+Path("raise_snapshot").touch()
+time.sleep(1.6)
+Path("tracked").write_text("finished")
+""")
+        original = client.Channel.snapshot
+
+        def flaky(channel):
+            marker = self.p.root / "raise_snapshot"
+            if marker.exists():
+                marker.unlink()
+                raise OSError("one-off")
+            return original(channel)
+
+        with mock.patch.object(client.Channel, "snapshot", flaky):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
+        self.assertEqual((self.p.root / "tracked").read_text(), "finished")
+        failures = [e for e in self.events if e["event"] == "observation_failed"]
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["reason"], "OSError")
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_custom_popen_start_new_session_group_is_stopped_after_leader_exit(self):
+        self.configure({"x": {}}, extra="""
+import subprocess, sys
+def start(inst, model, call):
+    with open(call["log"], "w") as out:
+        proc = subprocess.Popen([sys.executable, "orphan.py"], cwd=call["cwd"], stdout=out,
+                                start_new_session=True)
+    return proc, "orphan-id"
+
+
+def resume(inst, model, session, message):
+    return start(inst, model, inst["_call"])
+
+
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+""")
+        self.p.write("orphan.py", """
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+Path("child.pid").write_text(str(child.pid))
+time.sleep(.1)
+print("answer", flush=True)
+""")
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+        pid = int((self.p.root / "child.pid").read_text())
+        end = time.monotonic() + 3
+        while client.process.birth(pid) is not None and time.monotonic() < end:
+            time.sleep(.025)
+        self.assertIsNone(client.process.birth(pid))
+
     def test_slow_resume_refusal_then_failed_clean_start_preserves_source_for_z(self):
         self.configure({"x": {"live": True}, "y": {"slow_refusal": True, "start_failure": True}, "z": {}})
         result = self.invoke()

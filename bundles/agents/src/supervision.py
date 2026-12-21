@@ -89,8 +89,21 @@ class Supervisor:
             args += (self.began, datetime.now(timezone.utc).isoformat())
         if self.isolated:
             method = "inspect" if code is None else "report"
-            return hooks.run(self.inst, method, *args, deadline=self.call.deadline)["value"]
+            deadline = self.probe_deadline() if code is None else self.call.deadline
+            return hooks.run(self.inst, method, *args, deadline=deadline)["value"]
         return hooks.inspect(adapter, self.inst, *args)
+
+    def probe_deadline(self):
+        if self.note.phase in (Phase.NOTIFIED, Phase.RESUMING, Phase.TIMED_OUT) and self.note.deadline is not None:
+            return self.deadline_of(self.call.deadline, self.note.deadline)
+        return self.call.deadline
+
+    def check_linger(self, proc):
+        if self.linger is not None and time.monotonic() >= self.linger:
+            process.stop(proc)
+            self.event("lingered_after_answer")
+            return True
+        return False
 
     def observe(self):
         try:
@@ -152,7 +165,8 @@ class Supervisor:
             if selection.due(old, self.inst, selection.now(), interval):
                 try:
                     poll = polling.isolated(self.channel.api, self.registry, self.name, interval, snapshot,
-                                            models=[self.candidate.model], call=self.job, deadline=self.call.deadline)
+                                            models=[self.candidate.model], call=self.job,
+                                            deadline=self.probe_deadline())
                     measured = poll.choice.candidates[self.name, self.candidate.model]
                     if measured.problem:
                         self.event("poll_failed", reason=measured.problem)
@@ -278,18 +292,37 @@ class Supervisor:
                         self.event("note_timeout")
                         self.note.phase = Phase.TIMED_OUT
                         break
-                    if self.linger is not None and now >= self.linger:
-                        process.stop(proc)
-                        self.event("lingered_after_answer")
+                    if self.check_linger(proc):
                         return 0
                     self.pause(proc, self.deadline_of(deadline, self.linger))
+                    now = time.monotonic()
+                    if deadline is not None and now >= deadline:
+                        self.event("note_timeout")
+                        self.note.phase = Phase.TIMED_OUT
+                        break
+                    if self.check_linger(proc):
+                        return 0
                     if not self.process_alive(proc):
                         return process.wait(proc, deadline)
-                    if time.monotonic() >= next_check:
-                        next_check = time.monotonic() + min(2, self.registry.active_poll_seconds)
+                    if not self.answered and now >= next_check:
+                        next_check = now + min(2, self.registry.active_poll_seconds)
                         self.observe()
+                        now = time.monotonic()
+                        if deadline is not None and now >= deadline:
+                            self.event("note_timeout")
+                            self.note.phase = Phase.TIMED_OUT
+                            break
+                        if self.check_linger(proc):
+                            return 0
                 else:
-                    return process.wait(proc, deadline)
+                    now = time.monotonic()
+                    if deadline is not None and now >= deadline:
+                        self.event("note_timeout")
+                        self.note.phase = Phase.TIMED_OUT
+                    elif self.check_linger(proc):
+                        return 0
+                    else:
+                        return process.wait(proc, deadline)
         # A note-only resume has the same file tools as a notified CLI.
         while proc.poll() is None and not self.call.expired():
             if self.stop_at_boundary(proc, require_grant=False, pending=pending):
@@ -358,37 +391,65 @@ class Supervisor:
             now = time.monotonic()
             if deadline and now >= deadline:
                 raise subprocess.TimeoutExpired(proc.args, self.job["timeout"])
-            if self.linger is not None and now >= self.linger:
-                process.stop(proc)
-                self.event("lingered_after_answer")
+            if self.check_linger(proc):
                 return 0
             self.pause(proc, self.deadline_of(deadline, self.linger))
+            now = time.monotonic()
+            if deadline and now >= deadline:
+                raise subprocess.TimeoutExpired(proc.args, self.job["timeout"])
+            if self.check_linger(proc):
+                return 0
             if not self.process_alive(proc):
                 break
-            if time.monotonic() >= next_check:
-                next_check = time.monotonic() + min(2, self.registry.active_poll_seconds)
+            if not self.answered and now >= next_check:
+                next_check = now + min(2, self.registry.active_poll_seconds)
                 evidence = self.observe()
                 if evidence is None:
                     continue
-                if self.answered and self.call.grant:
-                    self.call.release()
+                now = time.monotonic()
+                if deadline and now >= deadline:
+                    raise subprocess.TimeoutExpired(proc.args, self.job["timeout"])
+                if self.check_linger(proc):
+                    return 0
+                if self.answered:
+                    if self.call.grant:
+                        self.call.release()
+                    continue
                 leader = proc.poll() is None
-                due = False
                 if self.model and leader:
-                    due = self.due(evidence) if not self.call.grant else True
-                if self.model and leader:
+                    try:
+                        due = self.due(evidence) if not self.call.grant else True
+                    except (Exception, SystemExit) as exc:
+                        self.event("observation_failed", reason=type(exc).__name__)
+                        continue
+                    now = time.monotonic()
+                    if deadline and now >= deadline:
+                        raise subprocess.TimeoutExpired(proc.args, self.job["timeout"])
+                    if self.check_linger(proc):
+                        return 0
                     if not self.acknowledged and self.opened(evidence, inspect_history=due and not self.confirmed):
                         if self.registered != self.sid:
-                            self.channel.send("confirm", key=self.key, native=self.sid, baseline=self.call.transfer.base,
+                            self.channel.send("confirm", key=self.key, native=self.sid,
+                                              baseline=self.call.transfer.base,
                                               archive=self.call.transfer.archive)
                         self.accept()
                         self.call.announce()
                     if due and not self.answered and self.confirmed and not self.call.grant and proc.poll() is None:
                         self.call.reserve(self.name, self.key)
+                        now = time.monotonic()
+                        if deadline and now >= deadline:
+                            raise subprocess.TimeoutExpired(proc.args, self.job["timeout"])
+                        if self.check_linger(proc):
+                            return 0
             if self.model and proc.poll() is None and not self.answered and self.call.grant and self.request_note(proc):
                 if self.note.phase == Phase.STOPPED:
                     return proc.returncode
                 return self.note_wait(proc)
+        now = time.monotonic()
+        if deadline and now >= deadline:
+            raise subprocess.TimeoutExpired(proc.args, self.job["timeout"])
+        if self.check_linger(proc):
+            return 0
         return process.wait(proc, deadline)
 
     def launch(self):

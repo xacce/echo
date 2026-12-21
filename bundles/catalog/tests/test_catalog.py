@@ -111,6 +111,17 @@ class Reading(Catalog):
         self.assertNotIn("- `gone`:", in_slot)
         self.assertNotIn("Area removed in a slot.", in_slot)
 
+    def test_the_agent_index_without_a_root_in_the_payload_uses_the_apis_project(self):
+        p = self.proj(files={"_echo/local/areas/main.json": area("Main checkout area.")})
+        slot = p.tmp / "slot"
+        p.git("worktree", "add", "-q", "-b", "slot", str(slot))
+        (slot / "_echo/local/areas/slot.json").write_text(area("Slot area."), encoding="utf-8")
+        api = p.api("catalog")
+        index = module("catalog.index")
+        self.assertEqual(index.context(api, {}), index.text(api, True))
+        self.assertIn("- `main`: Main checkout area.", index.context(api, {}))
+        self.assertNotIn("- `slot`:", index.context(api, {}))
+
     def test_the_agent_index_is_empty_when_the_worktree_has_no_areas_or_tags(self):
         p = self.project(units=["catalog"], local={"requires": {"catalog": ">=1"}})
         slot = p.tmp / "slot"

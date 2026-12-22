@@ -1,7 +1,7 @@
 {
  "name": "studio",
- "description": "Studio: one local web page per machine with every runner that beats to it, alive or not.",
- "api": 1,
+ "description": "Studio: one local web page per machine with every runner that beats to it, alive or not; other machines' Studios shown through it.",
+ "api": 2,
  "exports": {"modules": ["beacon"]},
  "commands": {
   "start": "cli:start",
@@ -10,7 +10,8 @@
   "stop": "cli:stop",
   "remove": "cli:remove",
   "serve": "cli:serve",
-  "feed": "cli:feed"
+  "feed": "cli:feed",
+  "share": "cli:share"
  },
  "settings": {
   "schema": {
@@ -18,10 +19,11 @@
    "properties": {
     "port": {"type": "integer", "minimum": 1, "maximum": 65535, "default": 4747},
     "autostart": {"type": "boolean", "default": true},
-    "enabled": {"type": "boolean", "default": true}
+    "enabled": {"type": "boolean", "default": true},
+    "token": {"type": "string", "default": ""}
    }
   },
-  "machine": ["port", "autostart", "enabled"]
+  "machine": ["port", "autostart", "enabled", "token"]
  },
  "data": {
   "runners": {"scope": "machine", "format": 1},

@@ -203,6 +203,104 @@ const SCENARIOS = {
     return {...state(p), statusAsked: gates.status.length, startAsked: gates.start.length};
   },
 
+  // a remotes read asked before a removal, answered after it and after the list read for it, never brings it back
+  async remotesOrder() {
+    let n = 0, removed = false;
+    const old = gate();
+    const p = await page({search: "?studio=4", routes: (u) => {
+      if (u === "/api/remotes/remove") { removed = true; return {ok: true}; }
+      if (u !== "/api/remotes") return undefined;
+      n += 1;
+      return n === 2 ? old.p : removed ? [REMOTES[1]] : REMOTES;
+    }});
+    p.run("loadRemotes()");
+    await flush();
+    p.run('removeStudio("3")');
+    await flush();
+    const removedNow = state(p);
+    old.open(REMOTES);
+    await flush();
+    return {removedNow, after: state(p)};
+  },
+
+  // runners and tasks polls answered out of order: the older answer never undoes the newer one (a runner picked from
+  // it, the tasks it brought)
+  async pollOrder() {
+    const task = (id) => ({tasks: [{id, status: "open", deps: [], labels: [], areas: [], type: "t", title: "t" + id}]});
+    const oldList = gate(), tasks = [];
+    let lists = 0;
+    const p = await page({search: "?studio=3&tab=tasks", storage: {"runner@3": "/b"}, routes: (u) => {
+      if (u === "/api/remote/3/runners") {  // the page's own first, then an old poll held, then newer ones with /b2
+        lists += 1;
+        return lists === 1 ? [{root: "/b", alive: true}] : lists === 2 ? oldList.p : [{root: "/b", alive: true}, {root: "/b2", alive: true}];
+      }
+      if (u.startsWith("/api/remote/3/tasks?") && tasks.length < 4) {  // the first answered, the rest held
+        const g = gate();
+        tasks.push(g);
+        return tasks.length === 1 ? task(6) : g.p;
+      }
+      return undefined;
+    }});
+    p.run("loadList(); loadList()");  // the first held, the second answers with /b2
+    await flush();
+    p.run('select("/b2")');
+    await flush();
+    oldList.open([{root: "/b", alive: true}]);  // the old poll: no /b2 in it
+    await flush();
+    p.run("loadTasks(); loadTasks()");
+    await flush();
+    tasks[3].open(task(8));  // the newest first, then the two asked before it
+    await flush();
+    tasks[2].open(task(7));
+    tasks[1].open(task(5));
+    await flush();
+    return {...state(p), tasks: p.run("everyTask().map((t) => t.id)"), runnerOfB: p.store["runner@3"], asked: [lists, tasks.length]};
+  },
+
+  // every read of what the page shows that fails is in the summary, named, until it is read again or left
+  async failures() {
+    let statusDown = true;
+    const p = await page({search: "?studio=3", storage: {"runner@3": "/b"}, routes: (u) => {
+      if (u.startsWith("/api/remote/3/status?")) return statusDown ? {error: "B does not answer: timed out"} : {};
+      if (u.startsWith("/api/remote/3/tests?")) return {tests: {error: "timed out"}};
+      if (u.startsWith("/api/remote/3/tasks/log?")) return {error: "no task 7"};
+      return undefined;
+    }});
+    const out = {pipeline: state(p).summary, pipelineBody: html(p, "body")};
+    statusDown = false;
+    p.run("S.pipeline = null; loadPipeline()");
+    await flush();
+    out.recovered = state(p).summary;
+    p.run('setTab("tests")');
+    await flush();
+    out.tests = state(p).summary;
+    p.run('setTab("overview"); openTask(7); loadLog()');
+    await flush();
+    out.log = state(p).summary;
+    p.run("closeTask()");
+    out.closed = state(p).summary;
+    return out;
+  },
+
+  // a tasks command failing on the runner (inside a good answer) and details not read: the last read stays, marked
+  async lastRead() {
+    let down = false;
+    const p = await page({search: "?studio=3&tab=overview", storage: {"runner@3": "/b"}, routes: (u) => {
+      if (u.startsWith("/api/remote/3/tasks?")) return down ? {tasks: {error: "timed out"}, statuses: {statuses: []}}
+        : {tasks: [{id: 7, status: "open", deps: [], labels: [], areas: [], type: "t", title: "seven"}], statuses: {statuses: ["open"]}};
+      if (u.startsWith("/api/remote/3/runners/details?")) return down ? {error: "B does not answer: reset"}
+        : {status: {runs: [{task: 7, title: "seven", backend: "x", seconds: 5}]}, events: [], problems: [{text: "p", time: null, source: "s"}]};
+      return undefined;
+    }});
+    down = true;
+    p.run("loadTasks(); loadDetail()");
+    await flush();
+    const out = {...state(p), tasks: p.run("everyTask().map((t) => t.id)"), running: p.run("[...S.running.keys()]"), body: html(p, "body")};
+    const never = await page({search: "?studio=3&tab=problems", storage: {"runner@3": "/b"},
+                              routes: (u) => (u.startsWith("/api/remote/3/runners/details?") ? {error: "B does not answer: reset"} : undefined)});
+    return {...out, neverRead: html(never, "body")};
+  },
+
   // the tasks of a remote not read (the proxy's 502) while its runners are: said in the summary and above the table,
   // never "no tasks"
   async tasksFail() {

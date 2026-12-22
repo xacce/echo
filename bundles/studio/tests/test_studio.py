@@ -1064,7 +1064,38 @@ class PageTests(unittest.TestCase):
 
     def test_tasks_not_read_are_said_never_shown_as_none(self):
         got = self.scenario("tasksFail")
-        self.assertTrue(got["summary"].endswith("· B does not answer: timed out"), got["summary"])
+        self.assertTrue(got["summary"].endswith("· B does not answer: timed out (tasks)"), got["summary"])
         self.assertIn("B does not answer: timed out", got["errs"])
+        self.assertNotIn("read before is shown", got["errs"])  # nothing of the tasks was read before
         self.assertIn("The tasks could not be read.", got["view"])
         self.assertNotIn("No tasks", got["view"])
+
+    def test_a_remotes_list_asked_before_a_removal_never_brings_it_back(self):
+        got = self.scenario("remotesOrder")
+        self.assertEqual(got["removedNow"]["remotes"], [4])
+        self.assertEqual((got["after"]["remotes"], got["after"]["stale"]), ([4], False))
+
+    def test_an_older_poll_answered_last_never_undoes_a_newer_one(self):
+        got = self.scenario("pollOrder")
+        self.assertEqual(got["asked"], [3, 4])
+        self.assertEqual((got["selected"], got["runnerOfB"], got["shown"]), ("/b2", "/b2", True))  # the pick stays
+        self.assertEqual(got["tasks"], [8])  # the newest tasks read, not 7 or 5 answered after it
+
+    def test_every_failing_read_of_what_is_shown_is_in_the_summary_until_read_or_left(self):
+        got = self.scenario("failures")
+        self.assertTrue(got["pipeline"].endswith("· B does not answer: timed out (pipeline)"), got["pipeline"])
+        self.assertIn("data-pipe-refresh", got["pipelineBody"])
+        self.assertEqual(got["recovered"], "1 running · 1 known")
+        self.assertTrue(got["tests"].endswith("· B: tests: timed out (tests)"), got["tests"])
+        self.assertTrue(got["log"].endswith("· B: no task 7 (task log)"), got["log"])  # the tests tab left: not said
+        self.assertEqual(got["closed"], "1 running · 1 known")
+
+    def test_reads_that_fail_keep_the_last_ones_shown_marked(self):
+        got = self.scenario("lastRead")
+        self.assertEqual((got["tasks"], got["running"]), ([7], [7]))  # the runner's own tasks error keeps them
+        self.assertIn("B: tasks: timed out (tasks)", got["summary"])
+        self.assertIn("B does not answer: reset (runner)", got["summary"])
+        self.assertIn("What was read before is shown.", got["body"])
+        self.assertIn("#7 seven", got["body"])  # still in work, as last read
+        self.assertIn("Not read: the runner does not answer.", got["neverRead"])
+        self.assertNotIn("not installed", got["neverRead"])

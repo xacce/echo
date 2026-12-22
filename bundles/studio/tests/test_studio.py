@@ -916,7 +916,6 @@ class StudiosViewTests(unittest.TestCase):
                         'v.studioFromUrl(null, "3"), v.studioFromUrl(null, null), v.studioParam(null), v.studioParam("3")]')
         self.assertEqual(got, [None, None, "4", "3", None, "local", "3"])
 
-
     def test_the_page_calls_only_what_the_proxy_forwards(self):
         """Every path studio.js asks the Studio shown through api()/q() is one the proxy forwards; the remotes are
         always this Studio's own (here(), never through a remote)."""

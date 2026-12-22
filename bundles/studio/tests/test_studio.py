@@ -539,6 +539,9 @@ class NotAStudio:
 
             def do_GET(self):
                 seen.append(self.headers.get("Authorization"))
+                # the body read first, as any server does: a socket closed with a body unread is reset (Windows), and
+                # the reset drops the answer before the caller reads it, so the answer itself would never be tried
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 answer(self)
 
             do_POST = do_GET

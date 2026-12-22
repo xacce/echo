@@ -1,0 +1,22 @@
+{
+ "task": 1107,
+ "chain": "chain/studio-remote",
+ "areas": [],
+ "tests": [
+  "echo:studio/alone",
+  "echo:studio/test_studio.AccessTests.test_an_address_as_typed",
+  "echo:studio/test_studio.AccessTests.test_another_address_needs_the_token_whatever_its_host_says",
+  "echo:studio/test_studio.AccessTests.test_this_machine_needs_no_token",
+  "echo:studio/test_studio.AccessTests.test_this_machines_own_business_is_never_answered_by_token",
+  "echo:studio/test_studio.RemoteStudioTests.test_a_remote_is_added_only_when_it_answers_with_the_token",
+  "echo:studio/test_studio.RemoteStudioTests.test_a_remote_that_stops_answering_is_a_502_naming_it",
+  "echo:studio/test_studio.RemoteStudioTests.test_shared_b_answers_another_address_only_with_the_token",
+  "echo:studio/test_studio.RemoteStudioTests.test_the_page_api_of_b_through_a",
+  "echo:studio/test_studio.RemoteStudioTests.test_the_tokens_never_leave_a",
+  "echo:studio/test_studio.ShareTests.test_share_prints_the_token_and_addresses_then_off",
+  "echo:studio/test_studio.StudiosViewTests.test_the_api_of_a_remote_goes_through_the_proxy",
+  "echo:studio/test_studio.StudiosViewTests.test_the_page_calls_only_what_the_proxy_forwards",
+  "echo:studio/test_studio.StudiosViewTests.test_the_switcher_marks_the_studio_shown_and_escapes_names",
+  "echo:studio/test_studio.TokenFileTests.test_a_settings_file_that_is_not_an_object_is_refused_untouched"
+ ]
+}

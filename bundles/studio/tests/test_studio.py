@@ -1033,8 +1033,36 @@ class PageTests(unittest.TestCase):
         self.assertEqual((got["failing"]["studio"], got["failing"]["adding"]["token"]), (None, "t"))
         self.assertIn("wrong token", got["failing"]["adding"]["error"])
         self.assertEqual((got["listFails"]["studio"], got["listFails"]["name"]), ("5", "E"))  # the returned record
+        # a switch closes the form: its answer, late, neither reopens it nor moves the page back
+        self.assertEqual((got["switchedFailing"]["studio"], got["switchedFailing"]["adding"]), ("4", None))
+        self.assertEqual(got["switchedBack"]["studio"], None)
+        self.assertIn(5, got["switchedBack"]["remotes"])
+        self.assertEqual(got["draftKept"]["adding"], {"url": "f:1"})  # a new draft survives the old add's list redraw
+        self.assertEqual(got["typedOn"]["adding"]["url"], "e:4748")  # typed during the check: kept with the error
 
     def test_a_failed_removal_keeps_the_remote_its_runner_and_the_page(self):
-        got = self.scenario("remove")
+        got = self.scenario("remove")["failed"]
         self.assertEqual((got["studio"], got["runnerOfB"], got["remotes"]), ("3", "/b", [3, 4]))
         self.assertIn("B was not removed", got["note"])
+
+    def test_a_removal_done_leaves_the_list_even_when_the_list_is_not_read(self):
+        got = self.scenario("remove")["done"]
+        self.assertEqual((got["studio"], got["remotes"], got["runnerOfB"], got["stale"]), (None, [4], None, True))
+
+    def test_a_runner_its_studio_lists_late_is_drawn_and_read_then(self):
+        got = self.scenario("offline")
+        self.assertEqual((got["before"]["shown"], got["before"]["status"]), (False, 0))
+        self.assertEqual((got["after"]["selected"], got["after"]["shown"], got["after"]["status"]), ("/b", True, 1))
+
+    def test_answers_asked_before_the_same_runner_was_shown_again_are_dropped(self):
+        got = self.scenario("again")
+        self.assertEqual((got["statusAsked"], got["startAsked"]), (2, 2))
+        self.assertEqual(got["pipeline"], {"fresh": True})  # the older status, answered last, never overwrote it
+        self.assertEqual((got["busy"], got["output"]), (True, ""))  # the older start never ended the newer one
+
+    def test_tasks_not_read_are_said_never_shown_as_none(self):
+        got = self.scenario("tasksFail")
+        self.assertTrue(got["summary"].endswith("· B does not answer: timed out"), got["summary"])
+        self.assertIn("B does not answer: timed out", got["errs"])
+        self.assertIn("The tasks could not be read.", got["view"])
+        self.assertNotIn("No tasks", got["view"])

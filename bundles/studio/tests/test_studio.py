@@ -917,6 +917,21 @@ class StudiosViewTests(unittest.TestCase):
         self.assertEqual(got, [None, None, "4", "3", None, "local", "3"])
 
 
+    def test_the_page_calls_only_what_the_proxy_forwards(self):
+        """Every path studio.js asks the Studio shown through api()/q() is one the proxy forwards; the remotes are
+        always this Studio's own (here(), never through a remote)."""
+        studio = (STATIC / "studio.js").read_text(encoding="utf-8")
+        called = set(re.findall(r'\b(?:api|q)\("/api/([a-z/]+?)/?["?]', studio))
+        self.assertTrue({"runners", "runners/details", "tasks", "tasks/log", "tests", "status"} <= called, called)
+        self.assertLessEqual(called, server.REMOTE_GET | server.REMOTE_POST)
+        self.assertIn('api("/api/runners/" + action', studio)
+        self.assertEqual(server.REMOTE_POST, {f"runners/{a}" for a in ("start", "stop", "forget")})
+        self.assertEqual(set(re.findall(r'data-act="(\w+)"', studio)), {"start", "stop", "forget"})
+        self.assertNotRegex(studio, r'\b(?:api|q)\("/api/remotes')
+        self.assertEqual(studio.count("fetch("), 1)  # every call: here(), the shown Studio's through apiPath
+        self.assertIn("here(apiPath(path, S.studio)", studio)
+
+
 @unittest.skipUnless(shutil.which("node"), "node runs the page")
 class PageTests(unittest.TestCase):
     """studio.js itself in node (tests/page_harness.js: a stand-in DOM, fetch, storage): what the page shows when
@@ -971,17 +986,3 @@ class PageTests(unittest.TestCase):
         got = self.scenario("remove")
         self.assertEqual((got["studio"], got["runnerOfB"], got["remotes"]), ("3", "/b", [3, 4]))
         self.assertIn("B was not removed", got["note"])
-
-    def test_the_page_calls_only_what_the_proxy_forwards(self):
-        """Every path studio.js asks the Studio shown through api()/q() is one the proxy forwards; the remotes are
-        always this Studio's own (here(), never through a remote)."""
-        studio = (STATIC / "studio.js").read_text(encoding="utf-8")
-        called = set(re.findall(r'\b(?:api|q)\("/api/([a-z/]+?)/?["?]', studio))
-        self.assertTrue({"runners", "runners/details", "tasks", "tasks/log", "tests", "status"} <= called, called)
-        self.assertLessEqual(called, server.REMOTE_GET | server.REMOTE_POST)
-        self.assertIn('api("/api/runners/" + action', studio)
-        self.assertEqual(server.REMOTE_POST, {f"runners/{a}" for a in ("start", "stop", "forget")})
-        self.assertEqual(set(re.findall(r'data-act="(\w+)"', studio)), {"start", "stop", "forget"})
-        self.assertNotRegex(studio, r'\b(?:api|q)\("/api/remotes')
-        self.assertEqual(studio.count("fetch("), 1)  # every call: here(), the shown Studio's through apiPath
-        self.assertIn("here(apiPath(path, S.studio)", studio)

@@ -7,17 +7,24 @@ function apiPath(path, studio) {
   return `/api/remote/${encodeURIComponent(studio)}/${path.slice("/api/".length)}`;
 }
 
+// The URL always names the Studio shown (`?studio=<id>`, this machine's `local`), so a tab reloads what it showed
+// whatever another tab picked since; storage (shared by every tab) only when the URL names none.
+const LOCAL = "local";
+const studioFromUrl = (param, stored) => (param !== null && param !== undefined ? (param && param !== LOCAL ? param : null) : stored || null);
+const studioParam = (studio) => studio || LOCAL;
+
 // The runner picked last, one per Studio: a remote's runners are not this machine's.
 const runnerKey = (studio) => (studio ? `runner@${studio}` : "runner");
 
 const studioName = (remotes, studio) => {
-  const r = studio ? remotes.find((x) => String(x.id) === String(studio)) : null;
-  return r ? r.name || r.url : "This machine";
+  if (!studio) return "This machine";
+  const r = remotes.find((x) => String(x.id) === String(studio));
+  return r ? r.name || r.url : `studio ${studio}`;  // not in the list read (yet)
 };
 
-// The header: `This machine | <remote> × | ... | + Add`, and the add form while `form` is set ({url, token, name,
-// error, busy}: what was typed survives a redraw).
-function studioBar(remotes, studio, form, h) {
+// The header: `This machine | <remote> × | ... | + Add`, the add form while `form` is set ({url, token, name,
+// error, busy}: what was typed survives a redraw) and `note`, an error of the remotes themselves (not read, not removed).
+function studioBar(remotes, studio, form, h, note) {
   const on = (id) => (String(id || "") === String(studio || "") ? "on" : "");
   const tabs = [`<button class="studio ${on(null)}" data-studio="">This machine</button>`,
     ...remotes.map((r) => `<span class="studio-remote"><button class="studio ${on(r.id)}" data-studio="${h.esc(r.id)}" title="${h.esc(r.url)}">${h.esc(r.name || r.url)}</button><button class="studio-x" data-remove="${h.esc(r.id)}" title="Remove ${h.esc(r.name || r.url)}">×</button></span>`),
@@ -29,7 +36,7 @@ function studioBar(remotes, studio, form, h) {
       <button class="primary" type="submit" ${form.busy ? "disabled" : ""}>${form.busy ? "Checking…" : "Add"}</button>
       <button type="button" data-add-cancel>Cancel</button>
       ${form.error ? `<span class="err">${h.esc(form.error)}</span>` : ""}</form>` : "";
-  return `<div class="studios">${tabs.join("")}</div>${add}`;
+  return `<div class="studios">${tabs.join("")}${note ? `<span class="err">${h.esc(note)}</span>` : ""}</div>${add}`;
 }
 
-if (typeof module !== "undefined") module.exports = {apiPath, runnerKey, studioName, studioBar};
+if (typeof module !== "undefined") module.exports = {apiPath, runnerKey, studioName, studioBar, studioFromUrl, studioParam, LOCAL};

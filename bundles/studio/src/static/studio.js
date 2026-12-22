@@ -5,10 +5,10 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const url = new URLSearchParams(location.search);
 
-const firstStudio = url.get("studio") || localStorage.getItem("studio") || null;  // null: this machine's
+const firstStudio = studioFromUrl(url.get("studio"), localStorage.getItem("studio"));  // null: this machine's
 
 const S = {
-  studio: firstStudio, remotes: [], adding: null,
+  studio: firstStudio, remotes: [], remotesRead: false, adding: null, note: "",
   runners: [], selected: url.get("root") || localStorage.getItem(runnerKey(firstStudio)), tab: url.get("tab") || "pipeline",
   task: Number(url.get("task")) || null, busy: false, output: "",
   detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null, testSort: null,
@@ -65,11 +65,11 @@ const said = (error) => {
 
 function saveUrl() {
   const u = new URLSearchParams();
-  if (S.studio) u.set("studio", S.studio);
+  u.set("studio", studioParam(S.studio));
   if (S.selected) u.set("root", S.selected);
   if (S.selected && S.tab !== "pipeline") u.set("tab", S.tab);
   if (S.task) u.set("task", S.task);
-  history.replaceState(null, "", u.toString() ? "?" + u : location.pathname);
+  history.replaceState(null, "", "?" + u);
 }
 
 // --- runners ---
@@ -104,8 +104,8 @@ async function loadList() {
 
 // the runner shown, everything read of the one before dropped
 function reset(root) {
-  Object.assign(S, {selected: root, output: "", detail: null, data: null, dataKey: "", task: null, log: null, scale: null,
-                    tests: null, testSort: null, pipeline: null, pipelineLoading: false, running: new Map()});
+  Object.assign(S, {selected: root, output: "", busy: false, detail: null, data: null, dataKey: "", task: null, log: null,
+                    scale: null, tests: null, testSort: null, pipeline: null, pipelineLoading: false, running: new Map()});
   S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
 }
 
@@ -120,13 +120,18 @@ function select(root) {
   if (S.tab === "pipeline") loadPipeline();
 }
 
+// start / stop / forget the runner shown; the answer belongs to the Studio and runner it was asked of: dropped when
+// another one is shown meanwhile (reset clears busy)
 async function act(action) {
   if (action === "forget" && !confirm("Forget this runner? It comes back when it starts again.")) return;
+  const at = view();
   S.busy = true; renderHead();
-  try { const r = await api("/api/runners/" + action, {root: S.selected}); S.output = r.output || r.error || ""; }
-  catch { S.output = NO_ANSWER; }
-  finally { S.busy = false; }
-  if (action === "forget") { await loadList(); return select(null); }
+  let r;
+  try { r = await api("/api/runners/" + action, {root: S.selected}); } catch { r = {error: NO_ANSWER}; }
+  if (at !== view()) return;
+  S.busy = false;
+  S.output = r.output || (r.error ? said(r.error) : "");
+  if (action === "forget" && r.ok) { select(null); return loadList(); }  // a failed forget keeps it, with the error
   setTimeout(() => { loadList(); loadDetail(); }, 1500);
   renderHead();
 }
@@ -612,14 +617,28 @@ function renderTests(body) {
 
 // --- studios: this machine's and other machines' (`studio share` there), switched in the header ---
 
+// the saved remotes; false when this Studio did not answer (the list kept, never taken for empty)
 async function loadRemotes() {
-  try { const list = await here("/api/remotes"); S.remotes = Array.isArray(list) ? list : []; } catch { S.remotes = []; }
+  let list;
+  try { list = await here("/api/remotes"); } catch { list = null; }
+  const read = Array.isArray(list);
+  if (read) S.remotes = list;
+  S.remotesRead = S.remotesRead || read;
+  S.note = read ? "" : "The saved studios could not be read: " + NO_ANSWER;
   renderStudios();
+  return read;
+}
+
+// the Studio shown is not among the saved ones read (removed meanwhile, in another tab): this machine's instead
+function dropUnknown() {
+  if (!S.studio || S.remotes.some((r) => String(r.id) === String(S.studio))) return false;
+  switchStudio(null);
+  return true;
 }
 
 function renderStudios() {
   const el = $("studios");
-  el.innerHTML = studioBar(S.remotes, S.studio, S.adding, {esc});
+  el.innerHTML = studioBar(S.remotes, S.studio, S.adding, {esc}, S.note);
   for (const b of el.querySelectorAll("[data-studio]")) b.onclick = () => switchStudio(b.dataset.studio || null);
   for (const b of el.querySelectorAll("[data-remove]")) b.onclick = () => removeStudio(b.dataset.remove);
   el.querySelector("[data-add]").onclick = () => { S.adding = {}; renderStudios(); el.querySelector("[name=url]").focus(); };
@@ -629,21 +648,31 @@ function renderStudios() {
   form.querySelector("[data-add-cancel]").onclick = () => { S.adding = null; renderStudios(); };
 }
 
+// a remote added once it answers; the form and the page follow only while this submission is still the form's (not
+// cancelled, not submitted again) and the page shows the Studio it was submitted from
 async function addStudio(form) {
-  const typed = Object.fromEntries(new FormData(form));
-  S.adding = {...typed, busy: true}; renderStudios();
+  const typed = Object.fromEntries(new FormData(form)), from = S.studio;
+  const mine = S.adding = {...typed, busy: true};
+  renderStudios();
   let r;
   try { r = await here("/api/remotes/add", typed); } catch { r = {error: NO_ANSWER}; }
-  if (!r || r.error || !r.id) { S.adding = {...typed, error: (r && r.error) || NO_ANSWER}; return renderStudios(); }
-  S.adding = null;
-  await loadRemotes();
-  switchStudio(String(r.id));
+  const ok = r && !r.error && r.id;
+  if (ok && !(await loadRemotes()) && !S.remotes.some((x) => x.id === r.id)) {
+    S.remotes = [...S.remotes, {id: r.id, name: r.name, url: r.url}];  // saved: shown under its own name anyway
+  }
+  if (S.adding !== mine) return ok ? renderStudios() : undefined;
+  S.adding = ok ? null : {...typed, error: (r && r.error) || NO_ANSWER};
+  renderStudios();
+  if (ok && S.studio === from) switchStudio(String(r.id));
 }
 
 async function removeStudio(id) {
-  if (!confirm(`Remove ${studioName(S.remotes, id)} from this Studio? It can be added again with its token.`)) return;
-  try { await here("/api/remotes/remove", {id: Number(id)}); } catch {}
-  localStorage.removeItem(runnerKey(id));
+  const name = studioName(S.remotes, id);
+  if (!confirm(`Remove ${name} from this Studio? It can be added again with its token.`)) return;
+  let r;
+  try { r = await here("/api/remotes/remove", {id: Number(id)}); } catch { r = {error: NO_ANSWER}; }
+  if (!r || r.error) { S.note = `${name} was not removed: ${(r && r.error) || NO_ANSWER}`; return renderStudios(); }
+  localStorage.removeItem(runnerKey(id));  // removed (or gone already): nothing of it stays
   if (String(S.studio) === String(id)) switchStudio(null);
   await loadRemotes();
 }
@@ -678,15 +707,9 @@ async function show() {
 
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) closeTask(); });
 
-loadRemotes().then(() => {
-  if (S.studio && !S.remotes.some((r) => String(r.id) === String(S.studio))) {  // removed meanwhile: this machine's
-    S.studio = null;
-    localStorage.removeItem("studio");
-    reset(localStorage.getItem(runnerKey(null)));
-    renderStudios();
-  }
-  show();
-});
+// an unread list proves nothing: the Studio shown stays until a list read says it is gone
+loadRemotes().then((read) => { if (!(read && dropUnknown())) { saveUrl(); show(); } });
+setInterval(() => { if (!S.remotesRead) loadRemotes().then((read) => read && dropUnknown()); }, 3000);
 setInterval(loadList, 3000);
 setInterval(loadDetail, 5000);
 setInterval(loadTasks, 8000);

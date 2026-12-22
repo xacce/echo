@@ -20,11 +20,13 @@ only unless shared. Runners beat to it every 10 s; one gone for 30 s is shown as
 forgotten. Data: the machine stores studio:runners (studio.db: runners, remotes) and studio:log. Machine settings
 (ECHO_HOME/settings.json, "studio"): port, autostart, enabled (false: runners leave Studio alone), token.
 
-Shared (token set): Studio listens on every address, port 80 still on 127.0.0.1 only. This machine's browser and
-runners (a loopback client with a local Host) need no token; any other request carries `Authorization: Bearer
-<token>`, else 403; beats, exit and the remotes are never answered by token. Another machine adds this one on its
-Studio page (`+ Add`: http://<name or IP>:<port> and the token); its page then calls this Studio through its own
-(`/api/remote/<id>/...`). Both machines need a Studio of this contract.
+Shared (the machine's token set; only ECHO_HOME/settings.json counts, never a project's configure): Studio listens
+on every address; port 80 (also as studio.port) stays on 127.0.0.1 only and is never shared. `share` reports the new
+mode only once the restarted Studio answers in it. This machine's browser and runners (a loopback client with a local
+Host) need no token; any other request carries `Authorization: Bearer <token>`, else 403; beats, exit and the remotes
+are never answered by token. Another machine adds this one on its Studio page (`+ Add`: http://<name or IP>:<port>
+and the token); its page then calls this Studio through its own (`/api/remote/<id>/...`). Both machines need a Studio
+of this contract.
 """
 import argparse
 import json
@@ -34,7 +36,7 @@ import socket
 import subprocess
 import webbrowser
 
-from . import autostart, beacon
+from . import autostart, beacon, sharing
 
 
 def _args(argv, prog: str, *flags) -> argparse.Namespace:
@@ -104,11 +106,22 @@ def feed(api, argv) -> int:
 
 def share(api, argv) -> int:
     a = _args(argv, "share", ("--off", {"action": "store_true"}))
-    token = set_token(api, not a.off)
-    print(beacon.start(api, force=True))  # the server reads the token when it starts
-    if not beacon.health(api):
-        return 1
     p = beacon.port(api)
+    if not a.off and p == sharing.LOCAL_PORT:  # before anything is written: port 80 is never shared
+        raise api.EchoError(f"Studio on port {p} is this machine's only: set the machine setting studio.port to "
+                            f"another port to share it")
+    with sharing.lock(api):  # two shares at once: one token, one restart, the same answer
+        token = "" if a.off else sharing.machine_token(api) or secrets.token_urlsafe(24)
+        sharing.set_token(api, token)
+        before = beacon.health(api)
+        print(beacon.start(api, force=True))  # the server reads the token when it starts
+        after = beacon.health(api)
+    mode = "shared" if token else "this machine's only"
+    if not after or before and after.get("pid") == before.get("pid") or after.get("shared") != bool(token):
+        state = "does not answer" if not after else f"pid {after.get('pid')}, shared: {bool(after.get('shared'))}"
+        print(f"Studio was not restarted {mode} ({state}): stop it (`studio stop`) and run "
+              f"`studio share{' --off' if a.off else ''}` again")
+        return 1
     if a.off:
         print(f"Studio is this machine's only again: 127.0.0.1:{p}")
         return 0
@@ -118,34 +131,6 @@ def share(api, argv) -> int:
         print(f"  address: http://{address}:{p}")
     print(f"  token:   {token}")
     return 0
-
-
-def set_token(api, shared: bool) -> str:
-    """The machine setting `token` in ECHO_HOME/settings.json, every other key kept: shared, the one there or a new
-    one (made once); not shared, removed (the default ""). Returns it."""
-    path = api.machine / "settings.json"
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        doc = {}
-    except ValueError as e:
-        raise api.EchoError(f"{path}: {e}")
-    if not isinstance(doc, dict) or not isinstance(doc.get("studio", {}), dict):
-        raise api.EchoError(f"{path}: expected an object with a studio object")
-    studio = doc.setdefault("studio", {})
-    old = studio.get("token") if isinstance(studio.get("token"), str) else ""
-    token = (old or secrets.token_urlsafe(24)) if shared else ""
-    if token == old and (token or "token" not in studio):
-        return token
-    if token:
-        studio["token"] = token
-    else:
-        studio.pop("token", None)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
-    return token
 
 
 def addresses() -> list[str]:

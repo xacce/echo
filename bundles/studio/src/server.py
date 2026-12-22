@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from . import sharing
 from .beacon import client_of
 
 DEAD_AFTER = 30  # seconds without a beat: the runner is gone
@@ -39,14 +40,25 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS runners (root TEXT PRIMARY KEY, name TEXT, host TEXT, pid INTEGER, started TEXT,
     last_beat TEXT, stopped INTEGER NOT NULL DEFAULT 0, threads INTEGER, busy INTEGER, version TEXT, python TEXT,
     path TEXT, first_seen TEXT NOT NULL, forgotten INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS remotes (id INTEGER PRIMARY KEY, name TEXT, url TEXT, token TEXT, added TEXT);
+CREATE TABLE IF NOT EXISTS remotes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, url TEXT, token TEXT,
+    added TEXT);
 """
 BEAT_FIELDS = ("name", "host", "pid", "started", "threads", "busy", "version", "python", "path")
 STATIC = Path(__file__).resolve().parent / "static"
 STATIC_FILES = {"studio.js": "text/javascript; charset=utf-8", "tests_view.js": "text/javascript; charset=utf-8",
                 "pipeline_view.js": "text/javascript; charset=utf-8", "studios_view.js": "text/javascript; charset=utf-8",
                 "studio.css": "text/css; charset=utf-8"}
-DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # a remote Studio: never the system's proxy
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A Studio never redirects: one that does is not answered for, and the token never follows it elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# a remote Studio: never the system's proxy, never a redirect
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
 def now() -> str:
@@ -116,6 +128,7 @@ class DB:
         return dict(r) if r else None
 
     def add_remote(self, name: str, url: str, token: str) -> int:
+        """Its id is never reused (AUTOINCREMENT): a page or link of a removed remote reaches no other one."""
         with self.lock, self.connect() as c:
             return c.execute("INSERT INTO remotes (name, url, token, added) VALUES (?, ?, ?, ?)",
                              (name, url, token, now())).lastrowid
@@ -266,22 +279,28 @@ class Unreachable(Exception):
 
 def remote_call(remote: dict, path: str, query: str = "", body: dict | None = None,
                 timeout: float = REMOTE_TIMEOUT) -> tuple[int, bytes, str]:
-    """`<url>/api/<path>` of a remote Studio with its token, straight (no system proxy): its status, body and
-    content type, an error status too; Unreachable when it does not answer."""
+    """`<url>/api/<path>` of a remote Studio with its token, straight (no system proxy, no redirect): its status, body
+    and content type, an error status too; Unreachable when it does not answer in full or answers with a redirect."""
     req = urllib.request.Request(f"{remote['url']}/api/{path}" + (f"?{query}" if query else ""),
                                  data=None if body is None else json.dumps(body).encode("utf-8"),
                                  headers={"Authorization": f"Bearer {remote['token']}",
                                           "Content-Type": "application/json"})
     try:
-        with DIRECT.open(req, timeout=timeout) as r:
-            return r.status, r.read(), r.headers.get("Content-Type", "application/json")
+        r = DIRECT.open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
-        with e:
-            return e.code, e.read(), e.headers.get("Content-Type", "application/json")
+        r = e  # an error status: its body is the answer
     except urllib.error.URLError as e:
         raise Unreachable(str(e.reason)) from e
     except (OSError, ValueError, http.client.HTTPException) as e:  # a timeout, a reset, a broken answer
         raise Unreachable(str(e) or type(e).__name__) from e
+    with r:
+        if 300 <= r.status < 400:
+            raise Unreachable(f"it redirects to {r.headers.get('Location') or 'elsewhere'}; a Studio never does")
+        try:
+            data = r.read()
+        except (OSError, ValueError, http.client.HTTPException) as e:  # the answer broke off
+            raise Unreachable(f"its answer broke off ({type(e).__name__}: {e})") from e
+        return r.status, data, r.headers.get("Content-Type", "application/json")
 
 
 def check_remote(url: str, token: str, contract: int) -> str | None:
@@ -308,7 +327,7 @@ class Handler(BaseHTTPRequestHandler):
     db: DB
     stop: threading.Event
     about: dict  # /api/health: contract (what runners compare), version (the unit's hash), pid
-    token: str  # the machine setting: another machine's Studio brings it; "" shares nothing
+    token: str  # the machine's token when Studio listens on every address: another machine's Studio brings it
 
     def log_message(self, *args) -> None:  # quiet: no console under autostart
         pass
@@ -462,17 +481,20 @@ class Server(ThreadingHTTPServer):
 
 def serve(api, port: int | None = None) -> int:
     """Serves until /api/exit. The port must bind (else another Studio runs: exit 1); on every address when the
-    machine shares Studio (a token set), else on 127.0.0.1. Port 80, for http://echo.localhost without a port, only
-    with the default port and only on 127.0.0.1; taken (also by a Studio being replaced): tried again every 10 s."""
+    machine shares Studio (its machine token set, sharing.bind_host), else on 127.0.0.1 and answering no token. Port
+    80, for http://echo.localhost without a port, only with the default port and only on 127.0.0.1; taken (also by a
+    Studio being replaced): tried again every 10 s."""
     port = port or api.settings["port"]
-    token = api.settings["token"]
+    host = sharing.bind_host(port, sharing.machine_token(api))
+    token = sharing.machine_token(api) if host == sharing.EVERY else ""
     stop = threading.Event()
-    # version: a text, so a runner from before units (it compares a number) never takes this Studio for older
-    about = {"contract": api.unit.contract, "version": api.unit.version, "pid": os.getpid()}
+    # version: a text, so a runner from before units (it compares a number) never takes this Studio for older;
+    # shared: what `studio share` confirms after the restart
+    about = {"contract": api.unit.contract, "version": api.unit.version, "pid": os.getpid(), "shared": bool(token)}
     handler = type("H", (Handler,), {"db": DB(api.store("runners").path / "studio.db"), "stop": stop, "about": about,
                                      "token": token})
     try:
-        servers = [Server(("0.0.0.0" if token else "127.0.0.1", port), handler)]
+        servers = [Server((host, port), handler)]
     except OSError as e:
         print(f"studio: port {port} is taken ({e})", file=sys.stderr)
         return 1
@@ -486,7 +508,7 @@ def serve(api, port: int | None = None) -> int:
     def port80() -> None:
         while not stop.is_set():
             try:
-                s = Server(("127.0.0.1", 80), handler)
+                s = Server((sharing.LOOPBACK, sharing.LOCAL_PORT), handler)
             except OSError:
                 stop.wait(10)
                 continue

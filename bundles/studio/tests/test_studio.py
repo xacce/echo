@@ -759,6 +759,8 @@ class RemoteStudioTests(TestCase):
                 request(self.pb, "GET", "/api/health", address=ip, token=self.TOKEN)
             except ConnectionRefusedError:
                 break
+            except ConnectionResetError:  # caught while it closes that socket
+                pass
             self.assertLess(time.monotonic(), end, "B still listens on every address")
             time.sleep(0.1)
         self.assertFalse(request(self.pb, "GET", "/api/health")[1]["shared"])  # still B's own browser's

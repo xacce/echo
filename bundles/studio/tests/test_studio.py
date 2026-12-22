@@ -560,11 +560,17 @@ class RemoteStudioTests(TestCase):
         self.assertEqual(request(self.pb, "GET", "/api/runners", address=ip, host=spoofed, token="wrong")[0], 403)
         status, h = request(self.pb, "GET", "/api/health", address=ip, host=f"{ip}:{self.pb}", token=self.TOKEN)
         self.assertEqual((status, h["contract"]), (200, self.api_b.unit.contract))
+        self.assertEqual(request(self.pb, "POST", "/api/beat", {"root": str(self.a.root), "name": "on-b"})[0], 200)
+        status, runners = request(self.pb, "GET", "/api/runners", address=ip, host=spoofed, token=self.TOKEN)
+        self.assertEqual((status, [r["name"] for r in runners]), (200, ["on-b"]))
         self.assertEqual(request(self.pb, "POST", "/api/exit", {}, address=ip, token=self.TOKEN)[0], 403)
         self.assertEqual(request(self.pb, "POST", "/api/beat", {"root": "x"}, address=ip, token=self.TOKEN)[0], 403)
         self.assertEqual(request(self.pb, "GET", "/api/health")[0], 200)  # B's own browser: no token, still up
         with self.assertRaises(ConnectionRefusedError):  # A shares nothing: it listens on 127.0.0.1 only
             request(self.pa, "GET", "/api/health", address=ip)
+        status, r = request(self.pa, "GET", "/api/runners", host="b.lan", token=self.TOKEN)  # no token set: none fits
+        self.assertEqual(status, 403)
+        self.assertIn("shares nothing", r["error"])
 
     def test_a_remote_is_added_only_when_it_answers_with_the_token(self):
         ip = self.lan()

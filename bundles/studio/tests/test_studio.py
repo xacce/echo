@@ -680,12 +680,16 @@ class ShareTests(TestCase):
             with self.assertRaises(ConnectionRefusedError):
                 request(self.port, "GET", "/api/health", address=ip, token=token)
 
+
+@tags("cpu-low")
+class TokenFileTests(TestCase):
     def test_a_settings_file_that_is_not_an_object_is_refused_untouched(self):
-        (self.p.home / "settings.json").write_text('{"studio": [1]}', encoding="utf-8")
+        p = self.project(units=["studio"])
+        (p.home / "settings.json").write_text('{"studio": [1]}', encoding="utf-8")
         with self.assertRaises(Exception) as e:
-            cli.set_token(self.p.api("studio"), True)
+            cli.set_token(p.api("studio"), True)
         self.assertIn("studio object", str(e.exception))
-        self.assertEqual((self.p.home / "settings.json").read_text(encoding="utf-8"), '{"studio": [1]}')
+        self.assertEqual((p.home / "settings.json").read_text(encoding="utf-8"), '{"studio": [1]}')
 
 
 @unittest.skipUnless(shutil.which("node"), "node runs the studio switcher's pure functions")

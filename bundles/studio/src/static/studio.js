@@ -1,11 +1,15 @@
-// echo studio: the runners of this machine; a project's overview, tasks, task graph, backlog, tests and problems. Read
-// only, except start / stop / forget a runner.
+// echo studio: the runners of this machine, or of another machine's Studio through this one (the header's switcher,
+// studios_view.js); a project's overview, tasks, task graph, backlog, tests and problems. Read only, except start /
+// stop / forget a runner and adding / removing a remote Studio.
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const url = new URLSearchParams(location.search);
 
+const firstStudio = url.get("studio") || localStorage.getItem("studio") || null;  // null: this machine's
+
 const S = {
-  runners: [], selected: url.get("root") || localStorage.getItem("runner"), tab: url.get("tab") || "pipeline",
+  studio: firstStudio, remotes: [], adding: null,
+  runners: [], selected: url.get("root") || localStorage.getItem(runnerKey(firstStudio)), tab: url.get("tab") || "pipeline",
   task: Number(url.get("task")) || null, busy: false, output: "",
   detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null, testSort: null,
   pipeline: null, pipelineLoading: false,
@@ -43,14 +47,25 @@ function dur(sec) {
 }
 const runnerState = (r) => r.missing ? ["gone", "folder gone"] : r.alive ? ["on", "running"] : ["", "not running"];
 
-async function api(path, body) {
+// This Studio's own API (its remotes); `api`: the API of the Studio shown, a remote one's through the proxy
+async function here(path, body) {
   const r = await fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {});
   return r.json();
 }
+const api = (path, body) => here(apiPath(path, S.studio), body);
 const q = (path) => api(path + (path.includes("?") ? "&" : "?") + "root=" + encodeURIComponent(S.selected));
+// what a load was for: its answer is dropped when the Studio or the runner shown changed meanwhile
+const view = () => `${S.studio || ""}\n${S.selected || ""}`;
+const NO_ANSWER = "Studio does not answer";  // this one: a remote's answers come through it
+// an error of the Studio shown, with its name (the proxy's "<name> does not answer: ..." has it already)
+const said = (error) => {
+  const name = studioName(S.remotes, S.studio);
+  return !S.studio || String(error).startsWith(name) ? String(error) : `${name}: ${error}`;
+};
 
 function saveUrl() {
   const u = new URLSearchParams();
+  if (S.studio) u.set("studio", S.studio);
   if (S.selected) u.set("root", S.selected);
   if (S.selected && S.tab !== "pipeline") u.set("tab", S.tab);
   if (S.task) u.set("task", S.task);
@@ -61,7 +76,18 @@ function saveUrl() {
 
 async function loadList() {
   if (document.hidden && S.runners.length) return;
-  try { S.runners = await api("/api/runners"); } catch { $("summary").textContent = "Studio does not answer"; return; }
+  const studio = S.studio;
+  let list;
+  try { list = await api("/api/runners"); } catch { list = null; }
+  if (studio !== S.studio) return;
+  if (!Array.isArray(list)) {
+    const text = list && list.error ? said(list.error) : NO_ANSWER;
+    $("summary").textContent = text;
+    if (!S.runners.length) $("list").innerHTML = `<div class="empty dim">${esc(text)}</div>`;
+    return;
+  }
+  S.runners = list;
+  const where = S.studio ? `on ${esc(studioName(S.remotes, S.studio))}` : "on this machine";
   $("summary").textContent = `${S.runners.filter((r) => r.alive).length} running · ${S.runners.length} known`;
   $("list").innerHTML = S.runners.length ? S.runners.map((r) => {
     const [cls, word] = runnerState(r);
@@ -69,19 +95,24 @@ async function loadList() {
     return `<div class="runner ${r.root === S.selected ? "sel" : ""}" data-root="${esc(r.root)}">
       <span class="dot ${cls}"></span><span class="name">${esc(r.name || r.root)}</span>
       <span class="sub dim">${esc(word)} · ${esc(extra)}</span><span class="sub dim mono">${esc(r.root)}</span></div>`;
-  }).join("") : `<div class="empty dim">No runner has started on this machine yet.<br>Start one in a project:
+  }).join("") : `<div class="empty dim">No runner has started ${where} yet.<br>Start one in a project:
       <span class="mono">python _echo/echo.py run runner start</span></div>`;
   for (const el of document.querySelectorAll(".runner")) el.onclick = () => select(el.dataset.root);
   if (S.selected && !S.runners.some((r) => r.root === S.selected)) return select(null);
   renderHead();
 }
 
+// the runner shown, everything read of the one before dropped
+function reset(root) {
+  Object.assign(S, {selected: root, output: "", detail: null, data: null, dataKey: "", task: null, log: null, scale: null,
+                    tests: null, testSort: null, pipeline: null, pipelineLoading: false, running: new Map()});
+  S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
+}
+
 function select(root) {
   if (root === S.selected && $("head")) return;
-  Object.assign(S, {selected: root, output: "", detail: null, data: null, dataKey: "", task: null, log: null, scale: null,
-                    tests: null, testSort: null, pipeline: null, pipelineLoading: false});
-  S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
-  root ? localStorage.setItem("runner", root) : localStorage.removeItem("runner");
+  reset(root);
+  root ? localStorage.setItem(runnerKey(S.studio), root) : localStorage.removeItem(runnerKey(S.studio));
   closeTask();
   for (const el of document.querySelectorAll(".runner")) el.classList.toggle("sel", el.dataset.root === root);
   renderShell();
@@ -93,6 +124,7 @@ async function act(action) {
   if (action === "forget" && !confirm("Forget this runner? It comes back when it starts again.")) return;
   S.busy = true; renderHead();
   try { const r = await api("/api/runners/" + action, {root: S.selected}); S.output = r.output || r.error || ""; }
+  catch { S.output = NO_ANSWER; }
   finally { S.busy = false; }
   if (action === "forget") { await loadList(); return select(null); }
   setTimeout(() => { loadList(); loadDetail(); }, 1500);
@@ -149,10 +181,10 @@ function renderHead() {
 
 async function loadDetail() {
   if (!S.selected || document.hidden && S.detail) return;
-  const root = S.selected;
+  const at = view();
   let d = {};
-  try { d = await q("/api/runners/details"); } catch {}
-  if (root !== S.selected) return;
+  try { d = await q("/api/runners/details"); } catch { d = {error: NO_ANSWER}; }
+  if (at !== view()) return;
   S.detail = d;
   const runs = (d.status || {}).runs || [], before = [...S.running.keys()].join();
   S.running = new Map(runs.map((x) => [x.task, x]));
@@ -163,10 +195,10 @@ async function loadDetail() {
 
 async function loadTasks() {
   if (!S.selected || document.hidden && S.data) return;
-  const root = S.selected;
+  const at = view();
   let d;
   try { d = await q("/api/tasks"); } catch { return; }
-  if (root !== S.selected) return;
+  if (at !== view()) return;
   const key = JSON.stringify(d);
   if (key === S.dataKey) return;
   S.data = d; S.dataKey = key;
@@ -190,6 +222,7 @@ function statusOrder() {
 
 function errors() {
   const out = [];
+  for (const d of [S.detail, S.data]) if (d && d.error) out.push(d.error === NO_ANSWER ? d.error : said(d.error));
   for (const [k, v] of [["status", S.detail && S.detail.status], ["events", S.detail && S.detail.events],
                         ["tasks", S.data && S.data.tasks]]) if (v && v.error) out.push(`${k}: ${v.error}`);
   if ((S.detail && S.detail.missing) || (S.data && S.data.missing)) out.push("The project folder is gone.");
@@ -233,12 +266,12 @@ function renderBody(full) {
 
 async function loadPipeline() {
   if (!S.selected || S.pipelineLoading) return;
-  const root = S.selected;
+  const at = view();
   S.pipelineLoading = true;
   let d;
-  try { d = await q("/api/status"); } catch { d = {error: "Studio does not answer"}; }
+  try { d = await q("/api/status"); } catch { d = {error: NO_ANSWER}; }
+  if (at !== view()) return;
   S.pipelineLoading = false;
-  if (root !== S.selected) return;
   S.pipeline = d;
   if (S.tab === "pipeline") renderBody(false);
 }
@@ -491,8 +524,9 @@ async function loadLog() {
   S.log = "loading";
   renderTask();
   let log;
-  try { log = await q("/api/tasks/log?id=" + id); } catch { log = {error: "Studio does not answer"}; }
-  if (S.task !== id) return;
+  const at = view();
+  try { log = await q("/api/tasks/log?id=" + id); } catch { log = {error: NO_ANSWER}; }
+  if (S.task !== id || at !== view()) return;
   S.log = log;
   renderTask();
 }
@@ -552,10 +586,10 @@ function renderTask() {
 
 async function loadTests() {
   if (!S.selected || S.tab !== "tests" || document.hidden && S.tests) return;
-  const root = S.selected;
+  const at = view();
   let d;
   try { d = await q("/api/tests"); } catch { return; }
-  if (root !== S.selected) return;
+  if (at !== view()) return;
   S.tests = d;
   if (S.tab === "tests") renderBody(false);
 }
@@ -563,6 +597,7 @@ async function loadTests() {
 function renderTests(body) {
   const d = S.tests;
   if (!d) { body.innerHTML = `<div class="empty dim">Loading…</div>`; loadTests(); return; }
+  if (d.error) { body.innerHTML = `<section class="part err">${esc(said(d.error))}</section>`; return; }
   if (d.tests && d.tests.error) { body.innerHTML = `<section class="part err">${esc(d.tests.error)}</section>`; return; }
   const list = Array.isArray(d.tests) ? d.tests : [];
   if (!list.length) { body.innerHTML = `<div class="empty dim">No tests in this project.</div>`; return; }
@@ -575,14 +610,82 @@ function renderTests(body) {
   };
 }
 
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) closeTask(); });
+// --- studios: this machine's and other machines' (`studio share` there), switched in the header ---
 
-loadList().then(() => {
+async function loadRemotes() {
+  try { const list = await here("/api/remotes"); S.remotes = Array.isArray(list) ? list : []; } catch { S.remotes = []; }
+  renderStudios();
+}
+
+function renderStudios() {
+  const el = $("studios");
+  el.innerHTML = studioBar(S.remotes, S.studio, S.adding, {esc});
+  for (const b of el.querySelectorAll("[data-studio]")) b.onclick = () => switchStudio(b.dataset.studio || null);
+  for (const b of el.querySelectorAll("[data-remove]")) b.onclick = () => removeStudio(b.dataset.remove);
+  el.querySelector("[data-add]").onclick = () => { S.adding = {}; renderStudios(); el.querySelector("[name=url]").focus(); };
+  const form = el.querySelector("[data-add-form]");
+  if (!form) return;
+  form.onsubmit = (e) => { e.preventDefault(); addStudio(form); };
+  form.querySelector("[data-add-cancel]").onclick = () => { S.adding = null; renderStudios(); };
+}
+
+async function addStudio(form) {
+  const typed = Object.fromEntries(new FormData(form));
+  S.adding = {...typed, busy: true}; renderStudios();
+  let r;
+  try { r = await here("/api/remotes/add", typed); } catch { r = {error: NO_ANSWER}; }
+  if (!r || r.error || !r.id) { S.adding = {...typed, error: (r && r.error) || NO_ANSWER}; return renderStudios(); }
+  S.adding = null;
+  await loadRemotes();
+  switchStudio(String(r.id));
+}
+
+async function removeStudio(id) {
+  if (!confirm(`Remove ${studioName(S.remotes, id)} from this Studio? It can be added again with its token.`)) return;
+  try { await here("/api/remotes/remove", {id: Number(id)}); } catch {}
+  localStorage.removeItem(runnerKey(id));
+  if (String(S.studio) === String(id)) switchStudio(null);
+  await loadRemotes();
+}
+
+// another Studio shown: its runner picked last there, nothing of the one before kept
+function switchStudio(id) {
+  if (String(id || "") === String(S.studio || "")) return;
+  S.studio = id || null;
+  S.studio ? localStorage.setItem("studio", S.studio) : localStorage.removeItem("studio");
+  closeTask();
+  reset(localStorage.getItem(runnerKey(S.studio)));
+  S.runners = [];
+  renderStudios();
+  $("summary").textContent = "";
+  $("list").innerHTML = `<div class="empty dim">Loading…</div>`;
+  $("detail").innerHTML = `<div class="empty dim">Pick a runner.</div>`;
+  saveUrl();
+  show();
+}
+
+// the Studio picked: its runners, then the runner picked last there
+async function show() {
+  const studio = S.studio;
+  await loadList();
+  if (studio !== S.studio) return;
   if (S.selected && S.runners.some((r) => r.root === S.selected)) {
     renderShell(); loadDetail(); loadTasks();
     if (S.tab === "pipeline") loadPipeline();
     if (S.task) renderTask();
   }
+}
+
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) closeTask(); });
+
+loadRemotes().then(() => {
+  if (S.studio && !S.remotes.some((r) => String(r.id) === String(S.studio))) {  // removed meanwhile: this machine's
+    S.studio = null;
+    localStorage.removeItem("studio");
+    reset(localStorage.getItem(runnerKey(null)));
+    renderStudios();
+  }
+  show();
 });
 setInterval(loadList, 3000);
 setInterval(loadDetail, 5000);

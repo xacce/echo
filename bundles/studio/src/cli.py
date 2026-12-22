@@ -6,18 +6,32 @@
   status            does Studio answer: its contract, version and address
   stop              ask Studio to exit (autostart brings it back at the next logon)
   remove            stop Studio and remove its autostart entry; its data stays
+  share [--off]     let other machines' Studios look into this one: makes the machine's token once, restarts
+                    Studio on every address, prints the token and the addresses to add on the other machine (on
+                    Windows also opens the port in the firewall, or prints the command for an administrator);
+                    --off: clears the token, Studio is this machine's only again
   serve [--port N]  run the server in this process (what autostart and start run)
   feed <unit> <command> [args]
                     what Studio reads from a project: the unit's command with --json, or {"absent": unit} when
                     this project's set has no such unit
 
 Address: http://echo.localhost:<port> (default 4747; also http://echo.localhost when port 80 is free); 127.0.0.1
-only. Runners beat to it every 10 s; one gone for 30 s is shown as not running and stays until forgotten. Data: the
-machine stores studio:runners (studio.db) and studio:log. Machine settings (ECHO_HOME/settings.json, "studio"):
-port, autostart, enabled (false: runners leave Studio alone).
+only unless shared. Runners beat to it every 10 s; one gone for 30 s is shown as not running and stays until
+forgotten. Data: the machine stores studio:runners (studio.db: runners, remotes) and studio:log. Machine settings
+(ECHO_HOME/settings.json, "studio"): port, autostart, enabled (false: runners leave Studio alone), token.
+
+Shared (token set): Studio listens on every address, port 80 still on 127.0.0.1 only. This machine's browser and
+runners (a loopback client with a local Host) need no token; any other request carries `Authorization: Bearer
+<token>`, else 403; beats, exit and the remotes are never answered by token. Another machine adds this one on its
+Studio page (`+ Add`: http://<name or IP>:<port> and the token); its page then calls this Studio through its own
+(`/api/remote/<id>/...`). Both machines need a Studio of this contract.
 """
 import argparse
 import json
+import os
+import secrets
+import socket
+import subprocess
 import webbrowser
 
 from . import autostart, beacon
@@ -86,3 +100,80 @@ def feed(api, argv) -> int:
         print(json.dumps({"absent": unit}))
         return 0
     return api.run(unit, command, [*rest, "--json"]).returncode
+
+
+def share(api, argv) -> int:
+    a = _args(argv, "share", ("--off", {"action": "store_true"}))
+    token = set_token(api, not a.off)
+    print(beacon.start(api, force=True))  # the server reads the token when it starts
+    if not beacon.health(api):
+        return 1
+    p = beacon.port(api)
+    if a.off:
+        print(f"Studio is this machine's only again: 127.0.0.1:{p}")
+        return 0
+    print(firewall(p))
+    print(f"Studio is shared on port {p}. On the other machine: its Studio page, `+ Add`, then")
+    for address in addresses():
+        print(f"  address: http://{address}:{p}")
+    print(f"  token:   {token}")
+    return 0
+
+
+def set_token(api, shared: bool) -> str:
+    """The machine setting `token` in ECHO_HOME/settings.json, every other key kept: shared, the one there or a new
+    one (made once); not shared, removed (the default ""). Returns it."""
+    path = api.machine / "settings.json"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        doc = {}
+    except ValueError as e:
+        raise api.EchoError(f"{path}: {e}")
+    if not isinstance(doc, dict) or not isinstance(doc.get("studio", {}), dict):
+        raise api.EchoError(f"{path}: expected an object with a studio object")
+    studio = doc.setdefault("studio", {})
+    old = studio.get("token") if isinstance(studio.get("token"), str) else ""
+    token = (old or secrets.token_urlsafe(24)) if shared else ""
+    if token == old and (token or "token" not in studio):
+        return token
+    if token:
+        studio["token"] = token
+    else:
+        studio.pop("token", None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return token
+
+
+def addresses() -> list[str]:
+    """What another machine may type: this machine's name, then its IPv4 addresses but loopback."""
+    name = socket.gethostname()
+    try:
+        found = socket.getaddrinfo(name, None, socket.AF_INET)
+    except OSError:
+        found = []
+    ips = sorted({f[4][0] for f in found if not f[4][0].startswith("127.")})
+    return [name, *ips]
+
+
+def firewall(port: int) -> str:
+    """Windows: an inbound rule for the port, once; without admin rights the command for the owner to run."""
+    if os.name != "nt":
+        return f"Other machines need TCP port {port} open to this one."
+    name = f"echo studio {port}"
+    rule = ["netsh", "advfirewall", "firewall"]
+    flags = {"capture_output": True, "text": True, "errors": "replace", "timeout": 30, "stdin": subprocess.DEVNULL}
+    try:
+        if subprocess.run([*rule, "show", "rule", f"name={name}"], **flags).returncode == 0:
+            return f"The firewall rule {name!r} lets other machines in."
+        add = [*rule, "add", "rule", f"name={name}", "dir=in", "action=allow", "protocol=TCP", f"localport={port}"]
+        if subprocess.run(add, **flags).returncode == 0:
+            return f"Added the firewall rule {name!r}: other machines may reach port {port}."
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return (f"Could not open port {port} in the firewall (it needs an administrator). Run in an administrator "
+            f'shell:\n  netsh advfirewall firewall add rule name="{name}" dir=in action=allow protocol=TCP '
+            f"localport={port}")

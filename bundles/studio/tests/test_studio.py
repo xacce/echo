@@ -1,8 +1,12 @@
-"""studio: the server (beats, the page, this machine only), what it reads from a project through the project's own
-client, starting and replacing it, the page's pure views (node)."""
+"""studio: the server (beats, the page, this machine only unless shared), what it reads from a project through the
+project's own client, starting and replacing it, sharing it with another machine's Studio (token, guard, proxy), the
+page's pure views (node)."""
+import contextlib
 import http.client
+import io
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -11,12 +15,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.parse import quote
 
 from echo.testkit import TestCase, environ, module
 
 server = module("studio.server")
 beacon = module("studio.beacon")
+cli = module("studio.cli")
 STATIC = server.STATIC
 
 # A fixture unit named like the one Studio reads tasks from: its commands print what they were given.
@@ -46,11 +52,30 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def request(port, method, path, body=None, host=None, origin=None):
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+def tags(*names):
+    """Tags of the tests adapter (`@tags` as tests-python reads it), as a decorator on a class or method."""
+    return lambda item: item
+
+
+def lan_ip() -> str | None:
+    """An IPv4 address of this machine other than loopback: a client from it is not loopback to a server here."""
+    for ip in cli.addresses()[1:]:
+        try:
+            with socket.socket() as s:
+                s.bind((ip, 0))
+            return ip
+        except OSError:
+            continue
+    return None
+
+
+def request(port, method, path, body=None, host=None, origin=None, address="127.0.0.1", token=None):
+    c = http.client.HTTPConnection(address, port, timeout=30)
     headers = {"Host": host or f"echo.localhost:{port}", "Content-Type": "application/json"}
     if origin:
         headers["Origin"] = origin
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
     c.request(method, path, body=None if body is None else json.dumps(body), headers=headers)
     r = c.getresponse()
     data = r.read()
@@ -108,7 +133,9 @@ class StudioServerTests(TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"echo studio", page)
         self.assertIn(b"pipeline_view.js", page)
-        for name in ("studio.js", "tests_view.js", "pipeline_view.js", "studio.css"):
+        self.assertIn(b'<script src="/studios_view.js">', page)
+        self.assertIn(b'<nav id="studios">', page)
+        for name in ("studio.js", "tests_view.js", "pipeline_view.js", "studios_view.js", "studio.css"):
             self.assertEqual(request(self.port, "GET", "/" + name)[0], 200)
         for name in ("/server.py", "/../server.py", "/static/index.html"):
             self.assertEqual(request(self.port, "GET", name)[0], 404)
@@ -432,3 +459,278 @@ class PipelineSourceTests(unittest.TestCase):
         self.assertIn('url.get("tab") || "pipeline"', studio)  # and the page's first screen
         self.assertIn("/api/status", studio)
         self.assertNotIn("setInterval(loadPipeline", studio)  # refreshed on load and on the button only
+
+
+@tags("cpu-low")
+class AccessTests(unittest.TestCase):
+    """Who may ask Studio what (server.access): this machine's browser and runners as before; anything else with the
+    machine's token only, which never opens beats, exit, the remotes or their proxy."""
+    TOKEN = "s3cret-token"
+
+    def access(self, client="127.0.0.1", host="localhost:4747", origin=None, auth=None, token=TOKEN, post=False,
+               path="/api/runners"):
+        return server.access(client, host, origin, auth, token, post, path)
+
+    def test_this_machine_needs_no_token(self):
+        self.assertIsNone(self.access())
+        self.assertIsNone(self.access(token=""))
+        self.assertIsNone(self.access(client="::1", host="[::1]:4747"))
+        self.assertIsNone(self.access(client="::ffff:127.0.0.1"))
+        self.assertIsNone(self.access(post=True, origin="http://echo.localhost:4747", path="/api/beat"))
+        self.assertEqual(self.access(host="evil.example", token=""), "unknown host")
+        self.assertEqual(self.access(post=True, origin="https://evil.example", token=""), "foreign origin")
+
+    def test_another_address_needs_the_token_whatever_its_host_says(self):
+        far = "192.168.10.20"
+        self.assertIn("a token is required", self.access(client=far))  # Host spoofed to localhost: not enough
+        self.assertIn("wrong token", self.access(client=far, auth="Bearer nope"))
+        self.assertIn("wrong token", self.access(client=far, auth=f"Basic {self.TOKEN}"))
+        self.assertIn("shares nothing", self.access(client=far, auth=f"Bearer {self.TOKEN}", token=""))
+        self.assertEqual(self.access(client=far, token=""), "not this machine")
+        self.assertIsNone(self.access(client=far, auth=f"Bearer {self.TOKEN}"))
+        self.assertIsNone(self.access(client=far, auth=f"bearer  {self.TOKEN} ", host="b.lan:4747", post=True,
+                                      origin="http://a.lan:4747", path="/api/runners/start"))  # no Host/Origin check
+        self.assertIsNone(self.access(host="evil.example", auth=f"Bearer {self.TOKEN}"))
+
+    def test_this_machines_own_business_is_never_answered_by_token(self):
+        for path in ("/api/beat", "/api/exit", "/api/remotes", "/api/remotes/add", "/api/remotes/remove",
+                     "/api/remote/1/runners"):
+            self.assertEqual(self.access(client="10.0.0.9", auth=f"Bearer {self.TOKEN}", post=True, path=path),
+                             "only this machine may ask that", path)
+            self.assertIsNone(self.access(post=True, path=path), path)
+
+    def test_an_address_as_typed(self):
+        for typed, url in (("b.lan:4747", "http://b.lan:4747"), (" http://10.0.0.5:4747/ ", "http://10.0.0.5:4747"),
+                           ("https://studio.example", "https://studio.example"), ("[fe80::1]:4747", "http://[fe80::1]:4747")):
+            self.assertEqual(server.normal_url(typed), url)
+        for bad in ("", "ftp://b.lan:4747", "http://b.lan:4747/api", "b.lan:port", "http://:4747", "b.lan:4747?x=1"):
+            with self.assertRaises(ValueError, msg=bad):
+                server.normal_url(bad)
+
+
+def stop_server(port: int, thread: threading.Thread) -> None:
+    try:
+        request(port, "POST", "/api/exit", {})
+    except OSError:
+        pass  # already gone
+    thread.join(5)
+
+
+@tags("cpu-low")
+class RemoteStudioTests(TestCase):
+    """Two Studios in this process: A (this machine's, not shared) and B (shared, on another port and ECHO_HOME), A
+    showing B through its proxy. A runner of A's project beats to B, so B reads that project."""
+    TOKEN = "b-token-0123456789"
+
+    def setUp(self):
+        tmp = self.temp_root()
+        u = tmp / "tasks"
+        (u / "src").mkdir(parents=True)
+        (u / "unit.json").write_text(json.dumps(TASKS), encoding="utf-8")
+        (u / "src" / "fx.py").write_text(FX, encoding="utf-8")
+        self.a = self.project(units=["studio"], extra=[u])
+        self.b = self.project(units=["studio"])
+        self.pa, self.pb = free_port(), free_port()
+        machine(self.a, port=self.pa, autostart=False)
+        machine(self.b, port=self.pb, autostart=False, token=self.TOKEN)
+        self.enterContext(environ({"ECHO_HOME": str(self.a.home)}))
+        self.api_a, self.api_b = self.a.api("studio"), self.b.api("studio")
+        for api, port in ((self.api_a, self.pa), (self.api_b, self.pb)):
+            t = threading.Thread(target=server.serve, args=(api,), daemon=True)
+            t.start()
+            self.addCleanup(stop_server, port, t)
+            self.assertTrue(beacon.wait(api, 10, up=True), f"the server on {port} does not answer")
+
+    def lan(self) -> str:
+        ip = lan_ip()
+        if not ip:
+            self.skipTest("this machine has no IPv4 address but loopback")
+        return ip
+
+    def add(self, url, token=None, name=None):
+        body = {"url": url, "token": self.TOKEN if token is None else token}
+        if name is not None:
+            body["name"] = name
+        return request(self.pa, "POST", "/api/remotes/add", body)
+
+    def test_shared_b_answers_another_address_only_with_the_token(self):
+        ip = self.lan()
+        spoofed = f"localhost:{self.pb}"
+        self.assertEqual(request(self.pb, "GET", "/api/health", address=ip, host=spoofed)[0], 403)
+        self.assertEqual(request(self.pb, "GET", "/api/runners", address=ip, host=spoofed, token="wrong")[0], 403)
+        status, h = request(self.pb, "GET", "/api/health", address=ip, host=f"{ip}:{self.pb}", token=self.TOKEN)
+        self.assertEqual((status, h["contract"]), (200, self.api_b.unit.contract))
+        self.assertEqual(request(self.pb, "POST", "/api/exit", {}, address=ip, token=self.TOKEN)[0], 403)
+        self.assertEqual(request(self.pb, "POST", "/api/beat", {"root": "x"}, address=ip, token=self.TOKEN)[0], 403)
+        self.assertEqual(request(self.pb, "GET", "/api/health")[0], 200)  # B's own browser: no token, still up
+        with self.assertRaises(ConnectionRefusedError):  # A shares nothing: it listens on 127.0.0.1 only
+            request(self.pa, "GET", "/api/health", address=ip)
+
+    def test_a_remote_is_added_only_when_it_answers_with_the_token(self):
+        ip = self.lan()
+        url = f"http://{ip}:{self.pb}"
+        status, r = self.add(f"{ip}:{self.pb}", token="wrong")
+        self.assertEqual(status, 400)
+        self.assertIn("wrong token", r["error"])
+        status, r = self.add(f"127.0.0.1:{free_port()}")
+        self.assertEqual(status, 400)
+        self.assertIn("does not answer", r["error"])
+        self.assertEqual(self.add(f"{ip}:{self.pb}", token=" ")[0], 400)
+        self.assertEqual(self.add("ftp://b")[0], 400)
+        self.assertEqual(request(self.pa, "GET", "/api/remotes")[1], [])  # nothing saved
+        status, r = self.add(f"{ip}:{self.pb}/")
+        self.assertEqual((status, r["name"], r["url"]), (200, ip, url))
+        self.assertEqual(request(self.pa, "GET", "/api/remotes")[1], [{"id": r["id"], "name": ip, "url": url}])
+        self.assertEqual(self.add(url, name=" B ")[1]["name"], "B")
+
+    def test_the_page_api_of_b_through_a(self):
+        """Every tab's read and the runner's actions reach B over the network with B's token; answers pass through."""
+        ip = self.lan()
+        root = str(self.a.root)
+        self.assertEqual(request(self.pb, "POST", "/api/beat", {"root": root, "name": "on-b", "python": sys.executable})[0],
+                         200)
+        rid = self.add(f"{ip}:{self.pb}", name="B")[1]["id"]
+        base, q = f"/api/remote/{rid}", "?root=" + quote(root)
+        status, runners = request(self.pa, "GET", base + "/runners")
+        self.assertEqual((status, [(r["root"], r["name"]) for r in runners]), (200, [(root, "on-b")]))
+        self.assertEqual(request(self.pa, "GET", "/api/runners")[1], [])  # A's own list is not B's
+        self.assertEqual(request(self.pa, "GET", base + "/tasks" + q)[1]["tasks"],
+                         [{"id": 1, "argv": ["--json"], "leaked": False}])
+        self.assertEqual(request(self.pa, "GET", base + "/tasks/log" + q + "&id=2")[1], [{"event": "created", "task": "2"}])
+        self.assertEqual(request(self.pa, "GET", base + "/tests" + q)[1], {"tests": []})
+        self.assertEqual(request(self.pa, "GET", base + "/status" + q)[1], {"error": "the project has no versions unit"})
+        self.assertIn("status", request(self.pa, "GET", base + "/runners/details" + q)[1])
+        self.assertEqual(request(self.pa, "GET", base + "/health")[1]["contract"], self.api_b.unit.contract)
+        self.assertEqual(request(self.pa, "GET", base + "/tasks?root=nowhere"), (404, {"error": "unknown runner"}))
+        self.assertEqual(request(self.pa, "POST", base + "/runners/forget", {"root": root})[1], {"ok": True})
+        self.assertEqual(request(self.pb, "GET", "/api/runners")[1], [])  # forgotten on B
+        for method, path in (("GET", "/exit"), ("POST", "/beat"), ("POST", "/exit"), ("GET", "/runners/start"),
+                             ("POST", "/runners"), ("GET", "/../health"), ("GET", "/remotes")):
+            self.assertEqual(request(self.pa, method, base + path, {} if method == "POST" else None)[0], 404, path)
+        self.assertEqual(request(self.pa, "GET", "/api/remote/999/runners")[0], 404)
+        self.assertEqual(request(self.pa, "GET", "/api/remote/x/runners")[0], 404)
+        self.assertEqual(request(self.pa, "POST", "/api/remotes/remove", {"id": rid})[1], {"ok": True})
+        self.assertEqual((request(self.pa, "GET", "/api/remotes")[1], request(self.pa, "GET", base + "/runners")[0]),
+                         ([], 404))
+
+    def test_a_remote_that_stops_answering_is_a_502_naming_it(self):
+        rid = self.add(f"127.0.0.1:{self.pb}", name="B")[1]["id"]
+        self.assertEqual(request(self.pa, "GET", f"/api/remote/{rid}/runners")[0], 200)
+        port = free_port()
+        dead = server.DB(self.api_a.store("runners").path / "studio.db").add_remote("gone", f"http://127.0.0.1:{port}",
+                                                                                  "t")
+        status, r = request(self.pa, "GET", f"/api/remote/{dead}/runners")
+        self.assertEqual(status, 502)
+        self.assertTrue(r["error"].startswith("gone does not answer: "), r)
+
+    def test_the_tokens_never_leave_a(self):
+        self.add(f"127.0.0.1:{self.pb}")
+        [r] = request(self.pa, "GET", "/api/remotes")[1]
+        self.assertEqual(sorted(r), ["id", "name", "url"])
+        far = request(self.pa, "GET", "/api/remotes", host="evil.example")
+        self.assertEqual(far[0], 403)
+
+
+@tags("cpu-low")
+class ShareTests(TestCase):
+    """`studio share`: the token made once into the machine settings, Studio restarted on every address; --off."""
+
+    def setUp(self):
+        self.p = self.project(units=["studio"])
+        self.port = free_port()
+        settings = {"studio": {"port": self.port, "autostart": False}, "other": {"kept": True}}
+        (self.p.home / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        self.addCleanup(lambda: beacon.call(self.p.api("studio"), "/api/exit", {})
+                        and beacon.wait(self.p.api("studio"), 10, up=False))
+
+    def share(self, *argv):
+        out = io.StringIO()
+        with mock.patch.object(cli, "firewall", lambda port: f"firewall {port}"), contextlib.redirect_stdout(out):
+            code = cli.share(self.p.api("studio"), list(argv))
+        return code, out.getvalue()
+
+    def settings(self) -> dict:
+        return json.loads((self.p.home / "settings.json").read_text(encoding="utf-8"))
+
+    def test_share_prints_the_token_and_addresses_then_off(self):
+        code, out = self.share()
+        self.assertEqual(code, 0, out)
+        doc = self.settings()
+        token = doc["studio"]["token"]
+        self.assertGreaterEqual(len(token), 32)
+        self.assertEqual((doc["other"], doc["studio"]["port"], doc["studio"]["autostart"]),
+                         ({"kept": True}, self.port, False))
+        self.assertIn(f"token:   {token}", out)
+        self.assertIn(f"address: http://{socket.gethostname()}:{self.port}", out)
+        self.assertIn(f"firewall {self.port}", out)
+        ip = lan_ip()
+        if ip:
+            self.assertEqual(request(self.port, "GET", "/api/health", address=ip, token=token)[0], 200)
+            self.assertEqual(request(self.port, "GET", "/api/health", address=ip,
+                                     host=f"localhost:{self.port}")[0], 403)
+        self.assertEqual(self.share()[0], 0)
+        self.assertEqual(self.settings()["studio"]["token"], token)  # made once
+        code, out = self.share("--off")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("token", self.settings()["studio"])
+        self.assertEqual(self.settings()["other"], {"kept": True})
+        self.assertIn("this machine's only", out)
+        self.assertEqual(request(self.port, "GET", "/api/health")[0], 200)
+        if ip:
+            with self.assertRaises(ConnectionRefusedError):
+                request(self.port, "GET", "/api/health", address=ip, token=token)
+
+    def test_a_settings_file_that_is_not_an_object_is_refused_untouched(self):
+        (self.p.home / "settings.json").write_text('{"studio": [1]}', encoding="utf-8")
+        with self.assertRaises(Exception) as e:
+            cli.set_token(self.p.api("studio"), True)
+        self.assertIn("studio object", str(e.exception))
+        self.assertEqual((self.p.home / "settings.json").read_text(encoding="utf-8"), '{"studio": [1]}')
+
+
+@unittest.skipUnless(shutil.which("node"), "node runs the studio switcher's pure functions")
+class StudiosViewTests(unittest.TestCase):
+    """studios_view.js: which Studio the page's API calls reach, the per-Studio runner and the header's switcher."""
+    VIEW = STATIC / "studios_view.js"
+
+    def view(self, expr: str):
+        return node(self.VIEW, expr)
+
+    def test_the_api_of_a_remote_goes_through_the_proxy(self):
+        got = self.view('[v.apiPath("/api/runners", null), v.apiPath("/api/runners", "3"), '
+                        'v.apiPath("/api/tasks/log?root=C%3A%5Cp&id=2", "3"), v.apiPath("/api/runners/start", "12"), '
+                        'v.apiPath("/studio.css", "3"), v.runnerKey(null), v.runnerKey("3")]')
+        self.assertEqual(got, ["/api/runners", "/api/remote/3/runners", "/api/remote/3/tasks/log?root=C%3A%5Cp&id=2",
+                               "/api/remote/12/runners/start", "/studio.css", "runner", "runner@3"])
+
+    def test_the_switcher_marks_the_studio_shown_and_escapes_names(self):
+        remotes = '[{id: 3, name: "<b>", url: "http://b:4747"}, {id: 4, name: "", url: "http://c:4747"}]'
+        stubs = "{esc: (x) => String(x).replace(/</g, '&lt;')}"
+        html = self.view(f"v.studioBar({remotes}, '3', null, {stubs})")
+        self.assertIn('class="studio " data-studio="">This machine', html)
+        self.assertIn('class="studio on" data-studio="3"', html)
+        self.assertIn("&lt;b>", html)
+        self.assertIn(">http://c:4747</button>", html)  # no name: its address
+        self.assertIn('data-remove="4"', html)
+        self.assertIn("+ Add", html)
+        self.assertNotIn("data-add-form", html)
+        self.assertEqual(self.view(f"[v.studioName({remotes}, '3'), v.studioName({remotes}, null), "
+                                   f"v.studioName({remotes}, 4)]"), ["<b>", "This machine", "http://c:4747"])
+        form = self.view(f"v.studioBar([], null, {{url: 'b:1', error: 'b does not answer', busy: false}}, {stubs})")
+        for part in ('class="studio on" data-studio=""', "data-add-form", 'value="b:1"', 'name="token"',
+                     "b does not answer", "data-add disabled"):
+            self.assertIn(part, form)
+
+    def test_the_page_calls_only_what_the_proxy_forwards(self):
+        """Every path studio.js asks the Studio shown through api()/q() is one the proxy forwards; the remotes are
+        always this Studio's own (here(), never through a remote)."""
+        studio = (STATIC / "studio.js").read_text(encoding="utf-8")
+        called = set(re.findall(r'\b(?:api|q)\("/api/([a-z/]+?)/?["?]', studio))
+        self.assertTrue({"runners", "runners/details", "tasks", "tasks/log", "tests", "status"} <= called, called)
+        self.assertLessEqual(called, server.REMOTE_GET | server.REMOTE_POST)
+        self.assertIn('api("/api/runners/" + action', studio)
+        self.assertEqual(server.REMOTE_POST, {f"runners/{a}" for a in ("start", "stop", "forget")})
+        self.assertEqual(set(re.findall(r'data-act="(\w+)"', studio)), {"start", "stop", "forget"})
+        self.assertNotRegex(studio, r'\b(?:api|q)\("/api/remotes')
+        self.assertEqual(studio.count("fetch("), 1)  # every call: here(), the shown Studio's through apiPath
+        self.assertIn("here(apiPath(path, S.studio)", studio)

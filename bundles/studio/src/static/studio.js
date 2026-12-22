@@ -8,10 +8,10 @@ const url = new URLSearchParams(location.search);
 const firstStudio = studioFromUrl(url.get("studio"), localStorage.getItem("studio"));  // null: this machine's
 
 const S = {
-  studio: firstStudio, remotes: [], remotesRead: false, adding: null, note: "",
+  studio: firstStudio, studioGen: 0, remotes: [], remotesStale: false, adding: null, note: "", listText: "",
   runners: [], selected: url.get("root") || localStorage.getItem(runnerKey(firstStudio)), tab: url.get("tab") || "pipeline",
-  task: Number(url.get("task")) || null, busy: false, output: "",
-  detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null, testSort: null,
+  task: Number(url.get("task")) || null, busy: false, output: "", gen: 0, shell: -1,
+  detail: null, data: null, dataKey: "", tasksError: "", running: new Map(), log: null, scale: null, tests: null, testSort: null,
   pipeline: null, pipelineLoading: false,
   f: {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false},
 };
@@ -54,14 +54,21 @@ async function here(path, body) {
 }
 const api = (path, body) => here(apiPath(path, S.studio), body);
 const q = (path) => api(path + (path.includes("?") ? "&" : "?") + "root=" + encodeURIComponent(S.selected));
-// what a load was for: its answer is dropped when the Studio or the runner shown changed meanwhile
-const view = () => `${S.studio || ""}\n${S.selected || ""}`;
+// what a load was for: every reset (another runner or Studio shown, even the same one again) is a new generation, and
+// an answer asked in an older one is dropped
+const view = () => S.gen;
 const NO_ANSWER = "Studio does not answer";  // this one: a remote's answers come through it
 // an error of the Studio shown, with its name (the proxy's "<name> does not answer: ..." has it already)
 const said = (error) => {
   const name = studioName(S.remotes, S.studio);
   return !S.studio || String(error).startsWith(name) ? String(error) : `${name}: ${error}`;
 };
+
+// the header's line: the runners of the Studio shown (or why they are not read), then why the runner shown is not read
+function renderSummary() {
+  const bad = S.tasksError || (S.detail && S.detail.error) || "";
+  $("summary").textContent = [S.listText, bad && (bad === NO_ANSWER ? bad : said(bad))].filter(Boolean).join(" · ");
+}
 
 function saveUrl() {
   const u = new URLSearchParams();
@@ -74,21 +81,24 @@ function saveUrl() {
 
 // --- runners ---
 
+// the runners of the Studio shown; the first list that has the runner picked (later than the page when its Studio
+// did not answer at first) draws and reads it
 async function loadList() {
   if (document.hidden && S.runners.length) return;
-  const studio = S.studio;
+  const gen = S.studioGen;
   let list;
   try { list = await api("/api/runners"); } catch { list = null; }
-  if (studio !== S.studio) return;
+  if (gen !== S.studioGen) return;
   if (!Array.isArray(list)) {
-    const text = list && list.error ? said(list.error) : NO_ANSWER;
-    $("summary").textContent = text;
-    if (!S.runners.length) $("list").innerHTML = `<div class="empty dim">${esc(text)}</div>`;
+    S.listText = list && list.error ? said(list.error) : NO_ANSWER;
+    renderSummary();
+    if (!S.runners.length) $("list").innerHTML = `<div class="empty dim">${esc(S.listText)}</div>`;
     return;
   }
   S.runners = list;
   const where = S.studio ? `on ${esc(studioName(S.remotes, S.studio))}` : "on this machine";
-  $("summary").textContent = `${S.runners.filter((r) => r.alive).length} running · ${S.runners.length} known`;
+  S.listText = `${S.runners.filter((r) => r.alive).length} running · ${S.runners.length} known`;
+  renderSummary();
   $("list").innerHTML = S.runners.length ? S.runners.map((r) => {
     const [cls, word] = runnerState(r);
     const extra = r.alive ? `${r.busy ?? 0}/${r.threads ?? "?"} busy` : `seen ${ago(r.last_beat)}`;
@@ -99,25 +109,34 @@ async function loadList() {
       <span class="mono">python _echo/echo.py run runner start</span></div>`;
   for (const el of document.querySelectorAll(".runner")) el.onclick = () => select(el.dataset.root);
   if (S.selected && !S.runners.some((r) => r.root === S.selected)) return select(null);
+  if (S.selected && S.shell !== S.gen) return openRunner();
   renderHead();
 }
 
 // the runner shown, everything read of the one before dropped
 function reset(root) {
-  Object.assign(S, {selected: root, output: "", busy: false, detail: null, data: null, dataKey: "", task: null, log: null,
+  Object.assign(S, {selected: root, gen: S.gen + 1, output: "", busy: false, tasksError: "", detail: null, data: null, dataKey: "", task: null, log: null,
                     scale: null, tests: null, testSort: null, pipeline: null, pipelineLoading: false, running: new Map()});
   S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
 }
 
 function select(root) {
-  if (root === S.selected && $("head")) return;
+  if (root === S.selected && S.shell === S.gen) return;
   reset(root);
   root ? localStorage.setItem(runnerKey(S.studio), root) : localStorage.removeItem(runnerKey(S.studio));
   closeTask();
   for (const el of document.querySelectorAll(".runner")) el.classList.toggle("sel", el.dataset.root === root);
+  renderSummary();
+  openRunner();
+}
+
+// the runner picked drawn and its reads begun, once its Studio's list has it
+function openRunner() {
   renderShell();
+  if (S.shell !== S.gen) return;
   loadDetail(); loadTasks();
   if (S.tab === "pipeline") loadPipeline();
+  if (S.task) renderTask();
 }
 
 // start / stop / forget the runner shown; the answer belongs to the Studio and runner it was asked of: dropped when
@@ -141,7 +160,8 @@ async function act(action) {
 function renderShell() {
   const r = S.runners.find((x) => x.root === S.selected);
   saveUrl();
-  if (!r) { $("detail").innerHTML = `<div class="empty dim">Pick a runner.</div>`; return; }
+  S.shell = r ? S.gen : -1;
+  if (!r) { $("detail").innerHTML = `<div class="empty dim">${S.selected ? "Waiting for its Studio's list of runners…" : "Pick a runner."}</div>`; return; }
   $("detail").innerHTML = `<section class="part" id="head"></section>
     <nav class="tabs">${["pipeline", "overview", "tasks", "graph", "backlog", "tests", "problems"].map((t) =>
       `<button data-tab="${t}" class="${S.tab === t ? "on" : ""}">${t[0].toUpperCase() + t.slice(1)}<span class="dim" data-count="${t}"></span></button>`).join("")}</nav>
@@ -190,23 +210,29 @@ async function loadDetail() {
   let d = {};
   try { d = await q("/api/runners/details"); } catch { d = {error: NO_ANSWER}; }
   if (at !== view()) return;
+  const was = errors();
   S.detail = d;
   const runs = (d.status || {}).runs || [], before = [...S.running.keys()].join();
   S.running = new Map(runs.map((x) => [x.task, x]));
+  renderSummary();
   if (S.tab === "overview" || S.tab === "problems") renderBody(false);
-  else if (S.tab !== "pipeline" && S.data && before !== [...S.running.keys()].join()) renderBody(false);
+  else if (S.tab !== "pipeline" && (was !== errors() || S.data && before !== [...S.running.keys()].join())) renderBody(false);
   else renderCounts();
 }
 
+// the tasks of the runner shown; a failed read is kept apart (S.tasksError) and never replaces the last tasks read
 async function loadTasks() {
   if (!S.selected || document.hidden && S.data) return;
   const at = view();
   let d;
-  try { d = await q("/api/tasks"); } catch { return; }
+  try { d = await q("/api/tasks"); } catch { d = {error: NO_ANSWER}; }
   if (at !== view()) return;
-  const key = JSON.stringify(d);
-  if (key === S.dataKey) return;
-  S.data = d; S.dataKey = key;
+  const failed = !d || typeof d !== "object" || d.error ? String((d && d.error) || NO_ANSWER) : "";
+  const key = failed ? S.dataKey : JSON.stringify(d);
+  if (key === S.dataKey && failed === S.tasksError) return;
+  S.tasksError = failed;
+  if (!failed) { S.data = d; S.dataKey = key; }
+  renderSummary();
   if (S.tab === "pipeline") renderCounts();  // the pipeline is not polled: never rewrite it under the reader
   else renderBody(S.tab !== "overview" && !$("filters"));
   if (S.task) renderTask();
@@ -225,9 +251,13 @@ function statusOrder() {
   return [...st, ...[...new Set(allTasks().map((t) => t.status))].filter((s) => !seen.has(s))];
 }
 
+// the tasks not read (this time or by the runner), as a word in place of "No tasks"
+const tasksUnread = () => Boolean(S.tasksError || (S.data && S.data.tasks && S.data.tasks.error));
+const tasksWord = (empty) => (tasksUnread() ? "The tasks could not be read." : S.data ? empty : "Loading…");
+
 function errors() {
   const out = [];
-  for (const d of [S.detail, S.data]) if (d && d.error) out.push(d.error === NO_ANSWER ? d.error : said(d.error));
+  for (const e of [S.detail && S.detail.error, S.tasksError]) if (e) out.push(e === NO_ANSWER ? e : said(e));
   for (const [k, v] of [["status", S.detail && S.detail.status], ["events", S.detail && S.detail.events],
                         ["tasks", S.data && S.data.tasks]]) if (v && v.error) out.push(`${k}: ${v.error}`);
   if ((S.detail && S.detail.missing) || (S.data && S.data.missing)) out.push("The project folder is gone.");
@@ -259,11 +289,12 @@ function renderBody(full) {
   if (S.tab === "tests") return renderTests(body);
   if (S.tab === "problems") return renderProblems(body);
   if (full || !$("filters")) {
-    body.innerHTML = `${errors()}<div class="filters" id="filters"></div><div id="view"></div>`;
+    body.innerHTML = `<div id="errs"></div><div class="filters" id="filters"></div><div id="view"></div>`;
     renderFilters();
   } else {
     renderStatusChips();
   }
+  $("errs").innerHTML = errors();  // on every redraw, whatever the filters
   S.tab === "tasks" ? renderTable() : renderGraph();
 }
 
@@ -299,7 +330,7 @@ function renderOverview(body) {
       : `<span class="dim">${S.detail ? "Nothing runs." : "Loading…"}</span>`}</section>
     <section class="part"><h3>Tasks</h3>${allTasks().length ? `<div class="chips">${statusOrder().filter((s) => counts[s]).map((s) =>
       `<button class="chip" data-status="${esc(s)}">${pill(s)} <b>${counts[s]}</b></button>`).join("")}</div>`
-      : `<span class="dim">${S.data ? "No tasks." : "Loading…"}</span>`}
+      : `<span class="dim">${tasksWord("No tasks.")}</span>`}
       ${suspendedRoots().map((r) => {
         const members = allTasks().filter((t) => (t.suspended || []).includes(r));
         const sync = members.map((t) => syncOf(t, r)).find((x) => x);
@@ -332,7 +363,7 @@ function renderBacklog(body) {
   const table = (list) => `<table class="tasks"><tr><th>#</th><th>Item</th><th>${list === open ? "Added" : "Closed"}</th></tr>${list.map(row).join("")}</table>`;
   body.innerHTML = `${errors()}
     <section class="part"><h3>Backlog (${open.length})</h3>${open.length ? table(open)
-      : `<span class="dim">${S.data ? "The backlog is empty." : "Loading…"}</span>`}
+      : `<span class="dim">${tasksWord("The backlog is empty.")}</span>`}
       <div class="dim mono" style="margin-top:8px">python _echo/echo.py run tasks backlog "title" [--body TEXT]</div></section>
     ${gone.length ? `<section class="part"><h3>Closed (${gone.length})</h3>${table(gone)}</section>` : ""}`;
   for (const el of body.querySelectorAll("[data-task]")) el.onclick = (e) => { e.stopPropagation(); openTask(Number(el.dataset.task)); };
@@ -403,9 +434,8 @@ function filtered() {
 function renderTable() {
   const view = $("view");
   if (!view) return;
-  if (!S.data) { view.innerHTML = `<div class="empty dim">Loading…</div>`; return; }
   const list = filtered(), total = allTasks().length;
-  if (!total) { view.innerHTML = `<div class="empty dim">No tasks in this project.</div>`; return; }
+  if (!total) { view.innerHTML = `<div class="empty dim">${tasksWord("No tasks in this project.")}</div>`; return; }
   view.innerHTML = `<div class="count dim">${list.length} of ${total}</div>
     <table class="tasks"><tr><th>#</th><th>Status</th><th>Title</th><th>Type</th><th>Depends on</th><th>Updated</th></tr>
     ${list.map((t) => {
@@ -467,9 +497,8 @@ function layout(tasks) {
 function renderGraph() {
   const view = $("view");
   if (!view) return;
-  if (!S.data) { view.innerHTML = `<div class="empty dim">Loading…</div>`; return; }
   const tasks = filtered(), all = byId();
-  if (!tasks.length) { view.innerHTML = `<div class="empty dim">${allTasks().length ? "No task matches the filters." : "No tasks in this project."}</div>`; return; }
+  if (!tasks.length) { view.innerHTML = `<div class="empty dim">${allTasks().length ? "No task matches the filters." : tasksWord("No tasks in this project.")}</div>`; return; }
   const old = view.querySelector(".graph"), scroll = old ? [old.scrollLeft, old.scrollTop] : [0, 0];
   const {at, deps, width, height} = layout(tasks);
   if (S.scale === null) S.scale = Math.min(1, Math.max(0.5, (view.clientWidth - 24) / width));  // fit the width once
@@ -543,7 +572,7 @@ function renderTask() {
   d.hidden = false;
   if (!t) {
     d.innerHTML = `<div class="top"><h2>#${S.task}<button class="close" data-close>×</button></h2></div>
-      <section class="part dim">${S.data ? "No such task in this project." : "Loading…"}</section>`;
+      <section class="part dim">${tasksWord("No such task in this project.")}</section>`;
     d.querySelector("[data-close]").onclick = closeTask;
     return;
   }
@@ -617,13 +646,14 @@ function renderTests(body) {
 
 // --- studios: this machine's and other machines' (`studio share` there), switched in the header ---
 
-// the saved remotes; false when this Studio did not answer (the list kept, never taken for empty)
+// the saved remotes; false when this Studio did not answer (the list kept, never taken for empty, read again every
+// 3 s until it is)
 async function loadRemotes() {
   let list;
   try { list = await here("/api/remotes"); } catch { list = null; }
   const read = Array.isArray(list);
   if (read) S.remotes = list;
-  S.remotesRead = S.remotesRead || read;
+  S.remotesStale = !read;
   S.note = read ? "" : "The saved studios could not be read: " + NO_ANSWER;
   renderStudios();
   return read;
@@ -636,8 +666,10 @@ function dropUnknown() {
   return true;
 }
 
+// the switcher, redrawn from S: the add form's draft lives in S.adding as it is typed, so a redraw (a list read)
+// keeps it, and the field typed in keeps the focus
 function renderStudios() {
-  const el = $("studios");
+  const el = $("studios"), typing = document.activeElement, field = typing && el.contains && el.contains(typing) ? typing.name : "";
   el.innerHTML = studioBar(S.remotes, S.studio, S.adding, {esc}, S.note);
   for (const b of el.querySelectorAll("[data-studio]")) b.onclick = () => switchStudio(b.dataset.studio || null);
   for (const b of el.querySelectorAll("[data-remove]")) b.onclick = () => removeStudio(b.dataset.remove);
@@ -646,10 +678,14 @@ function renderStudios() {
   if (!form) return;
   form.onsubmit = (e) => { e.preventDefault(); addStudio(form); };
   form.querySelector("[data-add-cancel]").onclick = () => { S.adding = null; renderStudios(); };
+  for (const i of form.querySelectorAll("input[name]")) i.oninput = () => { if (S.adding) S.adding[i.name] = i.value; };
+  const again = field && form.querySelector(`[name=${field}]`);
+  if (again) { again.focus(); again.setSelectionRange && again.setSelectionRange(again.value.length, again.value.length); }
 }
 
 // a remote added once it answers; the form and the page follow only while this submission is still the form's (not
-// cancelled, not submitted again) and the page shows the Studio it was submitted from
+// cancelled, not submitted again, not left by a switch, which closes the form) and the page shows the Studio it was
+// submitted from
 async function addStudio(form) {
   const typed = Object.fromEntries(new FormData(form)), from = S.studio;
   const mine = S.adding = {...typed, busy: true};
@@ -661,7 +697,8 @@ async function addStudio(form) {
     S.remotes = [...S.remotes, {id: r.id, name: r.name, url: r.url}];  // saved: shown under its own name anyway
   }
   if (S.adding !== mine) return ok ? renderStudios() : undefined;
-  S.adding = ok ? null : {...typed, error: (r && r.error) || NO_ANSWER};
+  const {busy, ...draft} = mine;  // what is in the fields now, typed on during the check too
+  S.adding = ok ? null : {...draft, error: (r && r.error) || NO_ANSWER};
   renderStudios();
   if (ok && S.studio === from) switchStudio(String(r.id));
 }
@@ -672,7 +709,8 @@ async function removeStudio(id) {
   let r;
   try { r = await here("/api/remotes/remove", {id: Number(id)}); } catch { r = {error: NO_ANSWER}; }
   if (!r || r.error) { S.note = `${name} was not removed: ${(r && r.error) || NO_ANSWER}`; return renderStudios(); }
-  localStorage.removeItem(runnerKey(id));  // removed (or gone already): nothing of it stays
+  localStorage.removeItem(runnerKey(id));  // removed (or gone already): nothing of it stays, listed or not
+  S.remotes = S.remotes.filter((x) => String(x.id) !== String(id));
   if (String(S.studio) === String(id)) switchStudio(null);
   await loadRemotes();
 }
@@ -681,35 +719,24 @@ async function removeStudio(id) {
 function switchStudio(id) {
   if (String(id || "") === String(S.studio || "")) return;
   S.studio = id || null;
+  S.studioGen++;
   S.studio ? localStorage.setItem("studio", S.studio) : localStorage.removeItem("studio");
+  S.adding = null;  // an add under way is the Studio left's: its answer moves nothing now
   closeTask();
   reset(localStorage.getItem(runnerKey(S.studio)));
-  S.runners = [];
+  S.runners = []; S.listText = "";
   renderStudios();
-  $("summary").textContent = "";
+  renderSummary();
   $("list").innerHTML = `<div class="empty dim">Loading…</div>`;
-  $("detail").innerHTML = `<div class="empty dim">Pick a runner.</div>`;
-  saveUrl();
-  show();
-}
-
-// the Studio picked: its runners, then the runner picked last there
-async function show() {
-  const studio = S.studio;
-  await loadList();
-  if (studio !== S.studio) return;
-  if (S.selected && S.runners.some((r) => r.root === S.selected)) {
-    renderShell(); loadDetail(); loadTasks();
-    if (S.tab === "pipeline") loadPipeline();
-    if (S.task) renderTask();
-  }
+  renderShell();
+  loadList();
 }
 
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) closeTask(); });
 
 // an unread list proves nothing: the Studio shown stays until a list read says it is gone
-loadRemotes().then((read) => { if (!(read && dropUnknown())) { saveUrl(); show(); } });
-setInterval(() => { if (!S.remotesRead) loadRemotes().then((read) => read && dropUnknown()); }, 3000);
+loadRemotes().then((read) => { if (!(read && dropUnknown())) { saveUrl(); loadList(); } });
+setInterval(() => { if (S.remotesStale) loadRemotes().then((read) => read && dropUnknown()); }, 3000);
 setInterval(loadList, 3000);
 setInterval(loadDetail, 5000);
 setInterval(loadTasks, 8000);

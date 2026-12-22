@@ -22,11 +22,13 @@ forgotten. Data: the machine stores studio:runners (studio.db: runners, remotes)
 
 Shared (the machine's token set; only ECHO_HOME/settings.json counts, never a project's configure): Studio listens
 on every address; port 80 (also as studio.port) stays on 127.0.0.1 only and is never shared. `share` reports the new
-mode only once the restarted Studio answers in it. This machine's browser and runners (a loopback client with a local
-Host) need no token; any other request carries `Authorization: Bearer <token>`, else 403; beats, exit and the remotes
-are never answered by token. Another machine adds this one on its Studio page (`+ Add`: http://<name or IP>:<port>
-and the token); its page then calls this Studio through its own (`/api/remote/<id>/...`). Both machines need a Studio
-of this contract.
+mode only once the restarted Studio answers in it. The token cleared, every shared Studio of the machine (another port,
+a `serve --port`) refuses it at once and goes on on 127.0.0.1 within a second. This machine's browser and runners (a
+loopback client with a local Host) need no token; any other request carries `Authorization: Bearer <token>`, else
+403; beats, exit and the remotes are never answered by token. Another machine adds this one on its Studio page
+(`+ Add`: `<name or IP>:<port>` or `http://<name or IP>:<port>`, the port always, and the token); it is saved only
+when it is not that machine itself (no loopback address) and its health says it let that Studio in by the token. Its
+page then calls this Studio through its own (`/api/remote/<id>/...`). Both machines need a Studio of this contract.
 """
 import argparse
 import json

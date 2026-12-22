@@ -242,13 +242,18 @@ def local_only(path: str) -> bool:
     return path in ("/api/beat", "/api/exit", "/api/remotes") or path.startswith(("/api/remotes/", "/api/remote/"))
 
 
+def local(client: str, host: str | None, origin: str | None, post: bool) -> bool:
+    """This machine's browser or runner: a loopback client with a known Host (DNS rebinding) and, for a POST, no
+    Origin (runners) or Studio's own page's (another site's page cannot press start)."""
+    return loopback(client) and host_ok(host) and not (post and origin and not host_ok(urlsplit(origin).netloc))
+
+
 def access(client: str, host: str | None, origin: str | None, authorization: str | None, token: str, post: bool,
            path: str) -> str | None:
-    """None: the request may go on; else why it is refused. Local: a loopback client with a known Host (DNS
-    rebinding) and, for a POST, no Origin (runners) or Studio's own page's (another site's page cannot press start).
-    Anything else needs the machine's token, which skips the Host and Origin checks; local-only paths never take it."""
+    """None: the request may go on; else why it is refused. `local` needs no token; anything else needs the
+    machine's token, which skips the Host and Origin checks; local-only paths never take it."""
     near = loopback(client)
-    if near and host_ok(host) and not (post and origin and not host_ok(urlsplit(origin).netloc)):
+    if local(client, host, origin, post):
         return None
     if bearer(authorization, token):
         return "only this machine may ask that" if local_only(path) else None
@@ -259,18 +264,35 @@ def access(client: str, host: str | None, origin: str | None, authorization: str
 
 
 def normal_url(text: str) -> str:
-    """A remote's address as typed (`host:port` or `http://host:port`): the scheme added, a trailing `/` cut."""
-    text = (text or "").strip().rstrip("/")
-    if "://" not in text:
+    """A remote's address as typed (`host:port` or `http://host:port`, the port always): the scheme added, a trailing
+    `/` cut."""
+    typed = (text or "").strip()
+    text = typed.rstrip("/")
+    if "://" not in typed:
         text = "http://" + text
     u = urlsplit(text)
     try:
-        u.port
+        port = u.port
     except ValueError:
-        u = None
-    if not u or u.scheme not in ("http", "https") or not u.hostname or u.path or u.query or u.fragment:
-        raise ValueError(f"{text!r} is not an address: host:port or http://host:port")
+        port = None
+    if u.scheme not in ("http", "https") or not u.hostname or not port or u.path or u.query or u.fragment:
+        raise ValueError(f"{typed!r} is not an address: host:port or http://host:port (the port `studio share` "
+                         f"prints)")
     return text
+
+
+def this_machine(url: str) -> bool:
+    """An address that reaches this machine's loopback: its own Studio would answer it as its own page, token or
+    not, so it is never a remote."""
+    u = urlsplit(url)
+    name = (u.hostname or "").lower().rstrip(".")
+    if name == "localhost" or name.endswith(".localhost"):
+        return True
+    try:
+        found = socket.getaddrinfo(name, u.port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return False  # not resolved: its health check says it does not answer
+    return any(loopback(str(a[4][0])) for a in found)
 
 
 class Unreachable(Exception):
@@ -304,7 +326,10 @@ def remote_call(remote: dict, path: str, query: str = "", body: dict | None = No
 
 
 def check_remote(url: str, token: str, contract: int) -> str | None:
-    """None when the Studio at `url` answers its health with this token and is not older than this one; else why."""
+    """None when the Studio at `url` is another machine's, shared, lets this one in by this token and is not older
+    than this one; else why."""
+    if this_machine(url):
+        return f"{url} is this machine: add another machine's Studio (`studio share` there prints its address)"
     try:
         code, data, _ = remote_call({"url": url, "token": token}, "health", timeout=HEALTH_TIMEOUT)
     except Unreachable as e:
@@ -319,6 +344,8 @@ def check_remote(url: str, token: str, contract: int) -> str | None:
         return f"{url} is not an echo Studio (it answers {code})"
     if h["contract"] < contract:
         return f"{url} runs an older Studio (contract {h['contract']}, this one {contract}): update echo there"
+    if h.get("shared") is not True or h.get("access") != "token":
+        return f"{url} did not let this Studio in by its token (it is not shared, or took the call for its own page's)"
     return None
 
 
@@ -327,7 +354,8 @@ class Handler(BaseHTTPRequestHandler):
     db: DB
     stop: threading.Event
     about: dict  # /api/health: contract (what runners compare), version (the unit's hash), pid
-    token: str  # the machine's token when Studio listens on every address: another machine's Studio brings it
+    sharing: "sharing.Live | None"  # listening on every address: the machine's token now, another machine brings it
+    via = ""  # how the request came in: "local" (this machine's page or runner) or "token"
 
     def log_message(self, *args) -> None:  # quiet: no console under autostart
         pass
@@ -344,8 +372,9 @@ class Handler(BaseHTTPRequestHandler):
     def guard(self, post: bool, path: str) -> bool:
         """This machine's browser and runners, or another machine's Studio with the token (`access`)."""
         h = self.headers
-        why = access(self.client_address[0], h.get("Host"), h.get("Origin"), h.get("Authorization"), self.token,
-                     post, path)
+        token = self.sharing() if self.sharing else ""
+        why = access(self.client_address[0], h.get("Host"), h.get("Origin"), h.get("Authorization"), token, post, path)
+        self.via = "local" if local(self.client_address[0], h.get("Host"), h.get("Origin"), post) else "token"
         if why:
             self.reply(403, {"error": why})
             return False
@@ -380,7 +409,7 @@ class Handler(BaseHTTPRequestHandler):
         if name in STATIC_FILES:
             return self.reply(200, (STATIC / name).read_bytes(), STATIC_FILES[name])
         if u.path == "/api/health":
-            return self.reply(200, self.about)
+            return self.reply(200, {**self.about, "access": self.via})
         if u.path == "/api/runners":
             return self.reply(200, self.db.runners())
         if u.path in ("/api/runners/details", "/api/tasks", "/api/tasks/log", "/api/tests", "/api/status"):
@@ -481,20 +510,21 @@ class Server(ThreadingHTTPServer):
 
 def serve(api, port: int | None = None) -> int:
     """Serves until /api/exit. The port must bind (else another Studio runs: exit 1); on every address when the
-    machine shares Studio (its machine token set, sharing.bind_host), else on 127.0.0.1 and answering no token. Port
-    80, for http://echo.localhost without a port, only with the default port and only on 127.0.0.1; taken (also by a
-    Studio being replaced): tried again every 10 s."""
+    machine shares Studio (its machine token set, sharing.bind_host), else on 127.0.0.1 and answering no token; the
+    token cleared meanwhile, it goes on on 127.0.0.1 within a second (and refuses it at once). Port 80, for
+    http://echo.localhost without a port, only with the default port and only on 127.0.0.1; taken (also by a Studio
+    being replaced): tried again every 10 s."""
     port = port or api.settings["port"]
-    host = sharing.bind_host(port, sharing.machine_token(api))
-    token = sharing.machine_token(api) if host == sharing.EVERY else ""
+    live = sharing.Live(api)
+    shared = sharing.bind_host(port, live()) == sharing.EVERY
     stop = threading.Event()
     # version: a text, so a runner from before units (it compares a number) never takes this Studio for older;
     # shared: what `studio share` confirms after the restart
-    about = {"contract": api.unit.contract, "version": api.unit.version, "pid": os.getpid(), "shared": bool(token)}
+    about = {"contract": api.unit.contract, "version": api.unit.version, "pid": os.getpid(), "shared": shared}
     handler = type("H", (Handler,), {"db": DB(api.store("runners").path / "studio.db"), "stop": stop, "about": about,
-                                     "token": token})
+                                     "sharing": live if shared else None})
     try:
-        servers = [Server((host, port), handler)]
+        servers = [Server((sharing.EVERY if shared else sharing.LOOPBACK, port), handler)]
     except OSError as e:
         print(f"studio: port {port} is taken ({e})", file=sys.stderr)
         return 1
@@ -518,12 +548,32 @@ def serve(api, port: int | None = None) -> int:
             threading.Thread(target=run, args=(s,), daemon=True).start()
             return
 
+    def unshare() -> bool:
+        """The machine's token cleared: off every address, on 127.0.0.1 on the same port; False when that fails."""
+        handler.sharing = None
+        about["shared"] = False
+        wide = servers[0]
+        wide.shutdown()
+        wide.server_close()
+        with lock:
+            servers.remove(wide)
+        try:
+            near = Server((sharing.LOOPBACK, port), handler)
+        except OSError as e:
+            print(f"studio: port {port} on 127.0.0.1 is taken ({e})", file=sys.stderr)
+            return False
+        with lock:
+            servers.insert(0, near)
+        threading.Thread(target=run, args=(near,), daemon=True).start()
+        return True
+
     threading.Thread(target=run, args=(servers[0],), daemon=True).start()
     if port == DEFAULT_PORT:
         threading.Thread(target=port80, daemon=True).start()
     try:
         while not stop.wait(1):  # a timeout keeps Ctrl+C working on Windows
-            pass
+            if handler.sharing and not handler.sharing() and not unshare():
+                stop.set()
     except KeyboardInterrupt:
         stop.set()
     with lock:

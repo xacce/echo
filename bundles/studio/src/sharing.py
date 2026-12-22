@@ -64,3 +64,28 @@ def lock(api):
 def bind_host(port: int, token: str) -> str:
     """Every address when the machine shares Studio, except port 80, which stays this machine's only."""
     return EVERY if token and port != LOCAL_PORT else LOOPBACK
+
+
+class Live:
+    """The machine's token as it is now, read again whenever settings.json changes: a shared server checks every
+    request against it, so a token cleared (`share --off`, whichever port it restarted) stops working at once;
+    unreadable settings share nothing."""
+
+    def __init__(self, api):
+        self.api, self.seen, self.value = api, None, ""
+        self()
+
+    def __call__(self) -> str:
+        path = self.api.machine / "settings.json"
+        try:
+            st = path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        if stamp != self.seen:
+            try:
+                value = machine_token(self.api)
+            except (OSError, self.api.EchoError):
+                value = ""
+            self.seen, self.value = stamp, value
+        return self.value

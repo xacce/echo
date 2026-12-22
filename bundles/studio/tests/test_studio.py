@@ -503,11 +503,19 @@ class AccessTests(unittest.TestCase):
 
     def test_an_address_as_typed(self):
         for typed, url in (("b.lan:4747", "http://b.lan:4747"), (" http://10.0.0.5:4747/ ", "http://10.0.0.5:4747"),
-                           ("https://studio.example", "https://studio.example"), ("[fe80::1]:4747", "http://[fe80::1]:4747")):
+                           ("https://studio.example:443", "https://studio.example:443"),
+                           ("[fe80::1]:4747", "http://[fe80::1]:4747")):
             self.assertEqual(server.normal_url(typed), url)
-        for bad in ("", "ftp://b.lan:4747", "http://b.lan:4747/api", "b.lan:port", "http://:4747", "b.lan:4747?x=1"):
+        for bad in ("", "ftp://b.lan:4747", "http://b.lan:4747/api", "b.lan:port", "http://:4747", "b.lan:4747?x=1",
+                    "b.lan", "b.lan:", "http://", "http:", "https://studio.example", "b.lan:0"):  # the port always
             with self.assertRaises(ValueError, msg=bad):
                 server.normal_url(bad)
+
+    def test_this_machine_is_never_a_remote(self):
+        for url in ("http://localhost:4747", "http://127.0.0.1:4747", "http://127.8.0.1:1", "http://[::1]:4747",
+                    "http://echo.localhost:4747", "http://studio.localhost.:4747"):
+            self.assertTrue(server.this_machine(url), url)
+        self.assertFalse(server.this_machine("http://10.255.255.1:4747"))
 
 
 def stop_server(port: int, thread: threading.Thread) -> None:
@@ -519,10 +527,10 @@ def stop_server(port: int, thread: threading.Thread) -> None:
 
 
 class NotAStudio:
-    """A server on 127.0.0.1 that is no Studio: `answer(handler)` answers every request; `seen` keeps the
-    Authorization header each request brought."""
+    """A server on `ip` that is no Studio: `answer(handler)` answers every request; `seen` keeps the Authorization
+    header each request brought."""
 
-    def __init__(self, test: unittest.TestCase, answer):
+    def __init__(self, test: unittest.TestCase, answer, ip: str):
         seen = self.seen = []
 
         class H(BaseHTTPRequestHandler):
@@ -535,8 +543,8 @@ class NotAStudio:
 
             do_POST = do_GET
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
-        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.httpd = ThreadingHTTPServer((ip, 0), H)
+        self.url = f"http://{ip}:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         test.addCleanup(lambda: (self.httpd.shutdown(), self.httpd.server_close()))
 
@@ -624,9 +632,15 @@ class RemoteStudioTests(TestCase):
         status, r = self.add(f"{ip}:{self.pb}", token="wrong")
         self.assertEqual(status, 400)
         self.assertIn("wrong token", r["error"])
-        status, r = self.add(f"127.0.0.1:{free_port()}")
+        status, r = self.add(f"{ip}:{free_port()}")
         self.assertEqual(status, 400)
         self.assertIn("does not answer", r["error"])
+        for here in (f"127.0.0.1:{self.pb}", f"localhost:{self.pb}", f"localhost:{self.pa}"):  # B's port or A's own
+            status, r = self.add(here, token="wrong")
+            self.assertEqual(status, 400, here)
+            self.assertIn("is this machine", r["error"])
+        for typed in (ip, f"{ip}:", "http://"):  # no port: the token never goes to a port guessed
+            self.assertIn("not an address", self.add(typed)[1]["error"])
         self.assertEqual(self.add(f"{ip}:{self.pb}", token=" ")[0], 400)
         self.assertEqual(self.add("ftp://b")[0], 400)
         self.assertEqual(request(self.pa, "GET", "/api/remotes")[1], [])  # nothing saved
@@ -666,7 +680,7 @@ class RemoteStudioTests(TestCase):
                          ([], 404))
 
     def test_a_remote_that_stops_answering_is_a_502_naming_it(self):
-        rid = self.add(f"127.0.0.1:{self.pb}", name="B")[1]["id"]
+        rid = self.add(f"{self.lan()}:{self.pb}", name="B")[1]["id"]
         self.assertEqual(request(self.pa, "GET", f"/api/remote/{rid}/runners")[0], 200)
         port = free_port()
         dead = server.DB(self.api_a.store("runners").path / "studio.db").add_remote("gone", f"http://127.0.0.1:{port}",
@@ -677,9 +691,10 @@ class RemoteStudioTests(TestCase):
 
     def test_a_removed_remotes_id_is_never_given_again(self):
         """A tab or link still on a removed remote reaches no remote added after it."""
-        first = self.add(f"127.0.0.1:{self.pb}", name="B")[1]["id"]
+        ip = self.lan()
+        first = self.add(f"{ip}:{self.pb}", name="B")[1]["id"]
         request(self.pa, "POST", "/api/remotes/remove", {"id": first})
-        second = self.add(f"127.0.0.1:{self.pb}", name="C")[1]["id"]
+        second = self.add(f"{ip}:{self.pb}", name="C")[1]["id"]
         self.assertGreater(second, first)
         self.assertEqual(request(self.pa, "GET", f"/api/remote/{first}/runners"), (404, {"error": "unknown studio"}))
         self.assertEqual(request(self.pa, "GET", f"/api/remote/{second}/runners")[0], 200)
@@ -687,8 +702,10 @@ class RemoteStudioTests(TestCase):
     def test_a_redirect_is_never_followed_and_the_token_stays(self):
         """An address that redirects (a login page, another host) is no Studio: never added, a 502 through the proxy,
         and the place it points to never sees the token."""
-        sink = NotAStudio(self, lambda h: (h.send_response(200), h.send_header("Content-Length", "0"), h.end_headers()))
-        moved = NotAStudio(self, redirect_to(sink.url + "/api/health"))
+        ip = self.lan()
+        sink = NotAStudio(self, lambda h: (h.send_response(200), h.send_header("Content-Length", "0"), h.end_headers()),
+                          ip)
+        moved = NotAStudio(self, redirect_to(sink.url + "/api/health"), ip)
         status, r = self.add(moved.url)
         self.assertEqual(status, 400)
         self.assertIn("redirects", r["error"])
@@ -699,8 +716,9 @@ class RemoteStudioTests(TestCase):
         self.assertEqual((len(moved.seen), sink.seen), (2, []))
 
     def test_an_answer_that_breaks_off_is_a_refusal_or_a_502_never_a_dropped_connection(self):
+        ip = self.lan()
         for status in (403, 200):
-            half = NotAStudio(self, broken(status))
+            half = NotAStudio(self, broken(status), ip)
             code, r = self.add(half.url)
             self.assertEqual(code, 400, status)
             self.assertIn("broke off", r["error"])
@@ -710,8 +728,43 @@ class RemoteStudioTests(TestCase):
                 self.assertEqual(code, 502, (status, path))
                 self.assertIn("broke off", r["error"])
 
+    def test_a_server_that_did_not_let_a_in_by_the_token_is_not_added(self):
+        """Health must say B is shared and took this call by the token: a look-alike without that is never saved."""
+        def look_alike(h):
+            data = json.dumps({"contract": 99}).encode("utf-8")
+            h.send_response(200)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(data)))
+            h.end_headers()
+            h.wfile.write(data)
+        status, r = self.add(NotAStudio(self, look_alike, self.lan()).url)
+        self.assertEqual(status, 400)
+        self.assertIn("did not let this Studio in by its token", r["error"])
+        self.assertEqual(request(self.pa, "GET", "/api/remotes")[1], [])
+        ip = self.lan()
+        _, h = request(self.pb, "GET", "/api/health", address=ip, host=f"{ip}:{self.pb}", token=self.TOKEN)
+        self.assertEqual((h["shared"], h["access"]), (True, "token"))
+        self.assertEqual(request(self.pb, "GET", "/api/health")[1]["access"], "local")
+
+    def test_a_cleared_token_is_refused_at_once_and_b_goes_back_to_loopback(self):
+        """`share --off` restarts the Studio on the port set now; one still running elsewhere (another port, a
+        `serve --port`) refuses the token with the next request and stops listening on other addresses."""
+        ip = self.lan()
+        machine(self.b, port=free_port(), autostart=False)  # B's port moved on, the token cleared
+        status, r = request(self.pb, "GET", "/api/runners", address="127.0.0.1", host="b.lan", token=self.TOKEN)
+        self.assertEqual((status, "shares nothing" in r["error"]), (403, True))
+        end = time.monotonic() + 5
+        while True:  # the fact: B no longer takes connections on the LAN address (checked every second)
+            try:
+                request(self.pb, "GET", "/api/health", address=ip, token=self.TOKEN)
+            except ConnectionRefusedError:
+                break
+            self.assertLess(time.monotonic(), end, "B still listens on every address")
+            time.sleep(0.1)
+        self.assertFalse(request(self.pb, "GET", "/api/health")[1]["shared"])  # still B's own browser's
+
     def test_the_tokens_never_leave_a(self):
-        self.add(f"127.0.0.1:{self.pb}")
+        self.add(f"{self.lan()}:{self.pb}")
         [r] = request(self.pa, "GET", "/api/remotes")[1]
         self.assertEqual(sorted(r), ["id", "name", "url"])
         far = request(self.pa, "GET", "/api/remotes", host="evil.example")

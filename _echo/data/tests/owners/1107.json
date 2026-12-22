@@ -8,8 +8,17 @@
   "echo:studio/test_studio.AccessTests.test_another_address_needs_the_token_whatever_its_host_says",
   "echo:studio/test_studio.AccessTests.test_this_machine_needs_no_token",
   "echo:studio/test_studio.AccessTests.test_this_machines_own_business_is_never_answered_by_token",
+  "echo:studio/test_studio.PageTests.test_a_failed_forget_keeps_the_runner_and_says_why",
+  "echo:studio/test_studio.PageTests.test_a_failed_removal_keeps_the_remote_its_runner_and_the_page",
+  "echo:studio/test_studio.PageTests.test_a_tab_reloads_the_studio_its_url_names",
+  "echo:studio/test_studio.PageTests.test_an_actions_late_answer_never_lands_on_another_studio",
+  "echo:studio/test_studio.PageTests.test_an_add_moves_the_page_only_while_it_is_still_the_forms",
+  "echo:studio/test_studio.PageTests.test_an_unread_list_keeps_the_remote_shown_and_says_so",
+  "echo:studio/test_studio.RemoteStudioTests.test_a_redirect_is_never_followed_and_the_token_stays",
   "echo:studio/test_studio.RemoteStudioTests.test_a_remote_is_added_only_when_it_answers_with_the_token",
   "echo:studio/test_studio.RemoteStudioTests.test_a_remote_that_stops_answering_is_a_502_naming_it",
+  "echo:studio/test_studio.RemoteStudioTests.test_a_removed_remotes_id_is_never_given_again",
+  "echo:studio/test_studio.RemoteStudioTests.test_an_answer_that_breaks_off_is_a_refusal_or_a_502_never_a_dropped_connection",
   "echo:studio/test_studio.RemoteStudioTests.test_shared_b_answers_another_address_only_with_the_token",
   "echo:studio/test_studio.RemoteStudioTests.test_the_page_api_of_b_through_a",
   "echo:studio/test_studio.RemoteStudioTests.test_the_tokens_never_leave_a",
@@ -17,6 +26,11 @@
   "echo:studio/test_studio.StudiosViewTests.test_the_api_of_a_remote_goes_through_the_proxy",
   "echo:studio/test_studio.StudiosViewTests.test_the_page_calls_only_what_the_proxy_forwards",
   "echo:studio/test_studio.StudiosViewTests.test_the_switcher_marks_the_studio_shown_and_escapes_names",
-  "echo:studio/test_studio.TokenFileTests.test_a_settings_file_that_is_not_an_object_is_refused_untouched"
+  "echo:studio/test_studio.StudiosViewTests.test_the_url_names_the_studio_shown_storage_only_when_it_names_none",
+  "echo:studio/test_studio.TokenFileTests.test_a_projects_token_shares_nothing",
+  "echo:studio/test_studio.TokenFileTests.test_a_settings_file_that_is_not_an_object_is_refused_untouched",
+  "echo:studio/test_studio.TokenFileTests.test_a_studio_that_was_not_replaced_is_said_and_no_mode_announced",
+  "echo:studio/test_studio.TokenFileTests.test_port_80_is_never_shared",
+  "echo:studio/test_studio.TokenFileTests.test_two_first_shares_at_once_give_one_token"
  ]
 }

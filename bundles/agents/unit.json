@@ -1,7 +1,7 @@
 {
  "name": "agents",
  "description": "Selects and runs machine instances by tags via the agent client and broker, the agent's session context, hook and skills.",
- "api": 7,
+ "api": 8,
  "exports": {"modules": ["session", "client", "broker"]},
  "commands": {"call": "cli:call", "batch": "cli:batch", "session": "session:session",
               "journal": "cli:journal", "status": "cli:status", "recover": "cli:recover",
@@ -57,11 +57,11 @@
                "additionalProperties": {"$ref": "#/$defs/model"},
                "default": {
                 "opus": {"tags": {"high": 10, "review": 20},
-                         "runs_on": {"claude": {"model": "claude-opus-5-5", "effort": "high"},
-                                     "opencode": {"model": "anthropic/claude-opus-5-5"}}},
+                         "runs_on": {"claude": {"model": "claude-opus-5-6", "effort": "high"},
+                                     "opencode": {"model": "anthropic/claude-opus-5-6"}}},
                 "astra": {"tags": {"review": 10, "high": 20},
                           "runs_on": {"codex": {"model": "gpt-6.3-astra", "effort": "medium"}}},
-                "sonnet": {"tags": ["medium", "text"], "runs_on": {"claude": {"model": "claude-sonnet-5-5"}}},
+                "sonnet": {"tags": ["medium", "text"], "runs_on": {"claude": {"model": "claude-sonnet-5-6"}}},
                 "flash": {"tags": ["low"], "runs_on": {"opencode": {"model": "opencode-go/deepseek-v4.1-flash"}}}
                }}
    }

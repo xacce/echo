@@ -4048,7 +4048,8 @@ elif kind == "codex":
     after_answer()
 else:
     check_session("--session", "--session")
-    assert "--standalone" in args and args[args.index("-m") + 1] in ("native#high", "test/native#high", "go/native#high")
+    assert "--standalone" in args and args[args.index("-m") + 1] in ("native#high", "test/native#high", "go/native#high",
+                                                                        "opencode-go/native#high")
     assert "--auto" in args and args[args.index("--format") + 1] == "json"
     agent = args[args.index("--agent") + 1] if "--agent" in args else ""
     if agent:
@@ -4618,6 +4619,18 @@ class FakeCLI(TestCase):
         two = json.dumps([{"id": "test", "connections": [{"id": "a"}]}, {"id": "other", "connections": [{"id": "b"}]}])
         both = dict(self.job, env={"FAKE_MODELS": "go/native", "FAKE_CONNECTIONS": two})
         self.assertEqual(client.call(both, api=api)["outcome"], "no_candidate")
+
+    def test_opencode_go_runs_on_the_opencode_connection_beside_another_provider(self):
+        # 2026-12-24: OpenRouter added next to the OpenCode account made every opencode-go call ambiguous.
+        api = self.account("opencode", "opencode-go/native")
+        both = json.dumps([{"id": "opencode", "connections": [{"id": "a"}]},
+                           {"id": "openrouter", "connections": [{"id": "b"}]}])
+        done = client.call(dict(self.job, env={"FAKE_CONNECTIONS": both}), api=api)
+        self.assertEqual(done["outcome"], "done", done)
+        self.assertEqual(list(client.Machine(api).read()["providers"]["opencode"]), ["opencode"])
+        other = json.dumps([{"id": "openrouter", "connections": [{"id": "b"}]}])
+        lone = client.call(dict(self.job, env={"FAKE_CONNECTIONS": other}), api=api)
+        self.assertEqual(lone["outcome"], "no_candidate")
 
     def test_reactive_accounts_retry_once_after_each_refusal_then_recover(self):
         for kind in ("claude", "opencode"):

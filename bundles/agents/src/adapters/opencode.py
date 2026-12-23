@@ -18,6 +18,10 @@ from .common import events, launch, probe
 NO_TOOLS_AGENT = "echo-no-tools"
 NO_TOOLS_CONFIG = json.dumps({"agent": {NO_TOOLS_AGENT: {"mode": "primary", "permission": {"*": "deny"}}}})
 
+# A provider served by another integration's connection: opencode's GET /api/provider names it as integrationID
+# (checked on opencode 2.4.5). A one-shot --standalone server answers that request before its providers are loaded.
+SERVED_BY = {"opencode-go": "opencode"}
+
 
 def env(inst):
     return common.environment(inst, {"XDG_DATA_HOME": inst["home"],
@@ -53,9 +57,11 @@ def runnable(inst, name):
 def model_account(inst, model):
     provider, sep, _ = model["model"].partition("/")
     available = [a for a in inst["_connections"] if not sep or a["provider"] == provider]
+    if not available and provider in SERVED_BY:
+        available = [a for a in inst["_connections"] if a["provider"] == SERVED_BY[provider]]
     if not available and sep and runnable(inst, model["model"]):
-        # A connection may serve another provider's models (the OpenCode account serves opencode-go/...):
-        # opencode lists the model, and with one connection it is the one that serves it.
+        # A connection may serve another provider's models: opencode lists the model, and with one connection
+        # it is the one that serves it.
         if len(inst["_connections"]) != 1:
             return None, "ambiguous provider connections"
         available = inst["_connections"]

@@ -91,9 +91,10 @@ def remove(api, argv) -> int:
 
 
 def serve(api, argv) -> int:
-    from .server import serve as run
+    from . import server
+    server.log_without_console(api)  # also before parsing: pythonw has no stderr for its usage either
     a = _args(argv, "serve", ("--port", {"type": int}))
-    return run(api, a.port)
+    return server.serve(api, a.port)
 
 
 def feed(api, argv) -> int:

@@ -2,29 +2,43 @@
 import hashlib
 import json
 import subprocess
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from echo_ext.agents import client as agents
+from echo_ext.gates import gates
 
 from . import records, scope
 
+SUFFIXES = {".md", ".json"}
+
 
 def _validators(api):
-    found = {}
-    for fid, path in api.point("llm-gates:validators").files():
-        unit, _, rel = fid.partition(":")
-        file = PurePosixPath(rel)
-        if file.parent != PurePosixPath("llm-gates") or file.suffix not in (".md", ".json"):
+    """(name -> unit -> {".md"/".json": file}, the names the project disabled). `disable` of either file takes a
+    unit's validator out: what is disabled lies in the unit's folder and the point does not give it."""
+    point = api.point("llm-gates:validators")
+    given = dict(point.files())
+    found, off = {}, set()
+    for unit in api.units():
+        folder = unit.path / point.spec["dir"]
+        if not folder.is_dir():
             continue
-        found.setdefault(file.stem, {}).setdefault(unit, {})[file.suffix] = path
-    return found
+        halves = {}
+        for file in folder.iterdir():
+            if file.suffix in SUFFIXES and file.is_file():
+                halves.setdefault(file.stem, {})[file.suffix] = f"{unit.name}:{folder.name}/{file.name}"
+        for name, files in halves.items():
+            if all(fid in given for fid in files.values()):
+                found.setdefault(name, {})[unit.name] = {suffix: given[fid] for suffix, fid in files.items()}
+            else:
+                off.add(name)
+    return found, off
 
 
 def _profile(owners):
     if len(owners) != 1:
         raise ValueError(f"validator given by multiple units: {', '.join(owners)}")
     pair, = owners.values()
-    if not {".md", ".json"} <= pair.keys():
+    if not SUFFIXES <= pair.keys():
         raise ValueError("expected both .md and .json in one unit")
     profile = json.loads(pair[".json"].read_text(encoding="utf-8-sig"))
     if not isinstance(profile, dict):
@@ -33,6 +47,8 @@ def _profile(owners):
         values = profile.get(key) if key in ("grades", "kinds", "sources") else profile.get(key, [])
         if not isinstance(values, list) or not all(isinstance(s, str) and s.strip() for s in values):
             raise ValueError(f"{key} must be a list of strings")
+    if profile.get("extensions") == []:
+        raise ValueError("extensions is empty: name the file endings, or leave it out for the default ones")
     return pair[".md"], profile
 
 
@@ -53,14 +69,15 @@ def _jobs(root, entries, prompt, cfg, settings, folder):
                    "timeout": cfg["timeout"], "log": str(folder / f"{jid}.log")}, lines
 
 
-def _snapshot(root, folder):
+def _snapshot(root):
     """Include dirty contents: a second edit need not change git's two status letters.
 
-    With --out inside the project, the agent's own output and logs are expected writes.
+    What gates runs write inside the project is no change of the agents': this run's --out may lie there, and another
+    run may go on beside it. Its lock cannot even be read on Windows, so these files are left out before reading.
     """
     status = subprocess.run(["git", "status", "--porcelain=v2", "--branch", "--no-renames", "-z",
                              "--untracked-files=all"], cwd=root, check=True, stdout=subprocess.PIPE)
-    state = {}
+    state, rows = {}, {}
     for row in status.stdout.decode("utf-8", "surrogateescape").split("\0"):
         if not row:
             continue
@@ -70,9 +87,10 @@ def _snapshot(root, folder):
             continue
         # Ordinary entries have eight fixed fields, unmerged ten, untracked one.
         info = row.split(" ", {"1": 8, "u": 10, "?": 1}[row[0]])
-        name = info[-1]
+        rows[info[-1]] = info[:-1]
+    for name in gates.inputs(root, rows):
         path = root / name
-        if name.startswith("_echo/data/") or path.is_relative_to(folder):
+        if name.startswith("_echo/data/"):
             continue
         digest = None
         if path.is_symlink():
@@ -83,12 +101,17 @@ def _snapshot(root, folder):
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
                     h.update(block)
             digest = h.digest()
-        state[name] = (info[:-1], digest)
+        state[name] = (rows[name], digest)
     return state
 
 
-def _check(api, payload, name, owners, settings, folder, answer):
+def _check(api, payload, name, owners, settings, folder, best, unchecked):
+    """Fill `best`, (path, line, kind) -> its problem of the gravest grade by the passport's order: gates knows no order
+    but A, B, C."""
+    if settings.get("paths") == []:
+        raise ValueError(f"configure.llm-gates.validators.{name}.paths is empty: name what it covers, or set off: true")
     prompt, profile = _profile(owners)
+    rank = profile["grades"].index
     cfg, root = api.settings, api.project.root
     entries = scope.select(payload["entries"], profile, settings)
     jobs, own = [], {}
@@ -101,13 +124,12 @@ def _check(api, payload, name, owners, settings, folder, answer):
     (folder / "jobs.json").write_text(json.dumps(own, indent=1), encoding="utf-8")
     src = records.Source(root, set(payload["files"]))
     for attempt in range(cfg["retries"] + 1):
-        before = _snapshot(root, folder)
+        before = _snapshot(root)
         results, _ = agents.batch(api, jobs, cfg["parallel"])
-        after = _snapshot(root, folder)
+        after = _snapshot(root)
         changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
         if changed:
-            answer["unchecked"].append({"validator": name, "why": "agents changed the working tree: "
-                                        + ", ".join(changed)})
+            unchecked.append({"validator": name, "why": "agents changed the working tree: " + ", ".join(changed)})
         redo = []
         for job, result in zip(jobs, results, strict=True):
             jid, code = job["id"], result["code"]
@@ -123,25 +145,39 @@ def _check(api, payload, name, owners, settings, folder, answer):
                         path.replace(folder / f"{jid}.try{attempt + 1}{path.suffix}")
                 redo.append(job)
                 continue
-            answer["violations"].extend(dict(p, validator=name) for p in problems)
+            for p in problems:
+                key = p["path"], p["line"], p["kind"]
+                if key not in best or rank(p["grade"]) < rank(best[key]["grade"]):
+                    best[key] = p
             if errors:
-                answer["unchecked"].append({"validator": name, "why": f"{output}: {', '.join(errors)}"})
+                unchecked.append({"validator": name, "why": f"{output}: {', '.join(errors)}"})
         if not redo:
             break
         jobs = redo
 
 
 def run(api, payload):
-    answer = {"validators": [], "violations": [], "unchecked": []}
-    for index, (name, owners) in enumerate(sorted(_validators(api).items()), 1):
-        settings = api.settings["validators"].get(name, {})
-        if settings.get("off") or (payload["only"] is not None and name not in payload["only"]):
+    only, said = payload["only"], api.settings["validators"]
+    found, off = _validators(api)
+    held, violations, unchecked = [], [], []
+    for index, name in enumerate(sorted(found.keys() | said.keys()), 1):
+        if only is not None and name not in only:
             continue
-        answer["validators"].append(name)
+        if name not in found:
+            if name not in off:  # the settings of a validator the project disabled may stay
+                unchecked.append({"validator": name,
+                                  "why": f"configure.llm-gates.validators.{name}: no validator of this name"})
+            continue
+        settings = said.get(name, {})
+        if settings.get("off"):
+            continue
+        held.append(name)
         if not payload["entries"]:
             continue
+        best = {}
         try:
-            _check(api, payload, name, owners, settings, Path(payload["out"]) / str(index), answer)
+            _check(api, payload, name, found[name], settings, Path(payload["out"]) / str(index), best, unchecked)
         except (Exception, SystemExit) as exc:
-            answer["unchecked"].append({"validator": name, "why": f"{type(exc).__name__}: {exc}"})
-    return answer
+            unchecked.append({"validator": name, "why": f"{type(exc).__name__}: {exc}"})
+        violations += [dict(p, validator=name) for p in best.values()]
+    return {"validators": held, "violations": violations, "unchecked": unchecked}

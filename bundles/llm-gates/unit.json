@@ -5,7 +5,7 @@
  "requires": {"gates": ">=1", "agents": ">=4"},
  "points": {
   "validators": {"mode": "data", "dir": "llm-gates",
-                 "description": "llm-gates/<name>.md (prompt) and <name>.json (analysis profile, optional extensions and exclude replace defaults) from one unit or _echo/local/. Each name belongs to one unit."}
+                 "description": "llm-gates/<name>.md (prompt) and <name>.json (analysis profile; grades from the gravest; optional extensions, file endings such as .cs or .g.cs, and exclude replace the defaults) from one unit or _echo/local/. Each name belongs to one unit."}
  },
  "contrib": {"gates:kinds": [{"id": "prompts", "run": "prompts:run"}]},
  "settings": {
@@ -15,8 +15,10 @@
                              "additionalProperties": {
                               "type": "object", "additionalProperties": false,
                               "properties": {
-                               "paths": {"type": "array", "items": {"type": "string"}},
-                               "exclude": {"type": "array", "items": {"type": "string"}},
+                               "paths": {"type": "array", "items": {"type": "string", "pattern": "\\S"},
+                                         "description": "it gets only these paths, folders or globs from the root (. is the root; none: every file)"},
+                               "exclude": {"type": "array", "items": {"type": "string", "pattern": "\\S"},
+                                           "description": "it gets none of these, beside what its passport excludes"},
                                "models": {"$ref": "#/$defs/models"},
                                "notes": {"type": "string"},
                                "off": {"type": "boolean"}

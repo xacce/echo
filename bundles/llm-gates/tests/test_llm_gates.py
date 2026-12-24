@@ -18,6 +18,11 @@ lines = json.loads(re.search(r"^LINES: (.+)$", text, re.M)[1])
 assert sorted(lines) == sorted(own)
 if mode == "change":
     Path(own[0]).write_text("changed\n", encoding="utf-8")
+if mode in ("beside", "beside-edited"):
+    r = api.run("gates", "run", [own[0], "--only", "idle", "--out", "beside"], capture_output=True, text=True)
+    assert r.returncode == 0, r
+    if mode == "beside-edited":
+        Path("beside/report.md").write_text("edited", encoding="utf-8")
 if mode == "missing":
     sys.exit(0)
 if mode == "hang":
@@ -33,6 +38,9 @@ for path in own:
                                 line=n, check=source[n-1], reachable="parse", why="value lost"))
 if mode == "kinds":
     records.extend([dict(records[0], grade="B"), dict(records[0], kind="HIDE")])
+if mode == "grades":
+    for r in records:
+        r["grade"] = r["why"] = "Low" if (r["line"] + int(out.stem.rpartition("-")[2])) % 2 == 0 else "Medium"
 if mode == "reject" or (mode == "flaky" and not out.with_suffix(".try1.jsonl").exists()):
     records.extend([dict(records[0], check="absent"), dict(records[0], path="outside.cs"), {"type": []}])
 if mode == "copy":
@@ -49,10 +57,11 @@ if mode == "fail":
 class PromptGates(TestCase):
     tags = ("cpu-low", "disk-low")
 
-    def start(self, profile=PROFILE, files=None, extra=None, **settings):
+    def start(self, profile=PROFILE, files=None, extra=None, disable=(), **settings):
         cfg = {"models": [{"model_tag": "review"}], "retries": 0, **settings}
         self.p = self.project(units=["llm-gates"], extra=extra, local={
-            "requires": {"llm-gates": ">=1"}, "configure": {"llm-gates": cfg}, "commands": STAND_COMMANDS},
+            "requires": {"llm-gates": ">=1"}, "configure": {"llm-gates": cfg}, "commands": STAND_COMMANDS,
+            "disable": list(disable)},
             files={"_echo/local/src/stand.py": STAND_PY, "_echo/local/stand/review.py": AGENT,
                    "_echo/local/llm-gates/check.md": "Review the input.",
                    "_echo/local/llm-gates/check.json": json.dumps(profile),
@@ -137,6 +146,59 @@ def run(api, payload):
         self.assertEqual(["check"], doc["validators"])
         self.assertEqual(["src/Tests/a.rift"], [v["path"] for v in doc["violations"]])
 
+    def test_paths_name_the_root_or_a_folder_in_any_spelling(self):
+        self.start(validators={"root": {"paths": ["."]}, "folder": {"paths": ["./src/"]},
+                               "none": {"paths": ["."], "exclude": ["./src"]}, "check": {"off": True}},
+                   files={f"_echo/local/llm-gates/{name}{ext}": text for name in ("root", "folder", "none")
+                          for ext, text in ((".json", json.dumps(PROFILE)), (".md", "Review the input."))})
+        doc = self.gates(FILE + ":1-1")
+        self.assertEqual(["folder", "none", "root"], doc["validators"])
+        self.assertEqual(["folder", "root"], sorted(v["validator"] for v in doc["violations"]))
+
+    def test_empty_paths_are_incomplete(self):
+        self.start(validators={"check": {"paths": []}})
+        doc = self.gates(FILE, code=11)
+        self.assertEqual(["check"], [u["validator"] for u in doc["unchecked"]])
+        self.assertIn("configure.llm-gates.validators.check.paths is empty", doc["unchecked"][0]["why"])
+
+    def test_settings_of_an_unknown_validator_are_incomplete_unless_only_leaves_it_out(self):
+        self.start(validators={"chekc": {"paths": ["src"]}})
+        doc = self.gates(FILE + ":1-1", code=11)
+        self.assertEqual(["check"], doc["validators"])
+        self.assertEqual([("chekc", "configure.llm-gates.validators.chekc: no validator of this name")],
+                         [(u["validator"], u["why"]) for u in doc["unchecked"]])
+        self.assertEqual(1, len(doc["violations"]))
+        self.gates(FILE + ":1-1", "--only", "check")
+
+    def test_settings_of_a_disabled_validator_may_stay(self):
+        bundle = self.temp_root() / "rules"
+        (bundle / "llm-gates").mkdir(parents=True)
+        (bundle / "llm-gates/rule.json").write_text(json.dumps(PROFILE), encoding="utf-8")
+        (bundle / "llm-gates/rule.md").write_text("Review the input.", encoding="utf-8")
+        (bundle / "unit.json").write_text(json.dumps({
+            "name": "rules", "description": "Review inputs.", "api": 1, "requires": {"llm-gates": ">=1"}}),
+            encoding="utf-8")
+        self.start(extra=[bundle], disable=["rules:llm-gates/rule.md"], validators={"rule": {"notes": "later"}})
+        doc = self.gates(FILE + ":1-1")
+        self.assertEqual((["check"], []), (doc["validators"], doc["unchecked"]))
+
+    def test_extensions_are_the_ending_of_the_name_in_any_case(self):
+        self.start({**PROFILE, "extensions": [".G.cs"]}, {"src/Foo.g.cs": "a", "src/Bar.g.CS": "b"})
+        doc = self.gates("src")
+        self.assertEqual(["src/Bar.g.CS", "src/Foo.g.cs"], sorted(v["path"] for v in doc["violations"]))
+
+    def test_empty_extensions_are_incomplete(self):
+        self.start({**PROFILE, "extensions": []})
+        doc = self.gates(FILE, code=11)
+        self.assertIn("extensions is empty", doc["unchecked"][0]["why"])
+
+    def test_the_gravest_grade_is_the_first_in_the_passport(self):
+        self.start({**PROFILE, "grades": ["High", "Medium", "Low"]}, models=[{"model_tag": "review"}] * 2)
+        doc = self.gates(FILE + ":1-2", REVIEW_MODE="grades")
+        self.assertEqual(2, len(list(self.out.rglob("*.jsonl"))))
+        self.assertEqual([(1, "Medium", "Medium"), (2, "Medium", "Medium")],
+                         [(v["line"], v["grade"], v["why"]) for v in doc["violations"]])
+
     def test_no_matching_files_still_answers_for_the_name(self):
         self.start(files={"Tests/a.cs": "test", "src/a.rift": "ignored"})
         doc = self.gates("Tests", "src/a.rift", code=0)
@@ -182,3 +244,14 @@ def run(api, payload):
         self.p.write(FILE, "dirty\n")
         doc = self.gates(FILE, code=11, REVIEW_MODE="change")
         self.assertIn("changed the working tree", doc["unchecked"][0]["why"])
+
+    def test_another_run_writing_its_report_inside_the_project_is_no_change_of_the_agents(self):
+        self.start(files={"_echo/local/llm-gates/idle.json": json.dumps(PROFILE),
+                          "_echo/local/llm-gates/idle.md": "Review the input."},
+                   validators={"idle": {"paths": ["nowhere"]}})
+        doc = self.gates(FILE + ":1-1", "--only", "check", REVIEW_MODE="beside")
+        self.assertTrue((self.p.root / "beside/report.json").is_file())
+        self.assertEqual([], doc["unchecked"])
+        # A report somebody edited is a file of the project again. The other run would refuse to replace it.
+        doc = self.gates(FILE + ":1-1", "--only", "check", code=11, REVIEW_MODE="beside-edited")
+        self.assertEqual(["agents changed the working tree: beside/report.md"], [u["why"] for u in doc["unchecked"]])

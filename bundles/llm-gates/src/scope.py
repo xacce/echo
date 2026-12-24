@@ -1,6 +1,7 @@
 """Select project entries, group by module and pack by the number of requested lines."""
 import fnmatch
 import os
+import posixpath
 from pathlib import Path
 
 MANIFESTS = ("*.asmdef", "*.csproj", "*.fsproj", "package.json", "Cargo.toml", "go.mod", "pyproject.toml",
@@ -15,8 +16,9 @@ DEFAULT_EXCLUDE = ("*/test/*", "*/tests/*", "*/Tests/*", "*/__tests__/*", "*/spe
 
 
 def _matches(rel: str, patterns) -> bool:
-    return any(rel == p.rstrip("/") or rel.startswith(p.rstrip("/") + "/") or fnmatch.fnmatch(rel, p)
-               for p in patterns)
+    """A pattern is a path, a folder or a glob from the root, also spelled `./src` or `src/`; `.` is the root itself."""
+    return any(p == "." or rel == p or rel.startswith(p + "/") or fnmatch.fnmatch(rel, p)
+               for p in map(posixpath.normpath, patterns))
 
 
 def _module_of(root: Path, rel: str) -> str:
@@ -31,11 +33,11 @@ def _module_of(root: Path, rel: str) -> str:
 
 
 def select(entries, profile, settings):
-    extensions = {ext.lower() for ext in profile.get("extensions", SOURCE_EXT)}
+    extensions = tuple(ext.lower() for ext in profile.get("extensions", SOURCE_EXT))
     exclude = profile.get("exclude", DEFAULT_EXCLUDE)
     for entry in entries:
         path = entry["path"]
-        if Path(path).suffix.lower() not in extensions:
+        if not path.lower().endswith(extensions):
             continue
         if not _matches(path, settings.get("paths", ["*"])):
             continue

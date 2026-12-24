@@ -10,7 +10,7 @@ const firstStudio = studioFromUrl(url.get("studio"), localStorage.getItem("studi
 const S = {
   studio: firstStudio, remotes: [], remotesStale: false, adding: null, note: "", listText: "",
   runners: [], selected: url.get("root") || localStorage.getItem(runnerKey(firstStudio)), tab: url.get("tab") || "pipeline",
-  task: Number(url.get("task")) || null, busy: false, output: "", gen: 0, shell: -1, errors: {},
+  task: Number(url.get("task")) || null, busy: false, output: "", gen: 0, shell: -1, begun: new Set(), errors: {},
   detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null, testSort: null,
   pipeline: null,
   f: {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false},
@@ -66,6 +66,7 @@ async function readOne(kind, ask) {
   if (READING.has(kind)) return undefined;
   const mine = new AbortController();
   READING.set(kind, mine);
+  S.begun.add(kind);
   let d;
   try { d = await ask(mine.signal); } catch { d = {error: NO_ANSWER}; }
   if (READING.get(kind) !== mine) return undefined;
@@ -176,7 +177,7 @@ async function loadList() {
 // the runner shown, everything read of the one before dropped (S.gen: every reset is a new one, the same runner's too)
 function reset(root) {
   drop("details", "tasks", "status", "tests", "log");
-  Object.assign(S, {selected: root, gen: S.gen + 1, output: "", busy: false, errors: {}, detail: null, data: null, dataKey: "", task: null, log: null,
+  Object.assign(S, {selected: root, gen: S.gen + 1, begun: new Set(), output: "", busy: false, errors: {}, detail: null, data: null, dataKey: "", task: null, log: null,
                     scale: null, tests: null, testSort: null, pipeline: null, running: new Map()});
   S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
 }
@@ -191,13 +192,20 @@ function select(root) {
   openRunner();
 }
 
-// the runner picked drawn and its reads begun, once its Studio's list has it
+// the runner picked drawn, once its Studio's list has it
 function openRunner() {
   renderShell();
   if (S.shell !== S.gen) return;
-  loadDetail(); loadTasks();
-  if (S.tab === "pipeline") loadPipeline();
+  openReads();
   if (S.task) renderTask();
+}
+
+// the first reads of the runner picked: at the pick, also before its Studio's list has it (a list without it drops
+// them: select). Each kind once in a view (S.begun, a poll's turn counts), so the list, however late, asks nothing
+// again and the polls keep their pause; only the pipeline, which has no poll, is asked again when it was not read
+function openReads() {
+  for (const [kind, load] of [["details", loadDetail], ["tasks", loadTasks], ["tests", loadTests]]) if (!S.begun.has(kind)) load();
+  if (S.tab === "pipeline" && !S.pipeline) loadPipeline();
 }
 
 // start / stop / forget the runner shown; the answer belongs to the Studio and runner it was asked of: dropped when
@@ -801,12 +809,13 @@ function switchStudio(id) {
   $("list").innerHTML = `<div class="empty dim">Loading…</div>`;
   renderShell();
   loadList();
+  openReads();
 }
 
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) closeTask(); });
 
 // an unread list proves nothing: the Studio shown stays until a list read says it is gone
-loadRemotes().then((read) => { if (!(read && dropUnknown())) { saveUrl(); loadList(); } });
+loadRemotes().then((read) => { if (!(read && dropUnknown())) { saveUrl(); loadList(); openReads(); } });
 every(3000, "remotes", () => S.remotesStale && loadRemotes().then((read) => read && dropUnknown()));
 every(3000, "runners", loadList);
 every(5000, "details", loadDetail);

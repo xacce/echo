@@ -119,6 +119,15 @@ class DetachWindowsTests(TestCase):
         self.kill_later(s["pid"])
         self.assertEqual(s["hwnd"], 0)
 
+    def test_a_wmi_error_is_no_start_and_leaves_no_spec(self):
+        """PowerShell itself on a CIM error (a class that is not there): refused, the environment's file removed."""
+        broken = detach.WMI_CREATE.replace("Win32_Process", "Win32_EchoNoSuchClass")
+        self.assertNotEqual(broken, detach.WMI_CREATE)
+        with mock.patch.object(detach, "WMI_CREATE", broken), mock.patch.object(detach.tempfile, "tempdir",
+                                                                                str(self.tmp)):
+            self.assertFalse(detach.via_wmi([sys.executable, "-c", ""], self.tmp, None, dict(os.environ)))
+        self.assertEqual(list(self.tmp.glob("echo-detach-*")), [])
+
     def test_says_when_it_cannot_leave_the_job(self):
         real = subprocess.Popen
 

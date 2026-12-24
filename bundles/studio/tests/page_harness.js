@@ -182,16 +182,60 @@ const SCENARIOS = {
     return {failed: {...state(p), runnerOfB: p.store["runner@3"]}, done: {...state(done), runnerOfB: done.store["runner@3"] ?? null}};
   },
 
-  // the runner picked, its Studio not answering when the page opens: drawn and read on the first list that has it
+  // the runner picked, its Studio not answering when the page opens: drawn on the first list that has it
   async offline() {
     let down = true;
     const p = await page({search: "?studio=3", storage: {"runner@3": "/b"},
-                          routes: (u) => (u === "/api/remote/3/runners" && down ? new Error("down") : undefined)});
-    const before = {...state(p), status: asked(p, "/api/remote/3/status")};
+                          routes: (u) => (!u.startsWith("/api/remote/3/") ? undefined : down ? new Error("down")
+                                          : u.startsWith("/api/remote/3/status?") ? {read: true} : undefined)});
+    const now = () => ({...state(p), asked: [asked(p, "/api/remote/3/status"), asked(p, "/api/remote/3/runners/details")]});
+    const before = now();
     down = false;
     p.run("loadList()");
     await flush();
-    return {before, after: {...state(p), status: asked(p, "/api/remote/3/status")}};
+    return {before, after: now()};
+  },
+
+  // a Studio whose saved runner is read before its list answers (switched to, or the page opened on it): the list draws
+  // it and asks nothing again, the next read is a poll's, a whole interval after the answer; a list without the runner
+  // drops what is on its way
+  async saved() {
+    const task = {tasks: [{id: 7, status: "open", deps: [], labels: [], areas: [], type: "t", title: "seven"}]};
+    const start = async (search, storage, answer) => {
+      const list = gate();
+      const p = await page({search, storage, routes: (u) => (u === "/api/remote/3/runners" ? list.p
+                                                             : u.startsWith("/api/remote/3/tasks?") ? answer : undefined)});
+      return {p, list, tasks: () => asked(p, "/api/remote/3/tasks")};
+    };
+    const follow = async ({p, list, tasks}, atOnce) => {
+      await flush();  // the tasks answered, the list still held
+      await p.tick(1);
+      const out = {atOnce, beforeList: tasks()};
+      list.open([{root: "/b", name: "b", alive: true}]);
+      await flush();
+      Object.assign(out, {drawn: state(p).shown, tasksShown: p.run("everyTask().map((t) => t.id)"), afterList: tasks()});
+      await p.tick(7998);
+      out.pause = tasks();
+      await p.tick(1);
+      return {...out, next: tasks()};
+    };
+    const local = "?studio=local&tab=tasks", b = {"runner@3": "/b"};
+    const switched = await start(local, {...b, runner: "/a"}, task);
+    await switched.p.tick(7999);
+    switched.p.calls.length = 0;
+    switched.p.run('switchStudio("3")');
+    const out = {switched: await follow(switched, switched.p.calls.slice())};
+    const opened = await start("?studio=3&tab=tasks", b, task);
+    out.opened = await follow(opened, opened.p.calls.filter((u) => u.startsWith("/api/remote/3/")));
+    const held = gate(), gone = await start(local, b, held.p);
+    gone.p.run('switchStudio("3")');
+    await flush();
+    gone.list.open([{root: "/other", name: "other", alive: true}]);
+    await flush();
+    held.open(task);
+    await gone.p.tick(20000);
+    out.gone = {selected: state(gone.p).selected, tasks: gone.p.run("everyTask().length"), asked: gone.tasks()};
+    return out;
   },
 
   // B left and shown again, the same runner: answers asked before never overwrite newer ones, an old action never

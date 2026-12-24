@@ -270,7 +270,7 @@ def pid_in(file: Path) -> int:
     return int(until(lambda: file.exists() and file.read_text().strip(), f"{file.name} written"))
 
 
-# A Studio's process in a session's job (killed when it closes, no breakaway), WMI refused: a call that detaches a
+# A Studio's process in a session's job (killed when it closes, no breakaway), WMI failing with a CIM error: a call that detaches a
 # runner and is then timed out while its starter still lives.
 IN_SESSION = '''import ctypes, ctypes.wintypes as w, json, subprocess, sys, time
 from pathlib import Path
@@ -289,7 +289,9 @@ import os, sys, time
 from pathlib import Path
 sys.path.append(sys.argv[1])
 import detach
-detach.via_wmi = lambda *a: False
+broken = detach.WMI_CREATE.replace("Win32_Process", "Win32_EchoNoSuchClass")
+assert broken != detach.WMI_CREATE
+detach.WMI_CREATE = broken
 tmp = Path(sys.argv[2])
 (tmp / "starter").write_text(str(os.getpid()))
 note = detach.start([sys.executable, "-c", sys.argv[3], str(tmp / "runner")], tmp)
@@ -511,7 +513,7 @@ class CallTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows jobs")
     def test_a_runner_that_cannot_leave_the_session_still_outlives_a_timeout_of_its_call(self):
-        """Studio in a session's job that allows no breakaway, no WMI: detach's last way. The runner is out of the
+        """Studio in a session's job that allows no breakaway, WMI answering with an error: detach's last way. The runner is out of the
         call, lives while the session does, and the warning says it dies with it."""
         tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         script = Path(tmp) / "session.py"
@@ -1445,8 +1447,23 @@ class PageTests(unittest.TestCase):
 
     def test_a_runner_its_studio_lists_late_is_drawn_and_read_then(self):
         got = self.scenario("offline")
-        self.assertEqual((got["before"]["shown"], got["before"]["status"]), (False, 0))
-        self.assertEqual((got["after"]["selected"], got["after"]["shown"], got["after"]["status"]), ("/b", True, 1))
+        self.assertEqual((got["before"]["shown"], got["before"]["asked"]), (False, [1, 1]))  # asked at once, failed
+        after = got["after"]
+        self.assertEqual((after["selected"], after["shown"], after["pipeline"]), ("/b", True, {"read": True}))
+        self.assertEqual(after["asked"], [2, 1])  # the pipeline has no poll to read it again; the details' poll will
+
+    def test_a_studio_switched_to_reads_its_saved_runner_once_whenever_its_list_comes(self):
+        for name in ("switched", "opened"):
+            got = self.scenario("saved")[name]
+            with self.subTest(name):
+                self.assertEqual(got["atOnce"], ["/api/remote/3/runners", "/api/remote/3/runners/details?root=%2Fb",
+                                                 "/api/remote/3/tasks?root=%2Fb"])
+                self.assertEqual((got["beforeList"], got["drawn"], got["tasksShown"]), (1, True, [7]))
+                self.assertEqual((got["afterList"], got["pause"], got["next"]), (1, 1, 2))
+
+    def test_the_reads_of_a_saved_runner_the_list_lacks_are_dropped(self):
+        got = self.scenario("saved")["gone"]
+        self.assertEqual((got["selected"], got["tasks"], got["asked"]), (None, 0, 1))
 
     def test_answers_asked_before_the_same_runner_was_shown_again_are_dropped(self):
         got = self.scenario("again")

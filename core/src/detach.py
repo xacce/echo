@@ -16,9 +16,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-WMI_CREATE = ("$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments "
-              "@{CommandLine = $env:ECHO_DETACH_COMMAND; CurrentDirectory = $env:ECHO_DETACH_CWD}; "
-              "exit [int]$r.ReturnValue")
+# exits 0 only when WMI answered 0: a CIM error by itself stops nothing and leaves no answer, and $null reads as 0
+WMI_CREATE = ("try { $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -ErrorAction Stop -Arguments "
+              "@{CommandLine = $env:ECHO_DETACH_COMMAND; CurrentDirectory = $env:ECHO_DETACH_CWD} } "
+              "catch { [Console]::Error.WriteLine($_); exit 1 }; "
+              "if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -eq 0) { exit 0 }; exit 1")
 
 
 CREATE_SUSPENDED = 0x4

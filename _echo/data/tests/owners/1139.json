@@ -6,8 +6,10 @@
   "echo:matt-flow/test_mattflow.ReleaseGitTests.test_a_local_commit_on_top_of_the_version_is_not_pushed_with_it",
   "echo:matt-flow/test_mattflow.ReleaseGitTests.test_a_tag_deleted_here_comes_back_from_origin",
   "echo:matt-flow/test_mattflow.ReleaseGitTests.test_a_tag_dropped_everywhere_is_made_again",
+  "echo:matt-flow/test_mattflow.ReleaseGitTests.test_a_tag_that_cannot_be_fetched_back_keeps_the_tag_the_command_and_the_cause",
   "echo:matt-flow/test_mattflow.ReleaseGitTests.test_a_tag_the_release_s_key_did_not_make_is_never_taken_up",
   "echo:matt-flow/test_mattflow.ReleaseGitTests.test_a_version_not_published_in_the_slot_is_published_again_there",
+  "echo:matt-flow/test_mattflow.ReleaseGitTests.test_an_origin_without_atomic_pushes_gets_the_version",
   "echo:matt-flow/test_mattflow.ReleaseGitTests.test_origin_offline_on_the_retry_keeps_the_tag_the_command_and_the_cause",
   "echo:matt-flow/test_mattflow.ReleaseGitTests.test_origin_that_moved_on_is_merged_by_a_person_and_no_commit_is_lost",
   "echo:matt-flow/test_mattflow.ReleaseGitTests.test_the_version_of_another_tested_commit_is_not_taken_up",
@@ -17,6 +19,9 @@
   "echo:versions/test_versions.MakeTests.test_a_bad_key_is_refused_before_anything_is_done",
   "echo:versions/test_versions.MakeTests.test_a_key_answers_with_the_version_made_for_it_whatever_failed_after_the_tag",
   "echo:versions/test_versions.MakeTests.test_a_key_claims_no_tag_that_make_fetched_or_a_person_made",
-  "echo:versions/test_versions.MakeTests.test_a_key_names_the_scheme_s_version_beside_another_tag"
+  "echo:versions/test_versions.MakeTests.test_a_key_names_the_scheme_s_version_beside_another_tag",
+  "echo:versions/test_versions.MakeTests.test_a_signed_tag_is_signed_with_a_key_and_without",
+  "echo:versions/test_versions.MakeTests.test_a_tag_that_cannot_be_signed_is_not_made",
+  "echo:versions/test_versions.MakeTests.test_an_origin_without_atomic_pushes_gets_the_branch_then_the_tag"
  ]
 }

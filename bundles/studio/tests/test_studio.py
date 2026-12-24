@@ -270,8 +270,8 @@ def pid_in(file: Path) -> int:
     return int(until(lambda: file.exists() and file.read_text().strip(), f"{file.name} written"))
 
 
-# A Studio's process in a session's job (killed when it closes, no breakaway), WMI failing with a CIM error: a call that detaches a
-# runner and is then timed out while its starter still lives.
+# A Studio's process in a session's job (killed when it closes, no breakaway), WMI failing with a CIM error: a call
+# that detaches a runner and is then timed out while its starter still lives.
 IN_SESSION = '''import ctypes, ctypes.wintypes as w, json, subprocess, sys, time
 from pathlib import Path
 sys.path += sys.argv[1:3]
@@ -328,6 +328,30 @@ starter, runner = int(read("starter")), int(read("runner"))
 print(json.dumps({"runner": runner, "note": read("note"), "starter_alive": alive(starter),
                   "runner_alive": alive(runner)}))
 '''
+
+# A runner's start: held (argv[4]) where detach looks at the helper that broke away, its pid written, or let through
+STARTER = """
+import os, sys, time
+from pathlib import Path
+sys.path.append(sys.argv[1])
+import detach
+tmp = Path(sys.argv[2])
+
+def look(p):
+    (tmp / "helper.tmp").write_text(str(p.pid))
+    os.replace(tmp / "helper.tmp", tmp / "helper")
+    time.sleep(300)
+
+if sys.argv[4:]:
+    detach._in_job = look
+detach.start([sys.executable, "-c", sys.argv[3], str(tmp / "runner")], tmp)
+"""
+RUNNER = """
+import os, sys, time
+open(sys.argv[1] + ".tmp", "w").write(str(os.getpid()))
+os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+time.sleep(300)
+"""
 
 
 @tags("cpu-low")
@@ -513,8 +537,8 @@ class CallTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows jobs")
     def test_a_runner_that_cannot_leave_the_session_still_outlives_a_timeout_of_its_call(self):
-        """Studio in a session's job that allows no breakaway, WMI answering with an error: detach's last way. The runner is out of the
-        call, lives while the session does, and the warning says it dies with it."""
+        """Studio in a session's job that allows no breakaway, WMI answering with an error: detach's last way. The
+        runner is out of the call, lives while the session does, and the warning says it dies with it."""
         tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         script = Path(tmp) / "session.py"
         script.write_text(IN_SESSION, encoding="utf-8")
@@ -526,6 +550,26 @@ class CallTests(unittest.TestCase):
         self.assertEqual((got["starter_alive"], got["runner_alive"]), (False, True), got)
         self.assertIn("dies with the session", got["note"])
         until(lambda: not alive(got["runner"]), "the runner ended with the session, as warned", 10)
+
+    @unittest.skipUnless(os.name == "nt", "Windows jobs")
+    def test_a_timeout_amid_a_runners_start_leaves_nothing_and_the_next_start_runs(self):
+        """The timeout falls where detach looks at what broke away: that is out of the call, its end is its own."""
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+        argv = [sys.executable, "-c", STARTER, str(Path(detach.__file__).parent), str(tmp), RUNNER]
+
+        def wait(tree, timeout):
+            until((tmp / "helper").exists, "the start looks at its helper", 60)
+            raise subprocess.TimeoutExpired("start", timeout)
+
+        with mock.patch.object(calls.Tree, "wait", wait), self.assertRaises(subprocess.TimeoutExpired):
+            calls.run([*argv, "held"], 20, cwd=tmp)
+        helper = int((tmp / "helper").read_text())
+        self.addCleanup(kill, helper)
+        until(lambda: not alive(helper), "what broke away ended by itself", 20)
+        self.assertFalse((tmp / "runner").exists())
+        self.assertEqual(calls.run(argv, 60, cwd=tmp).returncode, 0)
+        until((tmp / "runner").exists, "the next start runs", 60)
+        self.addCleanup(kill, int((tmp / "runner").read_text()))
 
     def test_a_program_that_is_not_there_is_an_os_error(self):
         with self.assertRaises(OSError):

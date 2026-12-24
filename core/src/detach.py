@@ -3,12 +3,14 @@ library only and no imports of echo: the WMI side runs this file as a script.
 
 Windows: an agent's or a terminal's session keeps its processes in a job that kills them all when the session
 closes, often with no breakaway allowed. Jobs nest: a breakaway leaves the inner ones that allow it and stops,
-without an error, in the first that does not, so the process is started suspended and looked at: still in a job, it
-is ended before its first instruction. Then the process is created by WMI (Win32_Process.Create), outside any
-job: WMI starts this file under pythonw, and it starts the real process with the caller's cwd, environment and
-log. Without WMI it stays in the session's job, out of the inner ones (a call that ends its own tree does not take
-it), and the caller is warned. The process gets a console without a window (CREATE_NO_WINDOW), which its console children share; a process
-with no console at all (DETACHED_PROCESS) makes every console child of it open a window of its own."""
+without an error, in the first that does not. So a helper breaks away first and is looked at (`_breakaway`). Still in
+a job, the process is created by WMI (Win32_Process.Create), outside any job: WMI starts this file under pythonw, and
+it starts the real process with the caller's cwd, environment and log. Without WMI it stays in the session's job, out
+of the inner ones (a call that ends its own tree does not take it), and the caller is warned.
+Whoever starts it may be killed at any moment (a call's timeout): the process is started in one step, never suspended
+or waiting for its starter, so it either runs or is not there.
+The process gets a console without a window (CREATE_NO_WINDOW), which its console children share; a process with no
+console at all (DETACHED_PROCESS) makes every console child of it open a window of its own."""
 import json
 import os
 import subprocess
@@ -23,48 +25,36 @@ WMI_CREATE = ("try { $r = Invoke-CimMethod -ClassName Win32_Process -MethodName 
               "if ($null -ne $r -and $null -ne $r.ReturnValue -and $r.ReturnValue -eq 0) { exit 0 }; exit 1")
 
 
-CREATE_SUSPENDED = 0x4
-
-
 def _flags() -> int:
     return subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
 
 
 def _in_job(p: subprocess.Popen) -> bool:
+    """`p` is in some job, or it cannot be told."""
     import ctypes
     from ctypes import wintypes
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k = ctypes.WinDLL("kernel32")
     k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
     inside = wintypes.BOOL()
-    if not k.IsProcessInJob(int(p._handle), None, ctypes.byref(inside)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    return bool(inside.value)
+    return not k.IsProcessInJob(int(p._handle), None, ctypes.byref(inside)) or bool(inside.value)
 
 
-def _resume(p: subprocess.Popen) -> None:
-    import ctypes
-    from ctypes import wintypes
-    nt = ctypes.WinDLL("ntdll")
-    nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
-    if nt.NtResumeProcess(int(p._handle)) < 0:
-        raise OSError(f"process {p.pid} could not be resumed")
-
-
-def _popen_outside(args: list[str], cwd: Path, log: Path | None, env: dict) -> bool:
-    """Started outside every job; False when a job up the chain keeps it: then nothing of it has run. OSError when
-    the caller's own job allows no breakaway."""
-    p = _popen(args, cwd, log, env, subprocess.CREATE_BREAKAWAY_FROM_JOB | CREATE_SUSPENDED)
+def _breakaway() -> bool | None:
+    """Where a breakaway from here leads: True outside every job, False into a job up the chain that keeps it, None
+    nowhere: the caller's own job allows none. Seen on a helper that only waits for the end of its input: this
+    process holds the other end, so the helper ends with it, also when it is killed right here."""
     try:
-        if not _in_job(p):
-            _resume(p)
-            return True
-    except BaseException:
+        p = subprocess.Popen([sys.executable, "-I", "-S", "-c", "import sys; sys.stdin.buffer.read()"],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=_flags() | subprocess.CREATE_BREAKAWAY_FROM_JOB)
+    except OSError:
+        return None
+    try:
+        return not _in_job(p)
+    finally:
         p.kill()
+        p.stdin.close()
         p.wait()
-        raise
-    p.kill()
-    p.wait()
-    return False
 
 
 def _popen(args: list[str], cwd: Path, log: Path | None, env: dict | None, flags: int = 0) -> subprocess.Popen:
@@ -111,15 +101,12 @@ def start(args: list[str], cwd: Path, log: Path | None = None, env: dict | None 
     if os.name != "nt":
         _popen(args, cwd, log, env)
         return ""
-    leave = subprocess.CREATE_BREAKAWAY_FROM_JOB
-    try:
-        if _popen_outside(args, cwd, log, env):
-            return ""
-    except OSError:
-        leave = 0  # the caller's own job allows no breakaway
-    if via_wmi(args, cwd, log, env):
+    outside = _breakaway()
+    if not outside and via_wmi(args, cwd, log, env):
         return ""
-    _popen(args, cwd, log, env, leave)
+    _popen(args, cwd, log, env, 0 if outside is None else subprocess.CREATE_BREAKAWAY_FROM_JOB)
+    if outside:
+        return ""
     return (f"warning: {Path(args[1]).name if len(args) > 1 else args[0]} could not leave the job of this session "
             "(no breakaway, no WMI): it dies with the session")
 

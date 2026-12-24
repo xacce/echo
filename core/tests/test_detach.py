@@ -54,6 +54,19 @@ IN_JOB = textwrap.dedent("""
         time.sleep(0.1)
 """)
 
+# Held where it looks at the helper that broke away: writes the helper's pid and stays there until it is killed.
+HELD = textwrap.dedent("""
+    import os, sys, time
+    sys.path.insert(0, sys.argv[1])
+    import detach
+    def look(p):
+        open(sys.argv[2] + ".tmp", "w").write(str(p.pid))
+        os.replace(sys.argv[2] + ".tmp", sys.argv[2])
+        time.sleep(120)
+    detach._in_job = look
+    detach.start([sys.executable, "-c", ""], cwd=os.path.dirname(sys.argv[2]))
+""")
+
 
 def alive(pid: int) -> bool:
     import ctypes
@@ -111,6 +124,21 @@ class DetachWindowsTests(TestCase):
         while time.time() < end and "to the log" not in log.read_text(encoding="utf-8", errors="replace"):
             time.sleep(0.1)
         self.assertIn("to the log", log.read_text(encoding="utf-8", errors="replace"))
+
+    def test_a_starter_killed_while_it_looks_leaves_nothing_behind(self):
+        """The helper is out of the starter's job by then: nobody but itself can end it."""
+        out = self.tmp / "helper"
+        starter = subprocess.Popen([sys.executable, "-c", HELD, str(HERE), str(out)])
+        self.addCleanup(starter.wait)
+        self.addCleanup(starter.kill)
+        helper = wait_file(out)
+        self.kill_later(helper)
+        self.assertTrue(alive(helper))
+        starter.kill()
+        end = time.time() + 20
+        while time.time() < end and alive(helper):
+            time.sleep(0.1)
+        self.assertFalse(alive(helper), "the helper outlived its starter")
 
     def test_console_children_get_no_window(self):
         out = self.tmp / "sleeper.json"

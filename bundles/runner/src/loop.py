@@ -805,13 +805,18 @@ class Runner:
         retry = bool(resume and prior and not changed and
                      prior.get("model_tag") == requested.get("model_tag") and
                      set(requested["agent_tags"]).issubset(prior["agent_tags"]))
-        going_on = bool(retry and last["session"])
+        account_changed = previous.get("session_account_changed", False)
+        going_on = bool(retry and last["session"] and not account_changed)
         if changed:
             self.event("selection-changed", tid, previous=previous["task_filters"], current=requested)
+        if changed or account_changed:
             self.prepared.pop(tid, None)
             if last["session"]:
-                message = ("The task selection changed. Start a new session with the full task below. "
+                cause = "The session account changed" if account_changed else "The task selection changed"
+                message = (f"{cause}. Start a new session with the full task below. "
                            "Inspect the work already in the checkout and continue from it.\n\n" + message)
+            if account_changed:
+                task["fields"].pop("session", None)
 
         # A retry of the same request reuses the work the prepare step already did.
         chosen = self.prepared.get(tid)
@@ -843,6 +848,8 @@ class Runner:
             self.block(tid, f"invalid prepare selection: {e}")
             return True
         self.prepared.pop(tid, None)
+        if account_changed and not chosen.get("cwd"):
+            chosen["cwd"] = last["cwd"]
         if going_on and last["state"] != "no_candidate":
             self.check_ttl(task, chosen, last)
         if not self.start(task, filters, chosen, message, last if going_on else None):
@@ -1213,6 +1220,10 @@ class Runner:
                 request = self.runs.request(run)
                 message = MESSAGES["limited"] if outcome == "limited_wait" else request.get("message", "")
                 until = result.get("free_at")
+                if outcome == "no_candidate" and run["session"] and result.get("reason") == "session_account_changed":
+                    # Save the restart decision atomically with the pending message, even across runner restarts.
+                    cols["request"] = json.dumps(dict(request, session_account_changed=True))
+                    until = None
                 why = result.get("why")
                 why = why.strip() if isinstance(why, str) and why.strip() else None
                 self.runs.end_wait(rid, outcome, code, until, message, **cols)
@@ -1248,6 +1259,10 @@ class Runner:
         tid = run["task"]
         wait = self.runs.wait_info(run)
         request = self.runs.request(run)
+        if request.get("session_account_changed"):
+            self.event("session-account-changed", tid, run["id"])
+            self.pending.append((tid, wait.message))
+            return
         if prepared is None and "prepared" in request and run["log"]:
             prompt = Path(run["log"]).with_suffix(".prompt.md")
             if prompt.is_file():

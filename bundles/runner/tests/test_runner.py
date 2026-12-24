@@ -804,6 +804,42 @@ class ClaimRecoveryPrepareTests(RunnerTestCase):
                     self.assertEqual(r.store.get(tid)["status"], "blocked")
                     self.assertIsNone(r.runs.last_run(tid))
 
+    def test_only_a_confirmed_login_change_restarts_with_full_input_after_recovery(self):
+        r = self.runner()
+        sid = "a" * 32
+        cwd = str(self.p.root / "checkout")
+        filters = {"agent_tags": [], "model_tag": "medium"}
+        message = "Fix the failed checkout test"
+        for tid, reason in enumerate(("session_account_changed", None), 1):
+            self.add("Finish the checkout")
+            self.tasks("release", str(tid))
+            r.store.move(tid, "work")
+            r.store.field(tid, "session", sid)
+            request = {"task_filters": filters, "filters": filters, "message": message}
+            rid = r.runs.add_run(tid, session=sid, cwd=cwd, request=json.dumps(request))
+            result = {"outcome": "no_candidate", "code": 1, "free_at": "2000-01-01T00:00:00Z",
+                      "why": "session account changed or unavailable"}
+            if reason:
+                result["reason"] = reason
+            r.complete(r.runs.run(rid), result)
+
+        restarted = self.runner(threads=2)
+        restarted.recover()
+        with mock.patch.object(restarted, "step", return_value=(0, "")), \
+                mock.patch.object(loop.client, "start") as start:
+            start.return_value.pid = 123
+            restarted.take()
+        jobs = {call.args[1]["task"]: call.args[1] for call in start.call_args_list}
+        fresh = jobs[1]
+        self.assertEqual((fresh["session"], fresh["cwd"], fresh["message"]), (None, cwd, ""))
+        prompt = Path(fresh["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("Finish the checkout", prompt)
+        self.assertNotIn(sid, prompt)
+        self.assertIn("Inspect the work already in the checkout", prompt)
+        self.assertEqual(prompt.count(message), 1)
+        self.assertIn("session-account-changed", self.events_now(1))
+        self.assertEqual((jobs[2]["session"], jobs[2]["message"]), (sid, message))
+
     def test_resume_keeps_tags_added_by_the_initial_prepare(self):
         r = self.runner()
         # A step supplying environment values runs again after restart.

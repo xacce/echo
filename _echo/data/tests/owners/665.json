@@ -1,0 +1,13 @@
+{
+ "task": 665,
+ "chain": "chain/repair-658",
+ "areas": [],
+ "tests": [
+  "echo:core/test_core.BuildTests.test_a_persistent_windows_lock_fails_and_cleans_up_the_build",
+  "echo:core/test_core.BuildTests.test_a_transient_windows_lock_delays_artifact_publication",
+  "echo:core/test_testing.TestingTests.test_a_root_not_in_its_resolved_form_lists_the_same_files",
+  "echo:core/test_testing.TestingTests.test_discovery_failures_are_marked_incomplete_but_ordinary_skips_are_complete",
+  "echo:core/test_testing.TestingTests.test_list_names_each_test_by_its_unit_with_its_group",
+  "echo:core/test_testing.TestingTests.test_the_command_runs_the_same_tests_and_fails_on_one"
+ ]
+}

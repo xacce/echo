@@ -86,6 +86,11 @@ class PromptGates(TestCase):
         self.assertEqual(code, doc["exit"])
         return doc
 
+    def test_coverage_contains_only_files_assigned_to_jobs(self):
+        self.start(files={"skip.md": "text", "empty.cs": ""}, profile={**PROFILE, "extensions": [".cs"]})
+        doc = self.gates(FILE, "skip.md", "empty.cs")
+        self.assertEqual({"check": [FILE]}, doc["coverage"])
+
     def test_ranges_are_sized_by_asked_lines(self):
         self.start(max_lines=2)
         doc = self.gates(FILE + ":1-1,4-6")

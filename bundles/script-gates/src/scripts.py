@@ -39,7 +39,7 @@ def run(api, payload) -> dict:
     if not payload["entries"]:  # only the names are asked for: nothing of a validator is read or judged
         held = [name for name in sorted(found) if said.get(name, {}).get("enabled", True)]
         return {"validators": held, "violations": [], "unchecked": []}
-    held, violations, unchecked = [], [], []
+    held, violations, unchecked, coverage = [], [], [], {}
     for name in sorted(found.keys() | said.keys()):
         if only is not None and name not in only:
             continue
@@ -53,6 +53,7 @@ def run(api, payload) -> dict:
         if not own.get("enabled", True):
             continue
         held.append(name)
+        coverage[name] = []
         try:
             validator = _load(api, name, found[name])
             if own.get("paths") == []:
@@ -62,6 +63,7 @@ def run(api, payload) -> dict:
             unchecked.append({"validator": name, "why": str(e)})
             continue
         entries = [e for e in payload["entries"] if _covers(validator.passport, own, e["path"])]
+        coverage[name] = [e["path"] for e in entries]
         if not entries:
             continue
         given = {"root": str(api.project.root), "entries": entries, "all_files": payload["files"],
@@ -70,7 +72,7 @@ def run(api, payload) -> dict:
         violations += records
         if why:
             unchecked.append({"validator": name, "why": why})
-    return {"validators": held, "violations": violations, "unchecked": unchecked}
+    return {"validators": held, "violations": violations, "unchecked": unchecked, "coverage": coverage}
 
 
 # what the set holds ------------------------------------------------------------------------------------------------
@@ -221,7 +223,8 @@ def _execute(api, validator: Validator, given: dict, out: Path) -> tuple[list[di
                     late = True
     except OSError as e:
         return [], f"cannot be started: {e}"
-    records, bad = _records(validator, stdout.read_bytes(), set(given["all_files"]))
+    records, bad = _records(validator, stdout.read_bytes(), set(given["all_files"]),
+                            {e["path"] for e in given["entries"]})
     reasons = []
     if late:
         reasons.append(f"stopped after {timeout} seconds (configure.script-gates.timeout)")
@@ -234,7 +237,7 @@ def _execute(api, validator: Validator, given: dict, out: Path) -> tuple[list[di
     return records, "\n".join(reasons) or None
 
 
-def _records(validator: Validator, data: bytes, files: set[str]) -> tuple[list[dict], list[str]]:
+def _records(validator: Validator, data: bytes, files: set[str], asked: set[str]) -> tuple[list[dict], list[str]]:
     records, bad = [], []
     for number, raw in enumerate(data.removeprefix(b"\xef\xbb\xbf").split(b"\n"), 1):
         if not raw.strip():
@@ -245,18 +248,22 @@ def _records(validator: Validator, data: bytes, files: set[str]) -> tuple[list[d
             bad.append(f"line {number}: not a line of UTF-8 JSON")
             continue
         wrong = _wrong(validator.passport, record, files)
+        if not wrong and "inputs" in record:
+            paths = record["inputs"]
+            if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p in asked for p in paths):
+                wrong = "inputs must name selected files"
         if wrong:
             bad.append(f"line {number}: {wrong}")
         else:
             records.append({"validator": validator.name, "line": record.get("line"),
-                            **{key: record[key] for key in RECORD}})
+                            **record})
     return records, bad
 
 
 def _wrong(passport: dict, record, files: set[str]) -> str | None:
     if not isinstance(record, dict):
         return "not an object"
-    unknown = sorted(record.keys() - {*RECORD, "line"})
+    unknown = sorted(record.keys() - {*RECORD, "line", "inputs"})
     if unknown:
         return f"unknown key {', '.join(map(repr, unknown))}"
     missing = [key for key in RECORD if not isinstance(record.get(key), str) or not record[key]]

@@ -100,9 +100,12 @@ def gate_input() -> dict:
     return json.loads(sys.stdin.buffer.read())
 
 
-def violation(path: str, kind: str, fact: str, guidance: str) -> None:
+def violation(path: str, kind: str, fact: str, guidance: str, *, inputs=None) -> None:
     """One violation of a limit, as a script validator prints it: about the whole of `path`, so with no line."""
-    print(json.dumps({"path": path, "kind": kind, "grade": "B", "why": f"{fact}\n\n{guidance}"}))
+    record = {"path": path, "kind": kind, "grade": "B", "why": f"{fact}\n\n{guidance}"}
+    if inputs:
+        record["inputs"] = sorted(inputs)
+    print(json.dumps(record))
 
 
 def gate_groups(api, check, kind: str, guidance: str, manifests) -> None:
@@ -122,8 +125,9 @@ def gate_groups(api, check, kind: str, guidance: str, manifests) -> None:
     asked = {e["path"] for e in given["entries"]}
     for key, fact, members in over:
         own = made_by(key)
-        if not asked.isdisjoint([*own, *members]):
-            violation(own[0] if own else min(members), kind, fact, guidance)
+        inputs = asked.intersection([*own, *members])
+        if inputs:
+            violation(own[0] if own else min(members), kind, fact, guidance, inputs=inputs)
 
 
 def echo1_limit(api, payload: dict, script: str) -> dict:

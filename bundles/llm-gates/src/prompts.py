@@ -119,7 +119,7 @@ def _snapshot_once(root):
     return state
 
 
-def _check(api, payload, name, owners, settings, folder, best, unchecked):
+def _check(api, payload, name, owners, settings, folder, best, unchecked, covered):
     """Fill `best`, (path, line, kind) -> its problem of the gravest grade by the passport's order: gates knows no order
     but A, B, C."""
     if settings.get("paths") == []:
@@ -132,6 +132,7 @@ def _check(api, payload, name, owners, settings, folder, best, unchecked):
     for job, lines in _jobs(root, entries, prompt, cfg, settings, folder):
         jobs.append(job)
         own[job["id"]] = lines
+    covered.extend(sorted({path for lines in own.values() for path in lines}))
     if not jobs:
         return
     folder.mkdir(parents=True)
@@ -176,7 +177,7 @@ def run(api, payload):
     if not payload["entries"]:
         enabled = sorted(name for name in found if not said.get(name, {}).get("off"))
         return {"validators": enabled, "violations": [], "unchecked": []}
-    held, violations, unchecked = [], [], []
+    held, violations, unchecked, coverage = [], [], [], {}
     for index, name in enumerate(sorted(found.keys() | said.keys()), 1):
         if only is not None and name not in only:
             continue
@@ -189,10 +190,11 @@ def run(api, payload):
         if settings.get("off"):
             continue
         held.append(name)
+        coverage[name] = []
         best = {}
         try:
-            _check(api, payload, name, found[name], settings, Path(payload["out"]) / str(index), best, unchecked)
+            _check(api, payload, name, found[name], settings, Path(payload["out"]) / str(index), best, unchecked, coverage[name])
         except (Exception, SystemExit) as exc:
             unchecked.append({"validator": name, "why": f"{type(exc).__name__}: {exc}"})
         violations += [dict(p, validator=name) for p in best.values()]
-    return {"validators": held, "violations": violations, "unchecked": unchecked}
+    return {"validators": held, "violations": violations, "unchecked": unchecked, "coverage": coverage}

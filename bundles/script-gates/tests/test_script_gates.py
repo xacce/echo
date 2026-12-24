@@ -86,6 +86,11 @@ class ScriptCase(TestCase):
 
 
 class RunTest(ScriptCase):
+    def test_coverage_excludes_files_outside_the_script_filter(self):
+        self.start({**validator("python", extensions=[".py"]), "a.py": "ok\n", "AGENTS.md": "BAD\n"})
+        doc = self.gates("a.py", "AGENTS.md", code=0)
+        self.assertEqual({"python": ["a.py"]}, doc["coverage"])
+
     def test_two_files_of_the_project_are_a_validator(self):
         self.start({**validator("no-bad"), "Assets/Foo.cs": "BAD\nok\nBAD\n"})
         doc = self.gates("Assets/Foo.cs:2-3", code=10)

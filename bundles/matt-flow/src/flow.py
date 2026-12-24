@@ -223,6 +223,7 @@ unit's setting `load_cap` > 1, measured CPU load by other processes discounts it
 does not; without a load sample the wall time counts in full); one budget over several runs (the hand-in and its
 reruns alone, the release's three runs) spends what each run's `budget:` line says.
 """
+import contextlib
 import fnmatch
 import io
 import json
@@ -242,7 +243,7 @@ from echo_ext.pr import branches, gh as prgh, pr
 from echo_ext.slots import slots, state
 from echo_ext.tasks.exclusion import keys_of, keys_problem
 from echo_ext.tasks.runs import Runs
-from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_problem, selection
+from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_of, priority_problem, selection
 from echo_ext.tests import engine as tests_engine
 
 API = None  # the unit's api: every entry (a command, a handler) binds it first
@@ -510,7 +511,25 @@ def plan_keys(item: dict, what: str) -> list[str]:
     return keys
 
 
-def plan(path: Path) -> dict:
+@contextlib.contextmanager
+def task_slots(task: dict):
+    """Keep the plan's tag local to this step, including nested commands and parallel test slots."""
+    tag = task.get("fields", {}).get("matt_flow_slot_tag")
+    if not tag:
+        yield None
+        return
+    old = os.environ.get(slots.TAG_ENV)
+    os.environ[slots.TAG_ENV] = tag
+    try:
+        yield tag
+    finally:
+        if old is None:
+            os.environ.pop(slots.TAG_ENV, None)
+        else:
+            os.environ[slots.TAG_ENV] = old
+
+
+def plan(path: Path, *, slot_tag: str | None = None) -> dict:
     if not path.is_file():
         raise FlowError(f"plan file not found: {path}")
     try:
@@ -570,6 +589,10 @@ def plan(path: Path) -> dict:
     made: dict[str, dict] = {}
     bulk_tasks = API.of("tasks").unit.contract >= 3  # --body-file and --field-file keep bulk data off argv
     token_args = ["--field", f"plan_token={json.dumps(p['token'])}"] if p.get("token") else []
+    if slot_tag is not None:
+        if not slots.TAG_RE.fullmatch(slot_tag):
+            raise FlowError(f"invalid slot tag {slot_tag!r}")
+        token_args += ["--field", f"matt_flow_slot_tag={json.dumps(slot_tag)}"]
     for k in order:
         t = next(x for x in items if x["key"] == k)
         prio = plan_priority(t, f"task {k!r}", default)
@@ -987,11 +1010,16 @@ def record_owners(task: dict, cwd: Path) -> None:
         settled(task, "owners")
 
 
+def is_work(task: dict) -> bool:
+    """A generator may wrap the work steps while retaining the work branch and test selection."""
+    return task["type"] == "work" or task.get("fields", {}).get("matt_flow_role") == "work"
+
+
 def work_of(task: dict) -> dict | None:
     """The work task a tests or owner-check task belongs to: its field `work` (older chains: its dependency)."""
     if task["fields"].get("work"):
         return tasks("show", str(task["fields"]["work"]))
-    return next((w for w in (tasks("show", str(d)) for d in task["deps"]) if w["type"] == "work"), None)
+    return next((w for w in (tasks("show", str(d)) for d in task["deps"]) if is_work(w)), None)
 
 
 # --- type: tests (the session, `matt-flow session`, runs them as the agent, no model) ---
@@ -1685,6 +1713,13 @@ def run_tests(tid: int) -> None:
         tasks("section", str(tid), "result", f"{work['fields']['chain']} moved during the tests: they run again on it")
         tasks("move", str(tid), "open")
         return
+    # A sync or an ARC comparison can commit after the work's finish.
+    if work["fields"].get("matt_flow_verify_head"):
+        verified = work["fields"].get("verified", {}).get("commit")
+        if verified != git("rev-parse", "HEAD", cwd=cwd):
+            back_to_work(task, work, check, "", "HEAD changed after validation. Run the validators again on "
+                         "the current commit and hand in the work again.")
+            return
     for old in ("tests", "other tests", "pick tests", "owner notes", "answer"):
         settled(work, old)
     why = open_pr(work, cwd, keep_slot=True, excused=excusal(task, work, cwd))
@@ -1730,6 +1765,8 @@ def to_arc(task: dict, work: dict, cwd: Path, arc: Arc) -> None:
     if bounds:
         data["bounds"] = bounds
     explicit = ["--field", "explicit=true"] if (arc_unit() or {}).get("explicit") else []
+    if task["fields"].get("matt_flow_arc_priority"):
+        explicit += ["--field", f"priority={priority_of(task['fields'])}"]
     made = tasks("spawn", str(task["id"]), f"ARC: other tests of #{work['id']}", "--type", arc_type(), *labels,
                  "--field", f"chain={work['fields']['chain']}", "--field", "tests=" + json.dumps(arc.ids),
                  "--field", f"commit={clean}", "--field", "callback=" + json.dumps(ARC_CALLBACK),
@@ -3957,7 +3994,7 @@ def in_progress(members: list[dict]) -> tuple[list[dict], list[dict]]:
     folder, merged by the sync; and those it skips with why (uncommitted changes, or no folder holds them)."""
     merge, skip = [], []
     for t in members:
-        if t["type"] != "work" or t["status"] == "dropped" or t["fields"].get("merged"):
+        if not is_work(t) or t["status"] == "dropped" or t["fields"].get("merged"):
             continue
         branch = f"task/{t['id']}"
         path = worktree_of(branch)
@@ -4249,7 +4286,7 @@ STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
 def pick(tid: str, ids: list[str]) -> None:
     """The tests the work task's agent chose: checked against `tests list`, kept in its field tests_pick."""
     task = tasks("show", tid)
-    if task["type"] != "work":
+    if not is_work(task):
         raise FlowError(f"#{tid} is not a work task")
     r = tests_cli("list", *(a for i in ids for a in ("--id", i)), check=False)
     if r.returncode != 0:

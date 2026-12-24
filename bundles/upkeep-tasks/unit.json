@@ -1,0 +1,15 @@
+{
+ "name": "upkeep-tasks",
+ "description": "Check selected entries at dev and repair every finding in a matt-flow chain.",
+ "api": 1,
+ "requires": {"gates": ">=3", "matt-flow": ">=5", "tasks": ">=4", "slots": ">=4", "pr": ">=1"},
+ "exports": {"modules": ["upkeep"]},
+ "commands": {"start": "cli:start", "result": "cli:result", "step": "cli:step", "session": "cli:session",
+              "check": "cli:check"},
+ "contrib": {
+  "tasks:types": [
+   {"id": "scan", "value": {"type": "upkeep-scan", "command": "step", "agent_tags": ["upkeep-tasks"], "step": "validators"}},
+   {"id": "fix", "value": {"type": "upkeep-fix", "command": "step", "hand_in": true, "step": "work"}}
+  ]
+ }
+}

@@ -2,7 +2,7 @@
  "name": "llm-gates",
  "description": "Run prompt validators on the files and lines selected by gates run.",
  "api": 1,
- "requires": {"gates": ">=1", "agents": ">=4"},
+ "requires": {"gates": ">=2", "agents": ">=4"},
  "points": {
   "validators": {"mode": "data", "dir": "llm-gates",
                  "description": "llm-gates/<name>.md (prompt) and <name>.json (analysis profile; grades from the gravest; optional extensions, file endings such as .cs or .g.cs, and exclude replace the defaults) from one unit or _echo/local/. Each name belongs to one unit."}

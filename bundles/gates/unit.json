@@ -1,7 +1,7 @@
 {
  "name": "gates",
  "description": "Runs every installed gate on given files and lines: one report, exit code 0 clean, 10 violations, 11 incomplete. Units contribute the kinds of gate, it holds none.",
- "api": 1,
+ "api": 3,
  "exports": {"modules": ["gates"]},
  "commands": {"run": "cli:run"},
  "points": {
@@ -26,6 +26,7 @@
    "result": {
     "type": "object", "additionalProperties": false, "required": ["validators", "violations", "unchecked"],
     "properties": {
+     "coverage": {"type": "object", "description": "Files selected per validator before unchecked exceptions. Omit for kinds covering every entry.", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
      "validators": {"type": "array", "items": {"type": "string", "minLength": 1}},
      "violations": {"type": "array",
                     "items": {"type": "object", "additionalProperties": false, "required": ["validator", "path", "kind", "grade", "why"],
@@ -33,6 +34,7 @@
                                "validator": {"type": "string", "minLength": 1, "description": "the name of the gate that found it"},
                                "path": {"type": "string", "minLength": 1},
                                "line": {"type": ["integer", "null"], "minimum": 1, "description": "none: the whole file"},
+                               "inputs": {"type": "array", "items": {"type": "string"}, "description": "Selected paths responsible for a group finding reported elsewhere."},
                                "kind": {"type": "string", "minLength": 1, "description": "which rule is broken"},
                                "grade": {"type": "string", "minLength": 1, "description": "A is the gravest, then B, C..."},
                                "why": {"type": "string", "minLength": 1}

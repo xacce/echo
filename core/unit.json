@@ -25,7 +25,9 @@
     "schema": {"type": "object", "additionalProperties": false,
                "properties": {
                  "git_hooks": {"type": "boolean", "default": true,
-                               "description": "echo-install puts its dispatcher into the clone's git hooks; false: it leaves the hooks folder alone, so echo's git-* points never run (`echo-install init --light`)"},
+                               "description": "echo-install puts its dispatcher into the clone's git hooks; false: it leaves the hooks folder alone, and echo's git-* points never run in this project, also where another worktree of the clone has the dispatcher (`echo-install init --light`)"},
+                 "agent_files": {"type": "boolean", "default": true,
+                                 "description": "agents writes its lines in CLAUDE.md / AGENTS.md, the session hook and the skills; false: echo-install init and use keep `agents:agent-files` in local's `disable` while agents is in the set, and sync leaves what agents wrote before as it is (`echo-install init --light`)"},
                  "release_key": {"type": "string", "default": "",
                                  "description": "the private key `echo release` signs with (its public key is in core/src/allowed_signers.txt)"}
                }},

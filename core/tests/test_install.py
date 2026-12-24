@@ -551,7 +551,7 @@ class InstallTests(testkit.TestCase):
         self.assertTrue([x for x in plan if x.startswith("  light: no git hook dispatcher")], plan)
         local = json.loads((self.root / "_echo/local/unit.json").read_text(encoding="utf-8"))
         self.assertEqual((local["configure"], local["disable"]),
-                         ({"core": {"git_hooks": False}}, ["agents:agent-files"]))
+                         ({"core": {"git_hooks": False, "agent_files": False}}, ["agents:agent-files"]))
         self.assertEqual(self.run_client("notes", "add", "hi").returncode, 0)
         r = self.run_client("sync")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -631,7 +631,7 @@ class InstallTests(testkit.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.hooks_of(self.root), hooks)
         local = json.loads((self.root / "_echo/local/unit.json").read_text(encoding="utf-8"))
-        self.assertEqual(local["configure"], {"core": {"git_hooks": False}})
+        self.assertEqual(local["configure"], {"core": {"git_hooks": False, "agent_files": False}})
         self.assertNotIn("disable", local)  # no agents in that set
 
     def test_a_light_set_without_agents_stays_light_through_sync_attach_use_and_remove(self):
@@ -729,6 +729,134 @@ class InstallTests(testkit.TestCase):
         self.assertEqual(self.hooks_of(self.root), hooks)
         doc["disable"] = ["agents:agent-files"]
         self.assertTrue(install.beside(doc).startswith("light:"))
+
+    def ship_local(self, **fields) -> Path:
+        """The project's own unit, there before echo; returns its unit.json."""
+        path = self.root / "_echo/local/unit.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"name": "local", "description": "mine.", "api": 1, **fields}), encoding="utf-8")
+        return path
+
+    def test_use_keeps_a_light_project_light_when_agents_leaves_or_joins_the_set(self):
+        self.publish("1.0.0", self.notes("a"), extra=(self.agents(),))
+        self.publish("2.0.0", self.notes("b"), extra=(self.agents(),))
+        hooks = self.own_hooks(self.root)
+        (self.root / "CLAUDE.md").write_text("mine\n", encoding="utf-8", newline="\n")
+        unit = self.ship_local(requires={"notes": ">=1"})
+        self.yes.init(self.root, {"release": "1.0.0"}, ["notes", "agents"], light=True)  # agents only for this init
+        self.assertEqual(json.loads(unit.read_text(encoding="utf-8"))["disable"], ["agents:agent-files"])
+
+        inst, plan = self.recording()
+        inst.use(self.root, {"release": "2.0.0"})
+        self.assertIn(f"  {unit}: no disable agents:agent-files (agents is not in the set)", plan)
+        doc = json.loads(unit.read_text(encoding="utf-8"))
+        self.assertNotIn("disable", doc)
+        self.assertNotIn("agents", self.pin()["units"])
+
+        doc["requires"]["agents"] = ">=1"
+        unit.write_text(json.dumps(doc), encoding="utf-8")
+        inst, plan = self.recording()
+        inst.use(self.root, {"release": "1.0.0"})
+        self.assertIn(f"  {unit}: disable agents:agent-files", plan)
+        self.assertTrue([x for x in plan if x.startswith("  light:")], plan)
+        self.assertEqual(json.loads(unit.read_text(encoding="utf-8"))["disable"], ["agents:agent-files"])
+        self.assertIn("agents", self.pin()["units"])
+        self.assertEqual(self.run_client("sync").returncode, 0)
+        self.assert_no_agent_files(self.root)
+        self.assertEqual(self.hooks_of(self.root), hooks)
+
+    def test_a_failed_use_puts_the_projects_unit_back(self):
+        self.publish("1.0.0", self.notes("a"), extra=(self.agents(),))
+        self.publish("2.0.0", self.notes("b"), extra=(self.agents(),))
+        unit = self.ship_local(requires={"notes": ">=1"})
+        self.yes.init(self.root, {"release": "1.0.0"}, ["notes", "agents"], light=True)
+        before, pin = unit.read_bytes().replace(b"\n", b"\r\n"), self.pin()
+        unit.write_bytes(before)
+        real, seen = install.Installer._client, []
+
+        def client(inst, root, *argv):
+            if argv[0] == "check":
+                seen.append(json.loads(unit.read_text(encoding="utf-8")))
+                return subprocess.CompletedProcess(argv, 1, "", "no")
+            return real(inst, root, *argv)
+
+        with mock.patch.object(install.Installer, "_client", client), self.assertRaises(EchoError):
+            self.yes.use(self.root, {"release": "2.0.0"})
+        self.assertNotIn("disable", seen[0])  # the new set was checked with its own local
+        self.assertEqual((unit.read_bytes(), self.pin()), (before, pin))
+        self.assertEqual(self.run_client("check").returncode, 0)
+
+    def test_a_disable_without_the_light_setting_is_the_projects_own(self):
+        self.publish("1.0.0", self.notes("a"), extra=(self.agents(),))
+        self.publish("2.0.0", self.notes("b"), extra=(self.agents(),))
+        unit = self.ship_local(requires={"notes": ">=1", "agents": ">=1"}, disable=["agents:agent-files"])
+        before = unit.read_bytes()
+        self.yes.init(self.root, {"release": "1.0.0"}, None)
+        inst, plan = self.recording()
+        inst.use(self.root, {"release": "2.0.0"})
+        self.assertFalse([x for x in plan if str(unit) in x or "agent files" in x], plan)
+        self.assertEqual(unit.read_bytes(), before)
+
+    def test_a_light_init_leaves_what_an_earlier_echo_wrote_for_agents(self):
+        self.publish("1.0.0", self.notes("a"), extra=(self.agents(),))
+        (self.root / "CLAUDE.md").write_bytes(b"mine\r\n")
+        unit = self.ship_local(requires={"notes": ">=1", "agents": ">=1"},
+                               contrib={"core:sync": [{"id": "own", "run": "own:files"}]})
+        own = unit.parent / "src" / "own.py"
+        own.parent.mkdir()
+        own.write_text("def files(api, payload):\n    return {'files': [{'path': 'one.txt', 'text': 'x'}]}\n",
+                       encoding="utf-8")
+        self.yes.init(self.root, {"release": "1.0.0"}, None)
+        self.yes.remove(self.root, data=False)
+        (self.root / ".claude/skills/s/SKILL.md").write_text("edited", encoding="utf-8")
+        (self.root / "AGENTS.md").write_bytes((self.root / "AGENTS.md").read_bytes().replace(b"\n", b"\r\n"))
+        files = [self.root / f for f in ("CLAUDE.md", "AGENTS.md", ".claude/settings.local.json", ".codex/hooks.json",
+                                         ".claude/skills/s/SKILL.md")]
+        before = {p: p.read_bytes() for p in files}
+        own.write_text(own.read_text(encoding="utf-8").replace("one.txt", "two.txt"), encoding="utf-8")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.yes.init(self.root, {"release": "1.0.0"}, None, light=True)
+        self.assertIn("agent files are off, left as they are: .claude/settings.local.json", out.getvalue())
+        self.assertEqual({p: p.read_bytes() for p in files}, before)
+        self.assertEqual(((self.root / "one.txt").exists(), (self.root / "two.txt").exists()), (False, True))
+        self.assertEqual(self.run_client("sync").returncode, 0)  # and the next one
+        self.assertEqual({p: p.read_bytes() for p in files}, before)
+        self.assertNotIn(".claude", git(self.root, "status", "--porcelain"))
+
+    def test_a_malformed_projects_unit_is_named_before_anything_is_written(self):
+        self.publish("1.0.0", self.notes("a"), extra=(self.agents(),))
+        for fields, said in (({"configure": None}, "configure is an object"),
+                             ({"configure": {"core": None}}, "configure.core is an object"),
+                             ({"disable": None}, "disable is a list of ids"),
+                             ({"disable": [1]}, "disable is a list of ids"),
+                             ({"requires": None}, "requires is an object")):
+            with self.subTest(fields=fields):
+                unit = self.ship_local(**{"requires": {"notes": ">=1", "agents": ">=1"}, **fields})
+                before = unit.read_bytes()
+                with self.assertRaisesRegex(EchoError, said):
+                    self.yes.init(self.root, {"release": "1.0.0"}, ["notes", "agents"], light=True)
+                self.assertEqual(unit.read_bytes(), before)
+                self.assertFalse((self.root / "_echo/client").exists())
+
+    def test_import_of_a_project_that_turned_agent_files_off_keeps_them_off(self):
+        notes = self.importing_notes("a") / "unit.json"
+        manifest = json.loads(notes.read_text(encoding="utf-8"))
+        manifest["requires"] = {"agents": ">=1"}
+        notes.write_text(json.dumps(manifest), encoding="utf-8")
+        self.publish("1.0.0", notes.parent, extra=(self.agents(),))
+        self.echo1()
+        (self.root / "CLAUDE.md").write_text("mine\n", encoding="utf-8", newline="\n")
+        unit = self.ship_local(requires={"notes": ">=1"},
+                               configure={"core": {"git_hooks": False, "agent_files": False}})
+        hooks = self.own_hooks(self.root)
+        inst, plan = self.recording()
+        inst.import_v1(self.root, {"release": "1.0.0"}, None)
+        self.assertIn("light:", plan[2])
+        self.assertEqual(json.loads(unit.read_text(encoding="utf-8"))["disable"], ["agents:agent-files"])
+        self.assert_no_agent_files(self.root)
+        self.assertEqual(self.hooks_of(self.root), hooks)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@ bump: minor
 
 ## Moving by hand, when you want to
 
+The units a project runs are those of `_echo/client/echo.pin`, and only `echo-install use` rewrites it from `requires`: **nothing changed in `requires` counts before you run it** (steps 5 and 7). Until then added units make echo's commands fail ("the set does not hold together") and removed ones keep working, gates included.
+
 1. Require in `_echo/local/unit.json`: `llm-gates` for own profiles, `defensive-checks` for the built-in one.
 2. Own profiles: copy `<name>.md` and `<name>.json` from `_echo/local/analysis-profiles/` to `_echo/local/llm-gates/`, unchanged.
 3. The built-in profile: a `disable` or `override` of `analysis:analysis-profiles/defensive-checks.md` (or `.json`) becomes one of `defensive-checks:llm-gates/defensive-checks.md` (`.json`). An override keeps its file and its `base`.
@@ -17,7 +19,8 @@ bump: minor
 
 Every installed validator runs, also one with no settings (on every source file): give it `paths`, or `"off": true`.
 
-5. Commands:
+5. Apply: `~/.echo/bin/echo-install use X.Y.Z` in the project, with the version it is on (`from` in `echo.pin`; `use --commit SHA` for one installed from a commit), and commit what it changed.
+6. Commands:
 
 | `analysis` | `gates` |
 |---|---|
@@ -29,11 +32,11 @@ Every installed validator runs, also one with no settings (on every source file)
 
 `gates run` runs every kind of gate that is installed. It exits 0 (clean), 10 (violations) or 11 (incomplete), where `analysis run` exits 0 also with problems and 1 when the run is not trusted. Its report does not print `guidance`; findings and keeps stay in the outputs of the jobs. Problems are one when validator, file, line and kind are equal (`analysis`: file and line).
 
-6. Leave `analysis`: remove it from `requires`, with `configure.analysis` and every `disable` and `override` of its ids. Until then both gates and both commands work side by side.
+7. Leave `analysis`: remove it from `requires`, with `configure.analysis` and every `disable` and `override` of its ids, and run `echo-install use X.Y.Z` again. Until then both gates and both commands work side by side. What came only with `analysis`, `pr` and `catalog` among it, leaves with it: require what you still use.
 
 ## A gate on `pr:before` is not provided
 
-Nothing of `gates` or `llm-gates` refuses a PR. To have that, the project writes its own on the exported module `gates`. In `_echo/local/unit.json`:
+Nothing of `gates` or `llm-gates` refuses a PR. To have that, the project writes its own on the exported module `gates`, then runs `echo-install use X.Y.Z` as in step 5. In `_echo/local/unit.json`:
 
 ```json
 "requires": {"defensive-checks": ">=1", "gates": ">=1", "pr": ">=1"},

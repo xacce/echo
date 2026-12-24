@@ -26,26 +26,31 @@ SLEEPER = textwrap.dedent("""
     time.sleep(120)
 """)
 
+# join(flags): the process puts itself into a new job, inside those it is in already
+JOIN = textwrap.dedent("""
+    import ctypes, ctypes.wintypes as w
+    KILL_ON_JOB_CLOSE, BREAKAWAY_OK = 0x2000, 0x800
+    def join(flags):
+        k = ctypes.WinDLL("kernel32")
+        k.CreateJobObjectW.restype = w.HANDLE
+        job = w.HANDLE(k.CreateJobObjectW(None, None))
+        info = (ctypes.c_byte * 144)()
+        info[16:20] = flags.to_bytes(4, "little")
+        assert k.SetInformationJobObject(job, 9, info, 144)
+        assert k.AssignProcessToJobObject(job, w.HANDLE(-1))
+""")
+
 # Like an agent's terminal: puts itself into a job that kills every process in it when closed and allows no
 # breakaway, starts the sleeper through detach, exits once the sleeper has written its file.
-IN_JOB = textwrap.dedent("""
-    import ctypes, ctypes.wintypes as w, sys, time
+IN_JOB = JOIN + textwrap.dedent("""
+    import sys, time
     from pathlib import Path
     import os
     sys.path.insert(0, sys.argv[1])
     import detach
-    k = ctypes.WinDLL("kernel32")
-    k.CreateJobObjectW.restype = w.HANDLE
-    job = k.CreateJobObjectW(None, None)
-    info = (ctypes.c_byte * 144)()
-    info[16:20] = (0x2000).to_bytes(4, "little")  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    assert k.SetInformationJobObject(w.HANDLE(job), 9, info, 144)
-    assert k.AssignProcessToJobObject(w.HANDLE(job), w.HANDLE(-1))
+    join(KILL_ON_JOB_CLOSE)
     if "nested" in sys.argv:  # a call's own job inside the session's: this one lets a breakaway go
-        inner = k.CreateJobObjectW(None, None)
-        info[16:20] = (0x800).to_bytes(4, "little")  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
-        assert k.SetInformationJobObject(w.HANDLE(inner), 9, info, 144)
-        assert k.AssignProcessToJobObject(w.HANDLE(inner), w.HANDLE(-1))
+        join(BREAKAWAY_OK)
     out, sleeper, log = sys.argv[2], sys.argv[3], sys.argv[4]
     print(detach.start([sys.executable, sleeper, out], cwd=Path(log).parent, log=Path(log),
                        env={**os.environ, "ECHO_DETACH_TEST": "yes"}))
@@ -54,8 +59,9 @@ IN_JOB = textwrap.dedent("""
         time.sleep(0.1)
 """)
 
-# Held where it looks at the helper that broke away: writes the helper's pid and stays there until it is killed.
-HELD = textwrap.dedent("""
+# Held where it looks at the helper that broke away: writes the helper's pid and stays there until it is killed. In a
+# job that lets a breakaway go, as a call's: in one that lets none (the tests' own may be such) there is no helper.
+HELD = JOIN + textwrap.dedent("""
     import os, sys, time
     sys.path.insert(0, sys.argv[1])
     import detach
@@ -64,6 +70,7 @@ HELD = textwrap.dedent("""
         os.replace(sys.argv[2] + ".tmp", sys.argv[2])
         time.sleep(120)
     detach._in_job = look
+    join(BREAKAWAY_OK)
     detach.start([sys.executable, "-c", ""], cwd=os.path.dirname(sys.argv[2]))
 """)
 

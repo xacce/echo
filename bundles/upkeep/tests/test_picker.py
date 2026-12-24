@@ -136,6 +136,52 @@ class Picker(TestCase):
         self.assertIn("absent", result.stderr)
         self.assertEqual([], self.call("tasks", "list", "--json"))
 
+    def test_empty_validator_filters_are_errors_even_on_preview(self):
+        self.setup_project()
+        p = self.p
+        doc = p.local_doc()
+        doc["configure"]["script-gates"] = {"validators": {"words": {"paths": []}}}
+        p.local(doc)
+        p.git("commit", "-qam", "empty paths")
+        for field in ("paths", "extensions"):
+            if field == "extensions":
+                p.git("revert", "--no-edit", "HEAD")
+                p.write(SCRIPT[:-2] + "json", json.dumps(dict(PASSPORT, extensions=[])))
+                p.git("commit", "-qam", "empty extensions")
+            r = p.run("upkeep", "run", "--dry-run")
+            self.assertNotEqual(0, r.returncode)
+            self.assertIn("words", r.stderr)
+            self.assertIn(field, r.stderr)
+
+    def test_initial_origins_survive_repeated_blocks_and_a_rebuilt_file(self):
+        repeated = "one\ntwo\nthree\nfour\n" * 60
+        self.setup_project(size=300, files={FILE: repeated, "short.txt": "a\nb\nc\n"})
+        p = self.p
+        self.call("upkeep", "run")
+        self.drain()
+        p.write(FILE, "prefix\n" + repeated)
+        for body in ("b\nc\n", "x\nb\nc\n", "a\nb\nc\n"):
+            p.write("short.txt", body)
+            p.git("commit", "-qam", "edit")
+        job, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertEqual([dict(path=FILE, ranges=[[1, 3]])], job["entries"])
+
+    def test_stale_answers_get_a_turn_under_constant_new_changes(self):
+        self.setup_project(size=2, files={FILE: "checked\n"})
+        self.call("upkeep", "run")
+        self.drain()
+        p = self.p
+        p.write(SCRIPT, "# version two\n")
+        for day in range(1, 5):
+            for suffix in ("a", "b"):
+                p.write(f"{day}{suffix}.txt", "fresh\n")
+            p.git("add", "-A")
+            p.git("commit", "-qm", "daily additions")
+            job, = self.call("upkeep", "run")["picks"]
+            if day == 4:
+                self.assertIn(dict(path=FILE, ranges=[[1, 1]]), job["entries"])
+                self.assertEqual("changed", job["why"][0]["reason"])
+
     def test_disabling_half_a_bundle_pair_leaves_the_local_validator(self):
         tmp = testkit.temp_root()
         self.addCleanup(testkit.remove_tree, tmp)
@@ -189,6 +235,45 @@ def check(api, data):
         p.git("revert", "--no-edit", "HEAD")
         again, = self.call("upkeep", "run", "--dry-run")["picks"]
         self.assertEqual("0.md", again["entries"][0]["path"])
+
+    def test_scoped_custom_rule_filters_ranges_and_tracks_its_resource_only(self):
+        self.setup_project(size=1, names=["annotated"])
+        p = self.p
+        doc = p.local_doc()
+        doc["contrib"] = {"gates:kinds": [{"id": "annotations", "run": "annotations:check"}]}
+        p.local(doc)
+        p.write("_echo/local/rules.md", "@")
+        p.write("_echo/local/src/annotations.py", '''
+def check(api, data):
+    marker = api.unit.resource("rules.md").read_text()
+    covered = []
+    for entry in data["entries"]:
+        lines = (api.project.root / entry["path"]).read_text(encoding="utf-8").splitlines()
+        if any(marker in line for a, b in entry["ranges"] for line in lines[a-1:b]):
+            covered.append(entry["path"])
+    return dict(validators=["annotated"], coverage={"annotated": covered}, violations=[], unchecked=[])
+''')
+        p.git("add", "-A")
+        p.git("commit", "-qm", "register")
+        p.write(FILE, "plain\n@marked\n")
+        p.git("commit", "-qam", "input")
+        owner = self.call("tasks", "add", "Picker", "--model-tag", "medium", "--json")
+        self.env["ECHO_TASK_SCOPE"] = str(owner["id"])
+        for line in (1, 2):
+            job, = self.call("upkeep", "run")["picks"]
+            self.assertEqual([dict(path=FILE, ranges=[[line, line]])], job["entries"])
+            scope = self.env.pop("ECHO_TASK_SCOPE")
+            self.drain()
+            self.env["ECHO_TASK_SCOPE"] = scope
+        doc["configure"]["upkeep"]["lines"] = 100000
+        p.local(doc)
+        p.git("commit", "-qam", "budget only")
+        job, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertNotIn(FILE, [entry["path"] for entry in job["entries"]])
+        p.write("_echo/local/rules.md", "plain")
+        p.git("commit", "-qam", "new marker")
+        job, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertIn(dict(path=FILE, ranges=[[1, 2]]), job["entries"])
 
     def test_identical_lines_belong_to_their_own_files_and_functions(self):
         body = "def a():\n    return None\ndef b():\n    return None\n"

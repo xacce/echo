@@ -55,7 +55,7 @@ def recover(api, store, state, dry):
                 if not record:
                     continue
                 job["id"] = record[0]
-                draft = tasks.get(job["id"])["status"] == "draft"
+            draft = upkeep.result(api, job["id"])["status"] == "draft"
             if draft and not dry:
                 submit(api, store, state, job)
         pending.append(job)

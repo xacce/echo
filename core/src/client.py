@@ -23,8 +23,15 @@ def git_flags() -> dict:
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
+def git(*args: str) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["git", *args], capture_output=True, text=True, **git_flags())
+    except FileNotFoundError:
+        fail("git not found")
+
+
 def toplevel() -> Path:
-    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, **git_flags())
+    r = git("rev-parse", "--show-toplevel")
     if r.returncode == 0:
         return Path(r.stdout.strip())
     # Started outside any worktree: the installed client (<root>/_echo/client/echo.py) belongs to the project it
@@ -32,16 +39,14 @@ def toplevel() -> Path:
     here = Path(__file__).resolve()
     if here.name == "echo.py" and here.parent.name == "client" and here.parent.parent.name == "_echo":
         root = here.parent.parent.parent
-        r = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True,
-                           **git_flags())
+        r = git("-C", str(root), "rev-parse", "--show-toplevel")
         if r.returncode == 0 and Path(r.stdout.strip()).resolve() == root:
             return root
     fail("not in a git worktree")
 
 
 def common_dir(root: Path) -> Path:
-    r = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                       capture_output=True, text=True, **git_flags())
+    r = git("-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir")
     return Path(r.stdout.strip())
 
 

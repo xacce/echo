@@ -245,6 +245,40 @@ class ServeLogTests(TestCase):
         self.assertTrue(log.is_file())
         self.assertIn(f"port {port} is taken", log.read_text(encoding="utf-8"))
 
+    def test_without_console_serves_and_logs_a_failed_request(self):
+        p = self.project(units=["studio"])
+        port = free_port()
+        machine(p, port=port, autostart=False)
+        api = p.api("studio")
+        log = api.store("log").path / "studio.log"
+
+        def run():
+            with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
+                server.serve(api)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        self.addCleanup(stop_server, port, t)
+        self.assertTrue(beacon.wait(api, 10, up=True), studio_log(api))
+        self.assertEqual(request(port, "GET", "/")[0], 200)
+        self.assertEqual(request(port, "GET", "/api/health")[0], 200)
+        root = str(p.root)
+        beat = {"root": root, "python": sys.executable, "name": "p"}
+        self.assertEqual(request(port, "POST", "/api/beat", beat)[0], 200)
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("a failed request's error")
+
+        with mock.patch.object(server, "feed", broken):
+            with self.assertRaises((OSError, http.client.HTTPException)):
+                request(port, "GET", "/api/tasks?root=" + quote(root))
+        end = time.monotonic() + 10
+        while time.monotonic() < end and "a failed request's error" not in log.read_text(encoding="utf-8"):
+            time.sleep(0.1)
+        self.assertIn("a failed request's error", log.read_text(encoding="utf-8"))
+        self.assertEqual(request(port, "GET", "/api/health")[0], 200)
+        self.assertEqual(request(port, "GET", "/")[0], 200)
+
 
 def no_std_handles():
     """What Windows gives a process started by the Run key: no standard handles, so pythonw sets no streams."""

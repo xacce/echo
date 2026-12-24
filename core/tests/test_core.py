@@ -515,6 +515,13 @@ class ClientTests(TestCase):
             self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
             self.assertIn("echo: not in a git worktree", r.stderr)
 
+    def test_missing_git_says_so(self):
+        p = self.project(units=[])
+        empty = self.temp_root()  # a PATH with no git in it
+        r = p.run("context", cwd=empty, env={"PATH": str(empty)})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(r.stderr.strip(), "echo: git not found")
+
 
 class ProjectTemplateTests(TestCase):
     """One project template per process and bundle combination, never committed, copied and committed per Project."""

@@ -4788,6 +4788,11 @@ class ReleaseGitTests(TestCase):
         (note,) = [c for c in self.calls if c[:3] == ("section", "5", "release")]
         self.assertIn("no version", note[3])
         self.assertNotIn("version", [c[2] for c in self.calls if c[0] == "field"])
+        self.assertIn(("field", "5", "released", "true"), self.calls)
+        self.assertNotIn("making", self.task["fields"])  # no version is left to take up
+        self.assertEqual(self.made, [(self.main, ("make",))])  # nothing is published
+        self.assertTrue(self.contains(self.main, "dev", self.rev(self.main, "main")))  # merged back
+        self.assertEqual(git(self.main, "tag"), "")
 
     def test_a_failing_version_make_blocks_and_says_where_the_merge_is(self):
         self.make_code = 1
@@ -5044,8 +5049,14 @@ class ReleasePublishTests(EndToEnd):
         self.assertIn(f"`python _echo/client/echo.py matt-flow finish-release {self.tid}`", why)
         self.assertNotIn("versions publish", why)  # one command, not two
         self.assertFalse(self.ancestor(self.origin, self.DEV, commit))
-        self.finish_again()  # not fixed yet: blocked with the same cause, nothing made
-        self.assertIn("the package registry is down", self.blocked())
+        refs, fields = git(self.origin, "show-ref"), self.task(self.tid)["fields"]
+        self.finish_again()  # not fixed yet: blocked again for the same reason, in the same state
+        self.assertEqual(self.blocked(), why)
+        self.assertEqual(git(self.origin, "show-ref"), refs)  # no commit, no tag, dev as it was
+        self.assertEqual((git(self.repo, "tag"), git(self.repo, "rev-parse", "main")), ("v1", commit))
+        again = self.task(self.tid)["fields"]
+        self.assertEqual(again["making"], fields["making"])
+        self.assertFalse({"version", "released"} & set(again))
         self.broken.unlink()
         self.finish_again()
         self.assert_released(commit)

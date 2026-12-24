@@ -12,8 +12,8 @@ def place(entry: dict) -> str:
 
 
 def headline(doc: dict) -> str:
-    return (f"{doc['result']}: {len(doc['violations'])} violations, {len(doc['unchecked'])} not checked "
-            f"({len(doc['entries'])} files, {len(doc['validators'])} gates)")
+    return (f"{doc['result']} (violations: {len(doc['violations'])}, not checked: {len(doc['unchecked'])}, "
+            f"files: {len(doc['entries'])}, gates: {len(doc['validators'])})")
 
 
 def _item(text: str) -> str:

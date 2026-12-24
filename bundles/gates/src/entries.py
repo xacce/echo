@@ -31,6 +31,8 @@ def _git(root: Path, *args: str) -> str:
         raise GitFailed(f"git {args[0]}: {e}") from None
     if r.returncode != 0:
         said = r.stderr.decode("utf-8", "replace").strip() or f"exit code {r.returncode}"
+        if args[0] == "merge-base" and r.returncode == 1:  # git's answer, not its failure, and it says nothing
+            said = "they share no commit (a shallow clone does not hold it)"
         raise GitFailed(f"git {' '.join(args)}: {said}")
     return r.stdout.decode("utf-8", "surrogateescape")
 
@@ -51,11 +53,8 @@ def changed_files(root: Path, base: str) -> set[str]:
     """Files that differ from the commit HEAD and `base` last shared: committed since, uncommitted and new. Gates
     read the worktree, so the worktree is what is compared."""
     if base.startswith("-"):
-        raise GitFailed(f"{base!r} is not a commit")
-    try:
-        shared = _git(root, "merge-base", base, "HEAD").strip()
-    except GitFailed as e:
-        raise GitFailed(f"no commit shared by {base!r} and HEAD (a shallow clone has none): {e}") from None
+        raise GitFailed("not the name of a commit")
+    shared = _git(root, "merge-base", base, "HEAD").strip()
     return {*_names(root, "diff", "--name-only", "--no-renames", "--diff-filter=d", shared, "--"),
             *_names(root, "ls-files", "--others", "--exclude-standard")}
 
@@ -243,6 +242,6 @@ def select(root: Path, cwd: Path, paths=(), lists=(), everything: bool = False,
         try:
             found.whole(changed_files(root, changed_from).intersection(files))
         except GitFailed as e:
-            missed.append(miss(f"what changed is unknown: {e}"))
+            missed.append(miss(f"what changed from {changed_from!r} is unknown: {e}"))
     entries = found.entries()
     return entries, [f for f in files if _utf8(f)], missed + found.missed

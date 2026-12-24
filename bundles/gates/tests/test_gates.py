@@ -238,7 +238,7 @@ class IncompleteTest(GatesCase):
         for base in ("no-such-base", "", "--all"):
             doc = self.gates("bad.txt", f"--changed-from={base}", code=11)
             self.assertEqual(1, len(doc["violations"]))
-            self.assertIn("what changed is unknown", doc["unchecked"][0]["why"])
+            self.assertIn(f"what changed from {base!r} is unknown", doc["unchecked"][0]["why"])
         (self.p.root / ".git" / "index").write_bytes(b"broken")
         doc = self.gates("bad.txt", code=11)
         self.assertEqual([], doc["entries"])

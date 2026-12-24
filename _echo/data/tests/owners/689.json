@@ -1,0 +1,21 @@
+{
+ "task": 689,
+ "chain": "chain/gates-upkeep",
+ "areas": [],
+ "tests": [
+  "echo:llm-gates/alone",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_agent_failures_are_incomplete",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_analysis_profile_copied_unchanged_can_report_the_function_head",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_bundle_and_script_share_a_report_even_if_local_passport_is_broken",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_change_even_to_an_already_modified_file_is_incomplete",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_exactly_half_rejected_does_not_retry_or_mark_incomplete",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_long_file_context_does_not_consume_the_requested_line_budget",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_no_matching_files_still_answers_for_the_name",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_passport_replaces_defaults_project_narrows_and_disables",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_ranges_are_sized_by_asked_lines",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_retries_rejected_majority_and_retains_final_valid_records",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_successful_retry_replaces_bad_output",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_timeout_is_not_retried",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_whole_file_split_and_two_kinds_survive_in_project_output"
+ ]
+}

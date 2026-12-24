@@ -242,7 +242,14 @@ class Picker(TestCase):
         idle = self.call("upkeep", "run")
         self.assertEqual([], idle["picks"])
         self.assertEqual("Nothing to check", idle["message"])
-        self.assertEqual(before, self.call("tasks", "list", "--json"))
+        after = self.call("tasks", "list", "--json")
+        self.assertEqual(len(before), len(after))
+        for old, current in zip(before, after):
+            # Only the clock of the current status keeps ticking, even for done tasks.
+            status = old["status"]
+            elapsed = old["times"].pop(status)
+            self.assertGreaterEqual(current["times"].pop(status), elapsed)
+            self.assertEqual(old, current)
         self.assertFalse((p.tmp / "model-called").exists())
 
         # Simulate loss of just this unit's store. The project's task history survives.

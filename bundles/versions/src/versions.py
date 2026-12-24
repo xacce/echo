@@ -7,10 +7,17 @@ from 1), `counter` (1, 2, 3 ...).
 `make` (on the staging branch, a pr setting, current with origin) asks `versions:new-version` {version, base} (its
 handlers prepare the version and may commit on top), tags the resulting HEAD, pushes the staging branch and the tag,
 then calls `versions:published` {version, commit} (its handlers publish: a GitHub release, a package). Every failure
-says the state and the way back."""
+says the state and the way back.
+
+A caller that may be stopped or fail halfway gives `make` a key of its own: the ref `refs/echo/versions/<key>/<tag>` is
+made in one transaction with the tag and holds the very same object (a signed tag's own, not only its commit), so
+`made` answers which version that caller made, and only that: never a tag that was there already, came from another
+clone or took the tag's place later. The refs are the clone's own, never pushed."""
+import os
 import re
 import shlex
 import subprocess
+import tempfile
 from datetime import date
 
 from echo_ext.pr import branches
@@ -21,7 +28,9 @@ SCHEMES = {"semver": re.compile(r"^(\d+)\.(\d+)\.(\d+)$"), "calver": re.compile(
 NEW_VERSION = "versions:new-version"
 PUBLISHED = "versions:published"
 NOTES = "versions:notes"
-NOTHING_EXIT = 3  # `next` and `make` when there is nothing to release
+NOTHING_EXIT = 3  # `next` and `make` when there is nothing to release, `made` when the key made no version
+MADE = "refs/echo/versions"  # /<key>/<tag> -> what the tag holds: the version `make --key` made
+KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*$")
 CLIENT = "python _echo/client/echo.py"
 
 
@@ -91,6 +100,90 @@ def next_version(api, bump: str | None = None, ref: str = "HEAD", today: date | 
     return next_after(s, tagged(api, s, ref), bump, today)
 
 
+def _made_refs(api, key: str) -> dict[str, str]:
+    """The refs that say what `key` made: ref -> the tag's object."""
+    if not KEY.match(key):
+        raise api.EchoError(f"a key is letters, digits, - and _, not {key!r}")
+    out = api.git("for-each-ref", "--format=%(refname) %(objectname)", f"{MADE}/{key}/")
+    return dict(line.split() for line in out.splitlines())
+
+
+def made(api, key: str) -> tuple[str, str, str] | None:
+    """The version `make` tagged for `key`: (version, the commit tagged, the object the tag held: a signed tag's own,
+    else the commit). It says what was made, not that the tag is still there; the object is kept as long as this."""
+    for ref, held in _made_refs(api, key).items():
+        return ref.rsplit("/", 1)[1][1:], api.git("rev-parse", f"{held}^{{commit}}"), held
+    return None
+
+
+def _update_refs(api, lines: list[str]) -> None:
+    """The ref changes in one transaction: all or none."""
+    r = subprocess.run(["git", "-C", str(api.project.root), "update-ref", "--stdin"], capture_output=True,
+                       input="".join(f"{line}\n" for line in lines).encode())  # bytes: text gets \r\n on Windows
+    if r.returncode != 0:
+        raise api.EchoError(f"git update-ref: {r.stderr.decode('utf-8', 'replace').strip()}")
+
+
+def forget(api, key: str) -> None:
+    """What `key` made is not asked for any more."""
+    _update_refs(api, [f"delete {ref}" for ref in _made_refs(api, key)])
+
+
+def _signed(api, tag: str, commit: str) -> str:
+    """The signed tag's object in the project's objects, no ref yet: `git tag -s` with the project's signer in an empty
+    repository beside it (git makes a tag's object only together with its ref)."""
+    root = api.project.root
+    objects = api.git("rev-parse", "--path-format=absolute", "--git-path", "objects")
+    # what the project's folder answers: the empty repository misses its config and its `includeIf gitdir:`
+    config = [e.partition("\n") for e in
+              api.git("config", "-z", "--get-regexp", r"^(user|author|committer|gpg|tag)\.").split("\0") if e]
+    with tempfile.TemporaryDirectory(prefix="echo-tag-") as tmp:
+        subprocess.run(["git", "init", "-q", "--bare", "--object-format", api.git("rev-parse", "--show-object-format"),
+                        tmp], check=True, capture_output=True)
+        env = {**os.environ, "GIT_DIR": tmp, "GIT_OBJECT_DIRECTORY": objects, "GIT_CONFIG_COUNT": str(len(config))}
+        for i, (name, _, value) in enumerate(config):
+            env |= {f"GIT_CONFIG_KEY_{i}": name, f"GIT_CONFIG_VALUE_{i}": value}
+        r = subprocess.run(["git", "tag", "-s", "-m", tag, tag, commit], cwd=root, env=env, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise api.EchoError(f"{tag} cannot be signed (git's tag.gpgSign is on): {r.stderr.strip()}")
+        return subprocess.run(["git", "rev-parse", f"refs/tags/{tag}"], cwd=root, env=env, capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+
+def _tag(api, tag: str, commit: str, key: str | None) -> None:
+    """The new tag (signed when git's tag.gpgSign says so), in one transaction with what says that `key` made it (in
+    place of what it made before)."""
+    sign = api.git("config", "--type=bool", "--get", "tag.gpgSign", check=False) == "true"
+    held = _signed(api, tag, commit) if sign else commit
+    lines = [f"create refs/tags/{tag} {held}"]
+    if key is not None:
+        mine = f"{MADE}/{key}/{tag}"
+        lines += [f"update {mine} {held}", *(f"delete {ref}" for ref in _made_refs(api, key) if ref != mine)]
+    _update_refs(api, lines)
+
+
+def push(root, refspecs: list[str], *flags: str, env: dict | None = None) -> tuple[subprocess.CompletedProcess, int]:
+    """Pushes the refspecs to origin and nothing else (git's push.followTags would send the tag along with the branch),
+    all or none. An origin that cannot do that gets them one after another, up to the first it refuses. -> (the
+    result, how many of them origin has taken)."""
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(root), "push", "--no-follow-tags", *flags, *args],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              env={**(os.environ if env is None else env), "LANGUAGE": "C"})  # git's words are read
+    if len(refspecs) > 1:
+        r = run("--atomic", "origin", *refspecs)
+        if r.returncode == 0:
+            return r, len(refspecs)
+        if "does not support --atomic push" not in r.stderr:
+            return r, 0
+    for done, refspec in enumerate(refspecs):
+        r = run("origin", refspec)
+        if r.returncode != 0:
+            return r, done
+    return r, len(refspecs)
+
+
 def _untracked(api) -> set[str]:
     """Untracked files, and folders whose whole content is untracked (`dir/`): a new folder is cleaned whole, so no
     empty folder stays behind."""
@@ -127,12 +220,18 @@ def _publish_hint(staging: str, tag: str, version: str, commit: str) -> str:
     return f"push by hand: `git push origin {staging} refs/tags/{tag}`, then publish: {_publish(version, commit)}"
 
 
-def _push_failed(r: subprocess.CompletedProcess, staging: str, tag: str, version: str, base: str, commit: str) -> str:
+def _push_failed(r: subprocess.CompletedProcess, staging: str, tag: str, version: str, base: str, commit: str,
+                 staging_pushed: bool) -> str:
     said = "\n".join(x for x in (r.stdout.strip(), r.stderr.strip()) if x)
     head = f"{tag} is tagged at {commit[:12]} but the push failed:\n{said}\n"
+    if staging_pushed:  # the version's commit is on origin: nothing to drop, only the tag is left
+        return (head + f"If origin accepts the push of the tag (origin/{staging} has the version's commit already), "
+                f"push by hand: `git push origin refs/tags/{tag}`, then publish: {_publish(version, commit)}")
     # `--porcelain`: a refused ref is `!\t<src>:<dst>\t[rejected] (<reason>)`; non-fast-forward or fetch first
-    # means origin's staging moved since the fetch (another clone pushed): this commit can never go there
-    if any(line.startswith("!") and f":refs/heads/{staging}\t[rejected]" in line for line in r.stdout.splitlines()):
+    # means origin's staging moved since the fetch (another clone pushed): this commit can never go there. "atomic push
+    # failed" there: the tag was the one refused
+    if any(line.startswith("!") and f":refs/heads/{staging}\t[rejected]" in line and "atomic push failed" not in line
+           for line in r.stdout.splitlines()):
         return (head + f"origin/{staging} moved since the fetch (another clone pushed), so this version cannot be "
                 f"pushed. Drop it and make it again on the new {staging}: `git tag -d {tag} && git reset --hard {base} "
                 f"&& git pull --ff-only origin {staging}`, then `{CLIENT} versions make` again")
@@ -159,18 +258,21 @@ def publish(api, version: str, commit: str, made: str = "") -> None:
                             f"run it again when fixed: {_publish(version, commit)}") from None
 
 
-def make(api, bump: str | None = None, today: date | None = None) -> tuple[str, str]:
-    """Makes the next version on the staging branch; returns (version, the tagged commit).
+def make(api, bump: str | None = None, today: date | None = None, key: str | None = None) -> tuple[str, str]:
+    """Makes the next version on the staging branch; returns (version, the tagged commit). `key`: the caller's, `made`
+    answers with this version from the tag on, whatever fails after it.
 
     1. Refuses off the staging branch, with uncommitted changes, when HEAD already has a version, and (with an
        origin) when the staging branch is behind origin's after `git fetch --tags`: nothing is touched.
     2. Asks `versions:new-version` {version, base}: its handlers prepare the version and may commit on top, and must
        commit what they write. A refusal or a failure, or uncommitted changes or new files left: nothing is tagged,
        the message gives the commands that drop what they left.
-    3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin. A failed push says
-       how to push and publish by hand; refused as non-fast-forward (origin moved since the fetch), how to drop the
-       version and make it again.
+    3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin, both or none (where
+       origin can do that, else the branch first). A failed push says how to push and publish by hand; refused as
+       non-fast-forward (origin moved since the fetch), how to drop the version and make it again.
     4. Calls `versions:published` {version, commit}."""
+    if key is not None:
+        _made_refs(api, key)  # a bad key is refused before anything is done
     staging, branch = branches.role(api, "staging"), api.git("branch", "--show-current")
     if branch != staging:
         raise api.EchoError(f"a version is made on the staging branch {staging!r} (pr setting staging), not on "
@@ -210,11 +312,13 @@ def make(api, bump: str | None = None, today: date | None = None) -> tuple[str, 
         raise api.EchoError(f"{tag}: the {NEW_VERSION} handlers left uncommitted changes or new files; nothing is "
                             f"tagged, commit them in the handler\n{_undo(api, base, before)}")
     commit = api.git("rev-parse", "HEAD")
-    api.git("tag", tag, commit)
+    try:
+        _tag(api, tag, commit, key)
+    except api.EchoError as e:
+        raise api.EchoError(f"{e}\n{_undo(api, base, before)}") from None
     if origin:
-        r = subprocess.run(["git", "-C", str(api.project.root), "push", "--porcelain", "origin", staging,
-                            f"refs/tags/{tag}"], capture_output=True, text=True)
+        r, pushed = push(api.project.root, [staging, f"refs/tags/{tag}"], "--porcelain")
         if r.returncode != 0:
-            raise api.EchoError(_push_failed(r, staging, tag, version, base, commit))
+            raise api.EchoError(_push_failed(r, staging, tag, version, base, commit, pushed > 0))
     publish(api, version, commit, f"{tag} is made at {commit[:12]}" + (" and pushed" if origin else ""))
     return version, commit

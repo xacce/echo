@@ -1,10 +1,10 @@
 {
  "name": "versions",
  "description": "The project's versions and where work stands: units in work, branches not in dev, dev's commits not in a version; the next version, made on the staging branch (tag, push, publish).",
- "api": 2,
+ "api": 3,
  "requires": {"pr": ">=1", "tasks": ">=1"},
  "exports": {"modules": ["versions", "status"]},
- "commands": {"status": "cli:status_", "next": "cli:next_", "make": "cli:make_", "publish": "cli:publish_"},
+ "commands": {"status": "cli:status_", "next": "cli:next_", "make": "cli:make_", "made": "cli:made_", "publish": "cli:publish_"},
  "points": {
   "report": {"mode": "call",
              "description": "What a unit knows of the pipeline, for `versions status`: reports {stage, items, holds}, stage work (units in work), dev (in dev, not yet in staging) or staging (the release and what staging holds). An item naming a commit of dev hangs on that commit's line. A failing, slow or wrong report is one problem line of the status.",

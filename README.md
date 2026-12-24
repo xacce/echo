@@ -34,5 +34,6 @@ text).
 
 - `python core/src/client.py --from . <command>`: run this tree's echo.
 - `python core/src/client.py --from . test [unit ...]`: the units' tests and their dependents'.
-- A version: `versions make` on the staging branch (the version from the notes, the tag); the owner publishes it with
-  `python _echo/client/echo.py release`.
+- A version: `versions make` on the staging branch (the version from the notes, the tag; its local `versions:published`
+  handler publishes the GitHub Release); `python _echo/client/echo.py release [VERSION]` finishes or republishes a tag
+  by hand, behind the owner's gate.

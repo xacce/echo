@@ -141,6 +141,10 @@ def main() -> None:
             from echo import install
             sys.exit(install.main(home, argv[3:]))
         from echo import boot
+        if argv[2:3] == ["--publish"]:  # tree-internal `versions:published` entry, not a core command
+            if len(argv) != 5:
+                fail("usage: --from <tree> --publish VERSION COMMIT")
+            sys.exit(boot.from_tree(root, tree, argv[3:], entry="echo.publish"))
         sys.exit(boot.from_tree(root, tree, argv[2:]))
     build = os.environ.get("ECHO_BUILD")
     if build:

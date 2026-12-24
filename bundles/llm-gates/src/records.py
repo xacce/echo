@@ -1,0 +1,141 @@
+"""The analysis JSONL contract. Validate evidence against project files, including context outside asked lines."""
+import json
+import re
+from pathlib import Path
+
+TYPES = {"problem": ("grade", "kind", "path", "line", "check", "source", "reachable", "why"),
+         "finding": ("path", "line", "check", "what"),
+         "keep": ("path", "line", "check", "reason"),
+         "summary": ("candidates", "problems", "keep", "normal", "findings")}
+TEXT = ("reachable", "why", "what", "reason")
+ADVICE = re.compile(r"\b(should|consider|recommend\w*|suggest\w*|better to|ought to|it is advisable)\b", re.I)
+LIMITS = {"keep": 10, "finding": 10}
+WINDOW = 2
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", "", s)
+
+
+class Source:
+    def __init__(self, root: Path, files: set[str]):
+        self.files = files
+        self.root, self.cache = root, {}
+
+    def lines(self, rel: str):
+        if rel not in self.files:
+            return None
+        if rel not in self.cache:
+            f = self.root / rel
+            self.cache[rel] = f.read_text(encoding="utf-8", errors="replace").splitlines() if f.is_file() else None
+        return self.cache[rel]
+
+    def verify(self, rel: str, line: int, check: str):
+        ls = self.lines(rel)
+        if ls is None:
+            return "file not found"
+        if not 1 <= line <= len(ls):
+            return f"line {line} out of range (1..{len(ls)})"
+        text = _norm("".join(ls[max(0, line - 1 - WINDOW): line + WINDOW]))
+        parts = [_norm(p) for p in re.split(r"\.\.\.|\u2026", check) if _norm(p)]
+        if not parts:
+            return "empty check"
+        return None if all(p in text for p in parts) else f"check text not found near line {line}"
+
+
+def _check_returns(rec: dict, src: Source):
+    r = rec["returns"]
+    if not isinstance(r, list) or len(r) < 2:
+        return "returns must list at least 2 failing exits"
+    for x in r:
+        if isinstance(x, int) and not isinstance(x, bool):
+            rel, line = rec["path"], x
+        elif isinstance(x, str) and re.fullmatch(r"[^:]+:\d{1,12}", x):
+            rel, line = x.rsplit(":", 1)
+            line = int(line)
+        else:
+            return f"bad returns entry {x!r}"
+        ls = src.lines(rel.replace("\\", "/"))
+        if ls is None or not 1 <= line <= len(ls):
+            return f"returns entry {x!r} points nowhere"
+    return None
+
+
+def validate(rec: dict, schema: dict, src: Source, own):
+    t = rec.get("type")
+    fields = TYPES.get(t) if isinstance(t, str) else None
+    if fields is None:
+        return f"unknown type {t!r}"
+    allowed = set(fields) | {"type"}
+    if t == "problem" and rec.get("kind") in schema.get("returns_kinds", ()):
+        allowed.add("returns")
+        if "returns" not in rec:
+            return f"{rec['kind']} requires returns"
+    extra = sorted(set(rec) - allowed)
+    if extra:
+        return f"extra fields {extra}"
+    missing = [k for k in fields if rec.get(k) in ("", None)]
+    if missing:
+        return f"missing fields {missing}"
+    if t == "summary":
+        return None if all(type(rec[k]) is int for k in fields) else "summary values must be ints"
+    if any(not isinstance(rec[k], str) or not rec[k].strip() for k in fields if k != "line"):
+        return "expected nonempty text fields"
+    if type(rec["line"]) is not int:
+        return "line must be int"
+    rec["path"] = rec["path"].replace("\\", "/")
+    if rec["path"] not in own:
+        return f"path {rec['path']} is not in OWN"
+    for k in TEXT:
+        m = ADVICE.search(str(rec.get(k, "")))
+        if m:
+            return f"recommendation in {k}: {m[0]!r}"
+    if t == "problem":
+        for k, enum in (("grade", "grades"), ("kind", "kinds"), ("source", "sources")):
+            if rec[k] not in schema[enum]:
+                return f"bad {k} {rec[k]!r}"
+        if "returns" in rec:
+            err = _check_returns(rec, src)
+            if err:
+                return err
+    return src.verify(rec["path"], rec["line"], rec["check"])
+
+
+def read(output: Path, schema, src, own):
+    """Return all valid problems, rejection diagnostics and reasons to retry this job."""
+    if not output.is_file():
+        return [], [], ["no output file"]
+    problems, rejected, errors = [], [], []
+    summary = False
+    seen = dict.fromkeys(LIMITS, 0)
+    accepted = 0
+    for n, raw in enumerate(output.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw)
+        except (ValueError, RecursionError):
+            rejected.append(f"{n}: not JSON")
+            continue
+        err = validate(rec, schema, src, own) if isinstance(rec, dict) else "not an object"
+        if err:
+            rejected.append(f"{n}: {err}")
+            continue
+        kind = rec["type"]
+        if kind == "summary":
+            summary = True
+            continue
+        if kind in seen:
+            seen[kind] += 1
+            if seen[kind] > LIMITS[kind]:
+                rejected.append(f"{n}: over {LIMITS[kind]} {kind} records")
+                continue
+        accepted += 1
+        if kind == "problem":
+            problems.append({k: rec[k] for k in ("path", "line", "grade", "kind", "why")})
+    if not summary:
+        errors.append("no summary record")
+    if len(rejected) > accepted:
+        errors.append(f"rejected {len(rejected)} of {len(rejected) + accepted} records ({rejected[0]})")
+    return problems, rejected, errors
+

@@ -38,6 +38,19 @@ def windows_supervisor():
     return [sys.executable, "-I", "-S", str(Path(__file__).with_name("windows_job.py"))]
 
 
+def contained_argv(argv):
+    """On Windows run argv inside a job of its own, so end() takes its whole tree down at once."""
+    return [*windows_supervisor(), *argv] if os.name == "nt" else argv
+
+
+def end(proc):
+    """Stop a tree started through contained_argv. `taskkill /T` alone can take seconds."""
+    if os.name != "nt":
+        return stop(proc)
+    proc.kill()  # its only job handle closes with it
+    proc.wait()
+
+
 def spawn(argv, cwd, out, env, stdin, started=None, *, contained=False, stderr=subprocess.STDOUT):
     supervised = os.name == "nt" and not contained and bool(started)
     if supervised:
@@ -197,20 +210,29 @@ def stop(proc):
             pass
 
 
-def guarded_json(api, argv, payload, timeout, deadline):
+def guarded_json(api, argv, payload, timeout, deadline, cancel=None):
     """Run a bounded request and refuse results delivered after the caller's deadline."""
-    end = time.monotonic() + timeout
+    until = time.monotonic() + timeout
     if deadline is not None:
-        end = min(end, deadline)
+        until = min(until, deadline)
     with tempfile.TemporaryFile() as output:
-        if time.monotonic() >= end:
+        if time.monotonic() >= until:
             raise TimeoutError("agent operation expired")
         # Only stdout carries the JSON response. A probe or hook may write
         # private diagnostics to stderr even when it succeeds.
-        proc = spawn(guarded(argv, end), api.project.root, output, api.env(), json.dumps(payload),
+        proc = spawn(guarded(argv, until), api.project.root, output, api.env(), json.dumps(payload),
                      stderr=subprocess.DEVNULL)
+        while cancel and proc.poll() is None:
+            if cancel.wait(.05):
+                # The guard's child has a session of its own on POSIX: stop by descent, not by group.
+                if os.name == "nt":
+                    end(proc)  # the guard is the job's supervisor
+                else:
+                    stop_descendants(proc.pid)
+                    proc.wait()
+                raise TimeoutError("agent operation abandoned")
         code = proc.wait()
-        if code == TIMEOUT_CODE or time.monotonic() >= end:
+        if code == TIMEOUT_CODE or time.monotonic() >= until:
             raise TimeoutError("agent operation timed out")
         if code:
             raise RuntimeError("agent operation failed")

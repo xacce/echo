@@ -3,11 +3,15 @@ import os
 import sys
 import threading
 import time
-from concurrent.futures import Future, wait
+from concurrent.futures import Future
 
 from . import polling, process, selection, transport
 from .machine import Machine
 from .registry import Registry, revision
+
+# A decision answers within this, below the transport's reply deadline. A poll which takes longer goes on and
+# publishes its observation for the next one.
+WAIT_SECONDS = 30
 
 
 def intervals(registry, state):
@@ -35,7 +39,8 @@ class Poller:
                 self.providers.clear()
             return self.current
 
-    def for_call(self, registry, facts, state, when, reservation=None, deadline=None, resume=None):
+    def for_call(self, registry, facts, state, when, reservation=None, deadline=None, resume=None,
+                 ready=None):
         """Only stale or unverified identities need a second CLI interaction at admission."""
         periods = intervals(registry, state)
         for name, grant in state["reservations"].items():
@@ -55,12 +60,16 @@ class Poller:
                 periods[name] = 0
             if selection.due(record, inst, when, periods[name]):
                 pending[name] = self.schedule(registry, name, periods[name])
-        timeout = polling.PROBE_TIMEOUT + 2
+        timeout = min(polling.PROBE_TIMEOUT + 2, WAIT_SECONDS)
         if deadline is not None:
             timeout = min(timeout, max(0, deadline - time.monotonic()))
-        done, _ = wait(pending.values(), timeout=timeout)
-        return {name: flight.result() if flight in done else {None: "quota probe timed out"}
-                for name, flight in pending.items()}
+
+        def problems(done):
+            return {name: done[name].result() if name in done else {None: "quota probe timed out"}
+                    for name in pending}
+
+        enough = ready and (lambda done: ready(problems(done)))
+        return problems(polling.patiently(pending, enough, timeout))
 
     def schedule(self, registry, name, interval):
         key = registry.version, name

@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 from pathlib import Path
 
 from . import units
@@ -16,6 +17,7 @@ TEXT = {".py", ".md", ".json", ".txt", ".toml", ".yml", ".yaml", ".cfg", ".ini",
         ".ps1"}
 WINDOWS_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 MAX_PATH = 200
+RENAME_TRIES = 21  # Windows: a scanner or indexer holding a just written file refuses the rename for a moment
 
 
 def canonical(value) -> bytes:
@@ -183,6 +185,21 @@ def artifact_dir(root: Path, unit: units.Unit, h: str) -> Path:
     return root / "core" / h if unit.name == "core" else root / "bundles" / unit.name / h
 
 
+def _put(tmp: Path, dest: Path) -> None:
+    """Rename a built temp dir into place. A refusal (Windows: something holds a file in it open) is waited out,
+    RENAME_TRIES tries 50 ms apart; `dest` made meanwhile is another builder's, with the same contents."""
+    for attempt in range(1, RENAME_TRIES + 1):
+        try:
+            os.replace(tmp, dest)
+            return
+        except OSError as e:
+            if dest.is_dir():
+                return
+            if not isinstance(e, PermissionError) or attempt == RENAME_TRIES:
+                raise
+        time.sleep(0.05)
+
+
 def build(unit: units.Unit, deps: dict[str, units.Unit], dirs: set[str], root: Path) -> tuple[str, Path]:
     """Build `unit` into the store layout at `root`; returns (hash, artifact dir). An artifact already there is kept:
     the same hash is the same contents."""
@@ -199,11 +216,7 @@ def build(unit: units.Unit, deps: dict[str, units.Unit], dirs: set[str], root: P
             out = tmp / rel
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(data)
-        try:
-            os.replace(tmp, dest)
-        except OSError:
-            if not dest.is_dir():  # another builder won the race with the same contents
-                raise
+        _put(tmp, dest)
     finally:
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)

@@ -1,0 +1,28 @@
+{
+ "task": 618,
+ "chain": "chain/agent-availability",
+ "areas": [],
+ "tests": [
+  "echo:agents/test_client.Calls.test_resume_refuses_a_known_account_switch_even_with_a_spare_instance",
+  "echo:agents/test_client.FakeCLI.test_another_provider_does_not_prove_a_login_change_on_the_session_provider",
+  "echo:agents/test_client.FakeCLI.test_opencode_go_runs_on_the_opencode_connection_beside_another_provider",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_a_new_hang_after_a_resume_still_blocks_on_the_second_stuck",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_claude_background_task_is_named_on_inactivity_stop",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_codex_process_status_reads_only_the_header_and_exit_wins",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_pending_calls_discard_aborted_turns",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_pending_calls_follow_claude_background_bash_and_task_output",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_pending_calls_follow_codex_process_session_across_polls",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_pending_calls_forget_a_running_codex_process_on_abort",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_pending_calls_keep_a_running_codex_process_for_inactivity",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_pending_command_reads_claude_and_codex_transcripts",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_resume_after_stuck_names_the_hung_command",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_stuck_distinguishes_the_oldest_command_from_the_last_running",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_stuck_ignores_calls_and_fallback_before_the_run_started",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_stuck_message_survives_restart_while_the_chain_is_suspended",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_stuck_scans_the_active_turn_beyond_the_tail_window",
+  "echo:runner/test_runner.AgentFailureLimitRestartTests.test_stuck_without_a_transcript_has_generic_text",
+  "echo:runner/test_runner.ClaimRecoveryPrepareTests.test_a_task_held_by_a_full_instance_shows_the_instance_and_its_limit",
+  "echo:runner/test_runner.ClaimRecoveryPrepareTests.test_only_a_confirmed_login_change_restarts_with_full_input_after_recovery",
+  "echo:runner/test_runner.ClaimRecoveryPrepareTests.test_returning_login_retries_the_original_session_after_a_wait_or_switch"
+ ]
+}

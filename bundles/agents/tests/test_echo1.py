@@ -65,5 +65,6 @@ class Echo1Test(TestCase):
         r = p.run("import", str(v1))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse((other / ".claude/skills/echo").exists())
-        self.assertIn(f"{other}: .claude/skills/echo: echo 1's copy out", r.stdout)
+        # git names a worktree by its real path; the temporary directory may be spelled otherwise (a Windows short name)
+        self.assertIn(f"{other.resolve()}: .claude/skills/echo: echo 1's copy out", r.stdout)
         self.assertTrue((other / ".claude/skills/kept/SKILL.md").is_file())  # tracked there: follows its commit

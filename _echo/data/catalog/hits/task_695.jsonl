@@ -2,3 +2,4 @@
 {"time": "2026-12-24T15:37:28.942018+00:00", "sha": "a76301068d19ce3a13f12811f5ad58b8a4541558", "areas": ["bundles", "triggers"], "tags": ["merge", "tests"], "served": [["*", "merge"], ["*", "tests"], ["bundles", null], ["triggers", null]], "missing": []}
 {"time": "2026-12-24T15:37:59.764538+00:00", "sha": "a76301068d19ce3a13f12811f5ad58b8a4541558", "areas": ["bundles"], "tags": ["merge"], "served": [["*", "merge"], ["bundles", null]], "missing": []}
 {"time": "2026-12-24T15:38:04.251412+00:00", "sha": "a76301068d19ce3a13f12811f5ad58b8a4541558", "areas": ["bundles"], "tags": ["tests", "merge"], "served": [["*", "tests"], ["*", "merge"], ["bundles", null]], "missing": []}
+{"time": "2026-12-24T15:43:35.133268+00:00", "sha": "a35f005c1ee09fc903ef785756a178893f002ebb", "areas": ["bundles", "triggers"], "tags": ["code", "merge"], "served": [["*", "code"], ["*", "merge"], ["bundles", null], ["bundles", "code"], ["triggers", null], ["triggers", "code"]], "missing": []}

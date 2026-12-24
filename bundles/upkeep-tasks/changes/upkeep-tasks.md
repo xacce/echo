@@ -1,0 +1,12 @@
+bump: minor
+The optional upkeep-tasks unit checks selected files and ranges on dev and sends every finding through a low-priority matt-flow chain. Existing projects keep their slot settings.
+
+To opt in, give the desired slots the Upkeep tag in configure.slots.tags, for example {"Work":[1,2],"Upkeep":[2,3]}. A slot can carry both tags. Keep the existing matt-flow script instance and add a script instance with tags ["upkeep-tasks"] and command "upkeep-tasks session" to the machine's agents registry. Set its max_parallel to the number of scans it may run together.
+
+Run `upkeep-tasks start FILE.json [--key PICK]` to submit and release a scan. Use - for stdin. A pick looks like
+`{"entries":[{"path":"src/a b.py","ranges":[[10,20],[31,32]]},{"path":"src/lib.py","ranges":null}],"validators":["names"]}`.
+Use one entry per file, with paths relative to the project root and inclusive line numbers starting at one. Use the same key to retry submission of the same pick. The answer gives the scan id.
+
+`upkeep-tasks result ID` returns the scan status, checked commit, unchecked reasons, outcomes by entry and validator, and, for repairs, the work and land ids and statuses. A clean scan ends without a PR. An incomplete check is retried once and blocks if still incomplete. Work runs `upkeep-tasks check WORK_ID` after committing and writing the result. A line such as `false 2: this is a quoted example in the manual` explains finding 2. A wholly false report needs no commit or PR. Outcomes are clean, fixed, false or not checked. Pending findings remain not checked until work is verified. For a fixed entry check land_status for done before recording it as landed.
+
+A picker requiring upkeep-tasks can import `upkeep` from `echo_ext.upkeep_tasks` and call `upkeep.start(api, entries, validators, key=...)` for the integer id and `upkeep.result(api, id)` for the same result object.

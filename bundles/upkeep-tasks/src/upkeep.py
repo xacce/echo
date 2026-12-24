@@ -1,0 +1,238 @@
+"""Public interface for pickers: start(api, entries, validators, key=...) -> scan id, result(api, id) -> dict."""
+import json
+import uuid
+from pathlib import Path
+
+from echo.api import EchoError
+from echo_ext.gates import gates
+from echo_ext.matt_flow import flow
+from echo_ext.pr import pr
+from echo_ext.slots import slots
+from echo_ext.tasks.store import Store
+
+from . import checks
+
+TAG = "Upkeep"
+PRIORITY = -5
+SCAN = "upkeep-scan"
+FIX = "upkeep-fix"
+
+
+def start(api, entries, validators, *, key=None):
+    """Submit one independent, low-priority scan. A picker's stable key makes submission retryable."""
+    selection = checks.request(entries, validators)
+    if not slots.Slots(api).tag_slots.get(TAG):
+        raise EchoError(f"no slot has the tag {TAG}. Assign it in configure.slots.tags")
+    flow.bind(api.of("matt-flow"))
+    keyed = ["--key", key] if key is not None else []
+    path = flow.temp_text(json.dumps(selection))
+    try:
+        added = flow.tasks("add", "Check upkeep entries", "--type", SCAN, "--field-file", f"selection={path}",
+                           "--field", f"priority={PRIORITY}", "--field", f"matt_flow_slot_tag={TAG}", *keyed)
+    finally:
+        path.unlink(missing_ok=True)
+    tid = added["id"]
+    if added.get("new", True) or flow.tasks("show", str(tid))["status"] == "draft":
+        flow.tasks("release", str(tid), *keyed)
+    return tid
+
+
+def result(api, tid):
+    with Store(api, readonly=True) as store:
+        scan = store.get(tid)
+        if scan["type"] != SCAN:
+            raise EchoError(f"#{tid} is not an upkeep scan")
+        fields = scan["fields"]
+        plan = fields.get("plan")
+        answer = {"id": tid, "status": scan["status"], "commit": fields.get("commit")}
+        proof = None
+        if plan:
+            work = store.get(plan["tasks"]["fix"]["work"])
+            land = store.get(plan["land"])
+            answer.update(work=work["id"], work_status=work["status"], chain=plan["chain"],
+                          land=land["id"], land_status=land["status"])
+            if work["status"] == "done":
+                proof = work["fields"].get("verified")
+            answer["result"] = flow.section(work, "result")
+        doc = fields.get("scan")
+        answer["outcomes"] = checks.outcomes(fields["selection"], doc, proof)
+        if doc:
+            answer["unchecked"] = doc["unchecked"]
+        return answer
+
+
+def prepare(task):
+    if task["fields"].get("plan"):
+        return {"cwd": str(flow.root()), "input": SCAN}
+    tid = task["id"]
+    cwd = flow.slot_for(f"upkeep{tid}", f"upkeep/{tid}", flow.dev_branch())
+    if isinstance(cwd, str):
+        return {"wait": cwd}
+    flow.set_field(task, "slot", str(cwd))
+    # Stay in the main checkout so the session can give the slot back before releasing the work.
+    return {"cwd": str(flow.root()), "input": SCAN}
+
+
+def release(cwd, owner, branch, commit):
+    r = flow.release_slot(str(cwd), "--expect-task", owner, "--expect-branch", branch)
+    if r.returncode not in (0, 3):
+        raise flow.FlowError(f"could not release {owner}: {r.stderr or r.stdout}")
+    if commit and not flow.worktree_of(branch):
+        flow.git("update-ref", "-d", f"refs/heads/{branch}", commit, cwd=flow.root())
+
+
+def describe(findings):
+    return "\n".join(f"{i}. {json.dumps(v, ensure_ascii=False)}" for i, v in enumerate(findings, 1))
+
+
+def make_plan(task, doc, commit):
+    tid = task["id"]
+    fields = task["fields"]
+    if "token" not in fields:
+        flow.set_field(task, "token", uuid.uuid4().hex)
+    token = fields["token"]
+    name = f"upkeep-{tid}-{token[:12]}"
+    # A stop during flow.plan may have left only part of the graph. Never touch another pick's drafts.
+    for draft in flow.tasks("list", "--label", f"chain:{name}"):
+        if draft["status"] == "draft" and draft["fields"].get("plan_token") == token:
+            flow.tasks("move", str(draft["id"]), "dropped", "--reason", "retry incomplete upkeep plan")
+    title = f"Fix upkeep findings from #{tid}"
+    body = (f"Fix every finding at {commit}, whatever its grade. Follow each validator's guidance (why). "
+            "Fix the cause. Never suppress a rule or edit code to hide a false positive. For each false positive "
+            "prove it in a separate line of your result section in the form 'false N: evidence', using its number "
+            "below. After committing and writing the result, run "
+            f"{flow.CLIENT} upkeep-tasks check ID (your work task id). It reruns the same validators including "
+            "every changed file. Fix any remaining violations and repeat until clean before handing in.\n"
+            + describe(doc["violations"]))
+    plan = {"name": name, "title": title, "token": token, "priority": PRIORITY,
+            "unit": "Resolve all findings, verify the changes and account for false positives in the result.",
+            "tasks": [{"key": "fix", "title": title, "body": body, "model_tag": "medium"}]}
+    path = flow.temp_text(json.dumps(plan))
+    try:
+        made = flow.plan(path, slot_tag=TAG)
+    finally:
+        path.unlink(missing_ok=True)
+    work = str(made["tasks"]["fix"]["work"])
+    flow.tasks("edit", work, "--type", FIX)
+    flow.tasks("field", work, "scan", str(tid))
+    flow.set_field_file(task, "plan", made)
+
+
+def publish(task):
+    """Start work on precisely the tree the validators read, even if dev advanced during the scan."""
+    fields = task["fields"]
+    made, commit = fields["plan"], fields["commit"]
+    land, chain = str(made["land"]), made["chain"]
+    if flow.tasks("show", land)["status"] != "draft":
+        return
+    main = flow.root()
+    ref = f"refs/heads/{chain}"
+    remote = flow.has_origin(main)
+    at, error = flow.remote_ref(chain, main) if remote else flow.local_ref(ref, main)
+    if error or (at and at != commit):
+        raise flow.FlowError(error or f"{chain} moved away from the checked commit {commit}")
+    if not at:
+        if remote:
+            flow.git("push", "-q", f"--force-with-lease={ref}:", "origin", f"{commit}:{ref}",
+                     cwd=main, env={pr.PUSH_ENV: "1"})
+        else:
+            flow.git("branch", chain, commit, cwd=main)
+    flow.tasks("release", land)
+
+
+def scan(api, tid):
+    task = flow.tasks("show", str(tid))
+    fields = task["fields"]
+    if not fields.get("plan"):
+        cwd = Path(fields["slot"])
+        head = flow.git("rev-parse", "HEAD", cwd=cwd)
+        try:
+            if flow.branch_of(cwd) != f"upkeep/{tid}":
+                raise flow.FlowError("the assigned slot no longer holds the scan branch")
+            dev = flow.chain_base(cwd, flow.dev_branch())
+            if head != flow.git("rev-parse", dev, cwd=cwd):
+                flow.tasks("move", str(tid), "open", "--reason", "dev moved before validation")
+                return
+            doc = checks.run(api, cwd, fields["selection"])
+            flow.set_field(task, "commit", head)
+            flow.set_field_file(task, "scan", doc)
+            if doc["exit"] == gates.INCOMPLETE:
+                raise flow.FlowError("Incomplete after retry: " + checks.reason(doc))
+            if doc["violations"]:
+                make_plan(task, doc, head)
+        finally:
+            release(cwd, f"upkeep{tid}", f"upkeep/{tid}", head)
+    else:
+        # A session interrupted between persisting the plan and returning the scan slot.
+        release(fields["slot"], f"upkeep{tid}", f"upkeep/{tid}", fields["commit"])
+    message = f"Clean at {fields['commit']}"
+    if fields.get("plan"):
+        publish(task)
+        message = f"Findings at {fields['commit']}, see {fields['plan']['chain']} (land #{fields['plan']['land']})"
+    flow.tasks("section", str(tid), "result", message)
+    flow.tasks("move", str(tid), "done")
+
+
+def verify(api, work, source):
+    """Tie a successful rerun to the committed work and the exact explanations the owner will see."""
+    cwd = Path(work["fields"]["slot"])
+    tid = str(work["id"])
+    commit = flow.git("rev-parse", "HEAD", cwd=cwd)
+    if flow.branch_of(cwd) != f"task/{tid}" or flow.dirty(cwd):
+        raise flow.FlowError("Commit your work in the assigned slot before checking it")
+    if "verified" in work["fields"]:
+        flow.tasks("field", tid, "verified", "--remove")
+    initial = source["scan"]["violations"]
+    reasons = checks.exceptions(work, initial)
+    doc = checks.run(api, cwd, source["selection"], source["commit"])
+    if doc["exit"] == gates.INCOMPLETE:
+        why = "Incomplete after retry: " + checks.reason(doc)
+        flow.tasks("move", tid, "blocked", "--reason", why[:1500])
+        return why
+    left = [v for v in doc["violations"] if checks.identity(v) not in reasons]
+    if left:
+        return f"Fix the remaining findings ({doc['report']}):\n{describe(left)}"
+    if commit != flow.git("rev-parse", "HEAD", cwd=cwd) or flow.dirty(cwd):
+        return "The work changed during validation. Commit and check it again."
+    false = [{**v, "reason": reasons[checks.identity(v)]} for v in initial if checks.identity(v) in reasons]
+    unchanged = flow.git("rev-parse", "HEAD^{tree}", cwd=cwd) == flow.git(
+        "rev-parse", source["commit"] + "^{tree}", cwd=cwd)
+    if unchanged and len(false) != len(initial):
+        return "No fix committed. Explain each false positive in the result."
+    flow.set_field_file(work, "verified", {"commit": commit, "false": false, "report": doc["report"],
+                                           "unchanged": unchanged,
+                                           "result": flow.section(work, "result")})
+    return ""
+
+
+def finish(api, data):
+    work = flow.tasks("show", str(data["task"]["id"]))
+    if not flow.handed(work):
+        return
+    fields = work["fields"]
+    source = flow.tasks("show", str(fields["scan"]))["fields"]
+    cwd = Path(fields["slot"])
+    if not flow.uncommitted(work, cwd):
+        return
+    proof = fields.get("verified", {})
+    if (proof.get("commit") != flow.git("rev-parse", "HEAD", cwd=cwd)
+            or proof.get("result") != flow.section(work, "result")):
+        why = verify(api, work, source)
+        if why:
+            if flow.tasks("show", str(work["id"]))["status"] != "blocked":
+                flow.send_back(work["id"], "validators", why[:3000])
+            return
+    flow.settled(work, "validators")
+    if not fields["verified"]["unchanged"]:
+        flow.finish_work(data)
+        return
+    # Every finding was explained. There is no diff for a PR. Retire only this plan's unused tail.
+    plan = source["plan"]
+    for tid in (plan["land"], plan["post_merge"], plan["merge"], plan["end"], fields["tests"], fields["check"]):
+        tail = flow.tasks("show", str(tid))
+        if tail["status"] == "open" and tail["fields"].get("plan_token") == source["token"]:
+            flow.tasks("move", str(tid), "dropped", "--reason", "all findings were false positives")
+    release(cwd, f"t{work['id']}", f"task/{work['id']}", fields["verified"]["commit"])
+    trouble, _ = flow.cleanup_branch(work, plan["chain"], source["commit"], flow.root())
+    if trouble:
+        raise flow.FlowError("\n".join(trouble))

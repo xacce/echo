@@ -5,6 +5,7 @@ validator that cannot be run, or whose answer cannot be trusted, is never droppe
 """
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ PASSPORT, SCRIPT = ".json", ".py"
 REQUIRED = ("kinds", "grades", "description")
 OPTIONAL = ("extensions", "exclude")
 RECORD = ("path", "kind", "grade", "why")
+ANY_FOLDERS = re.compile(r"(?<![^/])\*\*/")  # `**/` at the start of a glob or after a slash
 SHOWN = 5  # bad records and lines of stderr a reason quotes; all of both are in the run's logs
 
 
@@ -150,7 +152,7 @@ def _problems(passport) -> list[str]:
 
 def _matches(path: str, patterns: list[str]) -> bool:
     """A pattern is a path, a folder or a glob from the root (`.`: the root itself, a leading `./` changes nothing);
-    `*` crosses folders, case counts on every system."""
+    `*` crosses folders, `**/` is any number of folders, none too, case counts on every system."""
     return any(_match(path, pattern) for pattern in patterns)
 
 
@@ -161,7 +163,19 @@ def _match(path: str, pattern: str) -> bool:
     if p == "." or (pattern and not p):
         return True
     folder = p.rstrip("/")
-    return path == folder or path.startswith(folder + "/") or fnmatchcase(path, p)
+    return path == folder or path.startswith(folder + "/") or any(fnmatchcase(path, glob) for glob in _globs(p))
+
+
+def _globs(pattern: str):
+    """The pattern with each `**/` kept and dropped: fnmatch reads a kept one as one folder or more."""
+    found = ANY_FOLDERS.search(pattern)
+    if not found:
+        yield pattern
+        return
+    head = pattern[:found.start()]
+    for tail in _globs(pattern[found.end():]):
+        yield head + found[0] + tail
+        yield head + tail
 
 
 def _covers(passport: dict, own: dict, path: str) -> bool:

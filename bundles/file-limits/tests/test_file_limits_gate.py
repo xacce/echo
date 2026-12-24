@@ -22,11 +22,15 @@ class FileLimitsGateTests(TestCase):
 
     def test_a_long_file_is_one_violation_with_the_guidance(self):
         doc = self.gates("--all", code=10)
-        (v,) = doc["violations"]
+        # The project's own client is a tracked .py file: both the check and the gate count it.
+        said = self.p.run("check").stderr
+        self.assertEqual(["_echo/client/echo.py", "Папка с пробелом/big.cs"], sorted(v["path"] for v in doc["violations"]))
+        for v in doc["violations"]:
+            self.assertIn(f"{v['path']}: {v['why'].splitlines()[0]}", said)
+        (v,) = [v for v in doc["violations"] if v["path"].endswith("big.cs")]
         self.assertEqual(("max-file-lines", "Папка с пробелом/big.cs", None), (v["validator"], v["path"], v["line"]))
         self.assertEqual("11 lines, limit 10", v["why"].split("\n")[0])
         self.assertIn("name the responsibilities", v["why"])
-        self.assertIn("Папка с пробелом/big.cs: 11 lines, limit 10", self.p.run("check").stderr)
 
     def test_the_whole_file_is_judged_whatever_lines_were_asked_and_only_named_files(self):
         self.assertEqual(1, len(self.gates("Папка с пробелом/big.cs:1-2", code=10)["violations"]))
@@ -49,5 +53,6 @@ class FileLimitsGateTests(TestCase):
         doc["configure"]["script-gates"] = {"validators": {"max-file-lines": {"enabled": False}}}
         self.p.write("_echo/local/unit.json", json.dumps(doc))
         r = self.p.run("gates", "run", "--all", "--out", str(self.p.tmp / "off"))
-        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)  # it was the only gate
+        self.assertIn("script-gates:scripts hold none", r.stderr)
         self.assertEqual(2, self.p.run("check").returncode)

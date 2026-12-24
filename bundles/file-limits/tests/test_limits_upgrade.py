@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from echo import build, install, sets, trees
-from echo.testkit import TestCase
+from echo.testkit import TestCase, environ
 
 REPO = Path(__file__).resolve().parents[3]
 LAST = "v3.3.1"
@@ -81,7 +81,8 @@ class LimitsUpgradeTest(TestCase):
 
         self.assertEqual("", p.git("status", "--porcelain", "--", "_echo/local"))
         self.assertLessEqual({"gates", "script-gates"}, set(trees.read_pin(p.root)["units"]))
-        self.assertEqual(before, self.answers(p))
+        with environ({"ECHO_HOME": str(p.home)}):  # git hooks installed by use
+            self.assertEqual(before, self.answers(p))
 
         for path, lines in SOURCES.items():
             p.write(path, "x\n" * lines)

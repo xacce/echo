@@ -14,6 +14,38 @@ def report(names, found, missed=()):
             "violations": found, "unchecked": [{"validator": n, "why": "offline"} for n in missed]}
 
 
+class AssemblyEvidence(TestCase):
+    tags = ("cpu-low", "disk-mid")
+
+    def test_group_rechecked_through_its_member_even_if_the_manifest_is_outside_paths(self):
+        member, manifest = "Game/Assets/Ext/D.cs", "Game/Assets/Core/Core.asmdef"
+        gate = "max-assembly-lines"
+        p = self.project(units=["upkeep-tasks", "unity-limits"], local={
+            "requires": {"upkeep-tasks": ">=1", "unity-limits": ">=2", "script-gates": ">=2"},
+            "configure": {"unity-limits": {"max_lines": 15},
+                          "script-gates": {"validators": {gate: {"paths": ["Game/Assets/Ext"]}}}}},
+            files={manifest: '{"name": "Game.Core"}', manifest + ".meta": "fileFormatVersion: 2\nguid: abc123\n",
+                   "Game/Assets/Core/A.cs": "x\n" * 8, member: "x\n" * 8,
+                   "Game/Assets/Ext/Ext.asmref": '{"reference": "GUID:abc123"}'})
+        api = p.api("upkeep-tasks")
+        unit = module("upkeep-tasks.upkeep")
+        pick = {"entries": [{"path": member, "ranges": None}], "validators": [gate]}
+        with patch.object(unit.flow, "API", api.of("matt-flow")), patch.object(unit.flow, "tasks"):
+            initial = unit.checks.run(api, p.root, pick)
+            self.assertEqual(10, initial["exit"], initial)
+            violation, = initial["violations"]
+            self.assertEqual((manifest, [member]), (violation["path"], violation["inputs"]))
+            self.assertEqual("not checked", unit.checks.outcomes(pick, initial, None, [])[0]["outcome"])
+            source = {"selection": pick, "commit": p.git("rev-parse", "HEAD"), "scan": initial}
+            p.git("switch", "-qc", "task/2")
+            p.write(member, "x\n" * 7)
+            p.git("commit", "-qam", "shorten member")
+            work = {"id": 2, "sections": [], "fields": {"slot": str(p.root)}}
+            self.assertEqual("", unit.verify(api, work, source))
+            proof = work["fields"]["verified"]
+            self.assertEqual("fixed", unit.checks.outcomes(pick, initial, proof, [])[0]["outcome"])
+
+
 class Evidence(TestCase):
     tags = ("cpu-low", "disk-low")
 
@@ -37,6 +69,65 @@ class Evidence(TestCase):
         self.assertEqual([finding("b", "A"), finding("a")], doc["violations"])
         self.assertEqual(10, doc["exit"])
         self.assertEqual({"a": ["File.txt"], "b": ["File.txt"]}, doc["coverage"])
+
+    def test_reopening_at_the_same_commit_keeps_findings_from_the_blocked_scan(self):
+        p = self.p
+        head = p.git("rev-parse", "HEAD")
+        previous = report(["a", "b"], [finding("a")], ["b"])
+        fields = {"commit": head, "scan": previous, "slot": str(p.root), "selection": self.pick, "token": "abc"}
+        task = {"id": 1, "fields": fields}
+        p.git("switch", "-qc", self.unit.scan_branch(task))
+        with patch.object(self.flow, "tasks", return_value=task), patch.object(self.flow, "dev_branch", return_value="main"), \
+                patch.object(self.unit, "release"), patch.object(self.unit, "make_plan") as plan, \
+                patch.object(self.checks, "attempt", return_value=report(["a", "b"], [])):
+            self.unit.scan(self.api, 1)
+        plan.assert_called_once()
+        self.assertEqual([finding("a")], plan.call_args.args[1]["violations"])
+
+    def test_duplicate_handler_names_are_incomplete_even_with_coverage(self):
+        replies = [dict(report(["a"], []), handlers={"a": ["one:kind", "two:kind"]}) for _ in range(2)]
+        with patch.object(self.checks, "attempt", side_effect=replies):
+            doc = self.checks.run(self.api, self.p.root, {**self.pick, "validators": ["a"]})
+        self.assertEqual(11, doc["exit"])
+        self.assertIn("ambiguous validator", self.checks.reason(doc))
+
+    def test_an_additional_finding_outside_the_range_requires_the_whole_file_after_revert(self):
+        original = "example\n" * 20
+        self.p.write("File.txt", original)
+        self.p.git("commit", "-qam", "prepare a longer file")
+        self.pick["entries"][0]["ranges"] = [[1, 1]]
+        source = {"selection": self.pick, "commit": self.p.git("rev-parse", "HEAD"),
+                  "scan": report(["a", "b"], [finding("a")])}
+        self.p.git("switch", "-qc", "task/2")
+        self.p.write("File.txt", original + "edit\n")
+        self.p.write("other.txt", "repair")
+        self.p.git("add", "other.txt")
+        self.p.git("commit", "-qam", "repair both files")
+        extra = dict(finding("b"), line=20)
+        work = {"id": 2, "sections": [], "fields": {"slot": str(self.p.root)}}
+        with patch.object(self.flow, "tasks"), patch.object(
+                self.checks, "attempt", return_value=report(["a", "b"], [extra])) as attempt:
+            self.assertIn("2. ", self.unit.verify(self.api, work, source))
+            self.p.write("File.txt", original)
+            self.p.git("commit", "-qam", "keep only the other repair")
+            self.assertIn("2. ", self.unit.verify(self.api, work, source))
+        self.assertEqual(["File.txt"], attempt.call_args.args[2])
+
+    def test_a_reused_line_needs_a_new_explanation(self):
+        source = {"selection": self.pick, "commit": self.p.git("rev-parse", "HEAD"),
+                  "scan": report(["a", "b"], [finding("a")])}
+        self.p.git("switch", "-qc", "task/2")
+        self.p.write("File.txt", "real call\n")
+        self.p.git("commit", "-qam", "replace example")
+        work = {"id": 2, "sections": [{"name": "result", "text": "false 1: comment"}],
+                "fields": {"slot": str(self.p.root)}}
+        current = dict(finding("a"), why="real call")
+        with patch.object(self.flow, "tasks"), patch.object(
+                self.checks, "attempt", return_value=report(["a", "b"], [current])):
+            message = self.unit.verify(self.api, work, source)
+        self.assertIn("2. ", message)
+        self.assertIn("real call", message)
+        self.assertNotIn("verified", work["fields"])
 
     def test_a_validator_edit_cannot_make_its_retry_clean(self):
         seen = []

@@ -72,6 +72,10 @@ def run(api, cwd: Path, selection, base=None, aliases=None):
     first = None
     for index in range(2):
         doc = attempt(api, cwd, paths, validators, base)
+        for name, handlers in doc.get("handlers", {}).items():
+            if len(handlers) > 1:
+                doc["unchecked"].append({"validator": name, "why": "ambiguous validator: " + ", ".join(handlers)})
+                doc.update(exit=gates.INCOMPLETE, result="incomplete")
         moved = flow.branch_of(cwd) != branch or flow.git("rev-parse", "HEAD", cwd=cwd) != head
         if moved or flow.dirty(cwd):
             # Only the disposable scan checkout can be restored. Never reset a repair agent's branch.
@@ -93,15 +97,55 @@ def run(api, cwd: Path, selection, base=None, aliases=None):
         if missing and missing <= set(validators):
             validators = sorted(missing)
     if first:
-        doc["violations"] = gates.merged(first["violations"] + doc["violations"])
+        retain(doc, first)
         doc["validators"] = sorted(set(first["validators"]) | set(doc["validators"]))
         doc["coverage"] = {**{k: v for k, v in first["coverage"].items() if k not in validators},
                            **doc["coverage"]}
-        if doc["violations"] and not doc["unchecked"]:
-            doc.update(exit=gates.VIOLATIONS, result="violations")
     doc["reports"] = [run["report"] for run in (first, doc) if run and "report" in run]
     doc["aliases"] = aliases
     return doc
+
+
+def retain(doc, previous):
+    """Keep all findings from earlier attempts on the same input."""
+    doc["violations"] = gates.merged(previous["violations"] + doc["violations"])
+    if doc["violations"] and not doc["unchecked"]:
+        doc.update(exit=gates.VIOLATIONS, result="violations")
+
+
+def inputs(v):
+    return v.get("inputs", [v["path"]])
+
+
+def recheck_selection(selection, aliases, findings, additional, cwd):
+    """A later finding can lie outside an original range even after its file leaves the diff."""
+    whole = {p for v in additional for p in inputs(v)}
+    entries = []
+    for entry in selection["entries"]:
+        path = aliases.get(entry["path"], entry["path"])
+        entries.append({**entry, "ranges": None} if path in whole else entry)
+    requested = {aliases.get(e["path"], e["path"]) for e in entries}
+    extra = {p for v in findings for p in inputs(v) if p not in requested and (cwd / p).is_file()}
+    return {**selection, "entries": entries + [{"path": p} for p in sorted(extra)]}
+
+
+def same_subject(cwd, old, current, previous_tree, tree):
+    """A location can be reused after editing. Never transfer an exception to different code."""
+    if old["grade"] != current["grade"]:
+        return False
+    if tree == previous_tree:
+        return True
+    line = current.get("line")
+    if not line:
+        return old["why"] == current["why"]
+    path = current["path"]
+    before = subprocess.run(["git", "cat-file", "blob", f"{previous_tree}:{path}"], cwd=cwd,
+                            capture_output=True)
+    if before.returncode or not (cwd / path).is_file():
+        return False
+    a = before.stdout.splitlines()
+    b = (cwd / path).read_bytes().splitlines()
+    return line <= min(len(a), len(b)) and a[line - 1] == b[line - 1]
 
 
 def reason(doc):
@@ -119,7 +163,7 @@ def exceptions(task, findings):
     for line in flow.section(task, "result").splitlines():
         m = re.fullmatch(r"false (\d+):\s*(\S.*)", line.strip())
         if m and 1 <= int(m[1]) <= len(findings):
-            reasons[identity(findings[int(m[1]) - 1])] = m[2]
+            reasons[int(m[1])] = m[2]
     return reasons
 
 
@@ -143,11 +187,11 @@ def outcomes(selection, initial, proof, unchecked):
             if missed:
                 row["why"] = [u["why"] for u in missed]
                 continue
-            found = [v for v in initial["violations"] if (v["path"], v["validator"]) == (path, name)]
-            false = [v for v in proof["false"] if (v["path"], v["validator"]) == (path, name)] if proof else []
+            found = [v for v in initial["violations"] if v["validator"] == name and path in inputs(v)]
+            false = [v for v in proof["false"] if v["validator"] == name and path in inputs(v)] if proof else []
             if false:
                 row["false"] = false
-            fixed = [v for v in proof.get("fixed", []) if (v["path"], v["validator"]) == (path, name)] if proof else []
+            fixed = [v for v in proof.get("fixed", []) if v["validator"] == name and path in inputs(v)] if proof else []
             if fixed:
                 row["fixed"] = fixed
                 row["outcome"] = "fixed"

@@ -184,8 +184,12 @@ def scan(api, tid):
                 flow.tasks("move", str(tid), "open", "--reason", "dev moved before validation")
                 return
             doc = checks.run(api, cwd, fields["selection"])
-            flow.set_field(task, "commit", head)
+            previous = fields.get("scan")
+            if previous and previous.get("commit", fields.get("commit")) == head:
+                checks.retain(doc, previous)
+            doc["commit"] = head
             flow.set_field_file(task, "scan", doc)
+            flow.set_field(task, "commit", head)
             if doc["exit"] == gates.INCOMPLETE:
                 raise flow.FlowError("Incomplete validation: " + checks.reason(doc))
             if doc["violations"]:
@@ -227,15 +231,14 @@ def verify(api, work, source):
         seen.setdefault(str(n), [original if n <= len(initial) else tree])
     selection = source["selection"]
     aliases = source["scan"].get("aliases") or {}
-    requested = {aliases.get(e["path"], e["path"]) for e in selection["entries"]}
-    extra = {v["path"] for v in findings if v["path"] not in requested and (cwd / v["path"]).is_file()}
-    if extra:
-        selection = {**selection, "entries": selection["entries"] + [{"path": p} for p in sorted(extra)]}
+    selection = checks.recheck_selection(selection, aliases, findings, findings[len(initial):], cwd)
     doc = checks.run(api, cwd, selection, source["commit"], aliases or None)
     numbers = {checks.identity(v): n for n, v in enumerate(findings, 1)}
     for v in doc["violations"]:
         key = checks.identity(v)
-        if key not in numbers:
+        number = numbers.get(key)
+        if number is None or (number in reasons and not checks.same_subject(
+                cwd, findings[number - 1], v, seen[str(number)][0], tree)):
             findings.append(v)
             numbers[key] = len(findings)
         trees = seen.setdefault(str(numbers[key]), [])
@@ -251,13 +254,15 @@ def verify(api, work, source):
         return why
     left, missed, fixed, false = [], [], [], []
     for n, v in enumerate(findings, 1):
-        key = checks.identity(v)
-        if key in reasons:
-            false.append({**v, "number": n, "reason": reasons[key]})
+        if n in reasons:
+            false.append({**v, "number": n, "reason": reasons[n]})
             continue
-        path, validator = v["path"], v["validator"]
-        if (cwd / path).is_file() and path not in doc["coverage"].get(validator, []):
-            missed.append({"path": path, "validator": validator, "why": f"finding {n} was not rechecked"})
+        validator = v["validator"]
+        uncovered = [p for p in checks.inputs(v) if (cwd / p).is_file()
+                     and p not in doc["coverage"].get(validator, [])]
+        if uncovered:
+            missed.extend({"path": p, "validator": validator, "why": f"finding {n} was not rechecked"}
+                          for p in uncovered)
         elif tree in seen[str(n)]:
             left.append(f"{n}. {json.dumps(v, ensure_ascii=False)}")
         else:

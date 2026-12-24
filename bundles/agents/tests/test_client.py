@@ -1276,6 +1276,39 @@ def start(inst, model, call):
         with machine.store.lock():
             self.assertEqual(machine.read()["limits"]["one"], replacement)
 
+    def test_a_slow_custom_check_given_up_on_is_stopped_with_its_children(self):
+        # A custom check runs in an isolated child: health under a caller's deadline, limits with no broker.
+        for stage, limit in (("health", {"timeout": 30}), ("limits", {})):
+            with self.subTest(stage=stage):
+                marker = self.p.tmp / (stage + ".hung")
+                adapter = self.p.write(stage + ".py", CUSTOM + f"""
+import os, subprocess, sys
+checked = {stage}
+
+def {stage}(inst):
+    marker = Path({str(marker)!r})
+    if inst["name"] == "one":
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        marker.with_suffix(".tmp").write_text(json.dumps([os.getpid(), child.pid]))
+        marker.with_suffix(".tmp").replace(marker)
+        time.sleep(60)
+    end = time.monotonic() + 20
+    while not marker.exists() and time.monotonic() < end:
+        time.sleep(.025)
+    return checked(inst)
+""")
+                api = self.configure({name: dict(self.instance(name), adapter=str(adapter), priority=rank)
+                                      for rank, name in enumerate(("one", "two"))})
+                with mock.patch.object(client.polling, "PATIENCE_SECONDS", .1):
+                    result = client.call(dict(self.config, **limit), api=api)
+                self.assertEqual((result["outcome"], result["instance"]), ("done", "two"), result)
+                pids = json.loads(marker.read_text())
+                end = time.monotonic() + 5
+                while any(map(client.process.birth, pids)) and time.monotonic() < end:
+                    time.sleep(.025)
+                self.assertEqual([bool(client.process.birth(pid)) for pid in pids], [False, False])
+
     def test_timeout_stops_a_custom_agents_child_in_a_shared_process_group(self):
         worker = self.p.write("worker.py", """import subprocess, sys, time
 from pathlib import Path
@@ -3967,7 +4000,7 @@ from pathlib import Path
 
 kind, *args = sys.argv[1:]
 home = Path(os.environ[{"codex": "CODEX_HOME", "opencode": "XDG_DATA_HOME", "claude": "CLAUDE_CONFIG_DIR"}[kind]])
-assert home == Path(__file__).parent.parent / ("account-" + kind)
+assert home == (Path(__file__).parent.parent / ("account-" + kind)).resolve()  # the registry resolves homes
 if os.environ.get("CHECK_ACCOUNT"):
     for key in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
         assert key not in os.environ

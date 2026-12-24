@@ -230,7 +230,7 @@ class Gh:
         self.repo = github_repo(root)
 
     def __call__(self, *args: str) -> subprocess.CompletedProcess:
-        if self.repo and args[:1] == ["release"] and len(args) >= 3:
+        if self.repo and args[:1] == ("release",) and len(args) >= 3:
             args = (*args[:3], "--repo", self.repo, *args[3:])
         env = {k: v for k, v in os.environ.items() if k not in ("GH_REPO", "GITHUB_REPOSITORY")}
         return subprocess.run([*gh_command(), *args], cwd=self.root, capture_output=True, text=True,

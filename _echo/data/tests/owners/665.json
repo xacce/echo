@@ -1,0 +1,10 @@
+{
+ "task": 665,
+ "chain": "chain/repair-658",
+ "areas": [],
+ "tests": [
+  "echo:core/test_testing.TestingTests.test_discovery_failures_are_marked_incomplete_but_ordinary_skips_are_complete",
+  "echo:core/test_testing.TestingTests.test_list_names_each_test_by_its_unit_with_its_group",
+  "echo:core/test_testing.TestingTests.test_the_command_runs_the_same_tests_and_fails_on_one"
+ ]
+}

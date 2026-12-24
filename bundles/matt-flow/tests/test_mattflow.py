@@ -1859,6 +1859,22 @@ class ArcStepTests(TestCase):
             return {"id": 30 if a[1] == "8" else 31}
         return None
 
+    def test_background_comparison_keeps_the_tests_priority(self):
+        self.shown[8]["fields"]["priority"] = -5
+        self.flow.to_arc(self.shown[8], self.shown[7], Path("slot7"),
+                         self.flow.Arc(["fake:b1"], "out", "origin/chain/x", {}, {"fake:b1": "failed"}))
+        self.assertIn("priority=-5", next(c for c in self.calls if c[0] == "spawn"))
+
+    def test_wrapped_work_can_pick_tests_and_sync_its_branch(self):
+        work = self.shown[7]
+        work.update(type="upkeep-fix", status="work")
+        work["fields"]["matt_flow_role"] = "work"
+        self.flow.pick("7", ["fake:b1"])
+        self.assertIn(("field", "7", "tests_pick", '["fake:b1"]'), self.calls)
+        self.flow.worktree_of = lambda branch: Path("slot7")
+        self.flow.dirty = lambda cwd: []
+        self.assertEqual(([{"task": 7, "branch": "task/7", "folder": "slot7"}], []), self.flow.in_progress([work]))
+
     def test_the_tests_task_hands_the_failures_to_an_arc_task_in_its_place(self):
         self.flow.to_arc(self.shown[8], self.shown[7], Path("slot7"),
                          self.flow.Arc(["fake:b1"], "out", "origin/chain/x", {}, {"fake:b1": "failed"}))

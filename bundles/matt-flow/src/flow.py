@@ -1010,11 +1010,16 @@ def record_owners(task: dict, cwd: Path) -> None:
         settled(task, "owners")
 
 
+def is_work(task: dict) -> bool:
+    """A generator may wrap the work steps while retaining the work branch and test selection."""
+    return task["type"] == "work" or task.get("fields", {}).get("matt_flow_role") == "work"
+
+
 def work_of(task: dict) -> dict | None:
     """The work task a tests or owner-check task belongs to: its field `work` (older chains: its dependency)."""
     if task["fields"].get("work"):
         return tasks("show", str(task["fields"]["work"]))
-    return next((w for w in (tasks("show", str(d)) for d in task["deps"]) if w["type"] == "work"), None)
+    return next((w for w in (tasks("show", str(d)) for d in task["deps"]) if is_work(w)), None)
 
 
 # --- type: tests (the session, `matt-flow session`, runs them as the agent, no model) ---
@@ -1753,6 +1758,8 @@ def to_arc(task: dict, work: dict, cwd: Path, arc: Arc) -> None:
     if bounds:
         data["bounds"] = bounds
     explicit = ["--field", "explicit=true"] if (arc_unit() or {}).get("explicit") else []
+    if task["fields"].get("priority"):
+        explicit += ["--field", f"priority={task['fields']['priority']}"]
     made = tasks("spawn", str(task["id"]), f"ARC: other tests of #{work['id']}", "--type", arc_type(), *labels,
                  "--field", f"chain={work['fields']['chain']}", "--field", "tests=" + json.dumps(arc.ids),
                  "--field", f"commit={clean}", "--field", "callback=" + json.dumps(ARC_CALLBACK),
@@ -3980,7 +3987,7 @@ def in_progress(members: list[dict]) -> tuple[list[dict], list[dict]]:
     folder, merged by the sync; and those it skips with why (uncommitted changes, or no folder holds them)."""
     merge, skip = [], []
     for t in members:
-        if t["type"] != "work" or t["status"] == "dropped" or t["fields"].get("merged"):
+        if not is_work(t) or t["status"] == "dropped" or t["fields"].get("merged"):
             continue
         branch = f"task/{t['id']}"
         path = worktree_of(branch)
@@ -4272,7 +4279,7 @@ STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
 def pick(tid: str, ids: list[str]) -> None:
     """The tests the work task's agent chose: checked against `tests list`, kept in its field tests_pick."""
     task = tasks("show", tid)
-    if task["type"] != "work":
+    if not is_work(task):
         raise FlowError(f"#{tid} is not a work task")
     r = tests_cli("list", *(a for i in ids for a in ("--id", i)), check=False)
     if r.returncode != 0:

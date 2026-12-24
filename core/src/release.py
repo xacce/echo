@@ -345,7 +345,7 @@ def _publish(rt, wanted: str | None, commit: str | None, agreed: bool, confirm=o
         tree, found, prev_tag, found_notes, changed = releasable(root, commit, tmp, below=tag)
         state = gh.published(tag)
         existing = state is not None
-        draft, assets = state if state is not None else (False, {})
+        draft, published_assets = state if state is not None else (False, {})
         members = [found[n] for n in sets.closure(found, list(found))]
         sets.check(members)
         for u in members:
@@ -354,9 +354,9 @@ def _publish(rt, wanted: str | None, commit: str | None, agreed: bool, confirm=o
         manifest = assets(version, commit, members, tmp / "head" / "build", out)
         names = {p.name for p in out.iterdir()} | {"manifest.json.sig", "get-echo.py"}
         if existing:
-            complete = {n for n, a in assets.items() if complete_asset(a)}
-            missing = names - set(assets)
-            broken = {n for n in names if n in assets and n not in complete}
+            complete = {n for n, a in published_assets.items() if complete_asset(a)}
+            missing = names - set(published_assets)
+            broken = {n for n in names if n in published_assets and n not in complete}
         else:
             missing, broken = set(names), set()
         upload = missing | broken

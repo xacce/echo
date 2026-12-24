@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import sys
 import subprocess
 import threading
@@ -335,6 +336,21 @@ class SlowProjectTests(TestCase):
         for t in threads:
             t.join(60)
         self.assertEqual(len({a[0]["pid"] for a in answers}), 4, answers)  # each got its own process's answer
+
+    def test_an_asker_gone_before_its_answer_is_no_failure(self):
+        """The page aborts the reads of what it no longer shows: no traceback in Studio's log for each."""
+        replied, reply = threading.Event(), server.Handler.reply
+
+        def answered(handler, *args):
+            reply(handler, *args)
+            replied.set()
+        with mock.patch.object(server.Handler, "reply", answered):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=30) as c:
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+                c.sendall(f"GET /api/tasks?root={quote(str(self.root))} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+                until(self.began, "the read began")
+            (self.root / "go").touch()
+            self.assertTrue(replied.wait(60), "the reply to the asker that left failed")
 
     def kill_later(self, pid: int) -> None:
         self.addCleanup(subprocess.run, ["taskkill", "/F", "/PID", str(pid)] if os.name == "nt"

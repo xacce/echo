@@ -389,8 +389,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except ConnectionError:  # the asker left (the page lets go of reads it no longer shows): nothing failed
+            self.close_connection = True
 
     def guard(self, post: bool, path: str) -> bool:
         """This machine's browser and runners, or another machine's Studio with the token (`access`)."""

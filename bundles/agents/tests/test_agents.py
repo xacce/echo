@@ -278,6 +278,32 @@ class AgentJobTests(Tmp):
             self.assertEqual("# context of" in text, kind == "task")
             self.assertIn("PROMPT", text)
 
+    def test_claude_puts_context_in_the_first_task_prompt_only_when_agent_files_are_disabled(self):
+        ctx = self.ctx_unit("def give(api, payload):\n    return '# context'\n")
+        for disabled in (False, True):
+            local = {"requires": {"agents": ">=1"}}
+            if disabled:
+                local["disable"] = ["agents:agent-files"]
+            p = self.project(units=["agents"], local=local, extra=[ctx])
+            api = p.api("agents")
+            for kind, resume in (("task", None), ("tool", None), ("task", "existing")):
+                call = self.job(job=kind, tools=True, cwd=str(p.root), log=str(p.root / "job.log"))
+                if resume:
+                    call["message"] = "continue"
+                inst = {"home": str(p.home), "_api": api, "_call": call}
+                with self.subTest(disabled=disabled, kind=kind, resume=resume), \
+                        mock.patch.object(tools, "find_exe", return_value="claude"), \
+                        mock.patch.object(adapters.common.process, "spawn") as spawn:
+                    adapters.claude.start(inst, {"model": "claude-test"}, call, resume)
+                    env, text = spawn.call_args.args[3:5]
+                    expected = "continue\n" if resume else "PROMPT\n"
+                    if disabled and kind == "task" and not resume:
+                        self.assertEqual(text, "# context\n\n---\n\n" + expected)
+                        self.assertEqual(env["ECHO_AGENT_INDEX"], "prompt")
+                    else:
+                        self.assertEqual(text, expected)
+                        self.assertNotIn("ECHO_AGENT_INDEX", env)
+
     def test_context_failure_is_reported_without_losing_the_prompt(self):
         api = self.api("def give(api, payload):\n    raise api.EchoError('catalog broke')\n")
         inst = {"_api": api}

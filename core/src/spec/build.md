@@ -106,12 +106,23 @@ pass (`testkit.alone`), so a unit that leans on a tag, point or area of a unit i
 | command | does |
 |---|---|
 | `echo-install get <release>` | download the release's manifest and assets, verify signature and sha256, put the artifacts and the set into the store |
-| `echo-install init --release R \| --commit SHA [--repo URL] [--units a,b]` | new project: `_echo/client/`, `_echo/local/unit.json` requiring the units (default: all of that echo), then `attach` |
+| `echo-install init --release R \| --commit SHA [--repo URL] [--units a,b] [--light]` | new project: `_echo/client/`, `_echo/local/unit.json` requiring the units (default: all of that echo), then `attach`. `--light`: local gets `configure.core.git_hooks: false`, `configure.core.agent_files: false` and, with agents in the set, `disable: ["agents:agent-files"]` (Light mode below) |
 | `echo-install attach` | this clone: install the pin's artifacts (from a release, or built from a published commit), the env, the hook dispatcher, `sync`; changes no tracked file; repeatable |
-| `echo-install use <release> \| commit SHA [--repo URL]` | the units `local` requires, from the new echo: install, migrate data on copies (`data.md`), swap data + pin, `check`; any failure puts data and pin back. Refused while another run in the clone is on a set this migrates from |
+| `echo-install use <release> \| commit SHA [--repo URL]` | the units `local` requires, from the new echo: install, migrate data on copies (`data.md`), swap data + pin, `check`; any failure puts data, pin and `local` back. Refused while another run in the clone is on a set this migrates from |
 | `echo-install import [--release R \| --commit SHA] [--units a,b]` | once, an echo 1 project: its `_echo/` moves to `<git-common-dir>/echo/v1/<time>/`, `init` writes the client and local (a `_echo/local/` the project committed stays: its `requires` say what is installed), then the core command `import` runs `core:import`: each unit takes its own data and settings out of the old `_echo/` (its `configure` goes into local), then echo 1's clone state (`<git-common-dir>/echo-*`) moves to `echo/v1/<time>/git/`; any failure puts the old `_echo/` back; twice is refused. `init`, `import` and `use` stamp every `git` store of the set, so the commit with the pin holds them |
 | `echo-install remove` | take echo out of the project (stores kept unless `--data`) |
 | `echo-install self <release>` | point `bin/echo-install` at a newer core |
+
+Light mode is what the project's local unit says, so it holds for every clone. `configure.core.git_hooks: false`
+(default true): no command of `echo-install` creates, renames or deletes anything in the hooks folder (no dispatcher on
+`init`, `attach`, `use`, `import`; `remove` leaves the folder too), and echo's `git-*` points never run. A dispatcher a
+clone has from before, or from another worktree (the hooks folder is shared), stays; `git-hook` does nothing in this
+project. `disable: ["agents:agent-files"]`: `sync` writes no line in `CLAUDE.md`/`AGENTS.md`, no session hook and no
+skills. `configure.core.agent_files: false` (default true) is the choice behind that `disable`: `init`, `import` and
+`use` add it when agents is in the new set and take it out when agents is not (an id outside the set is refused); the
+plan shows the change. While it is false, `sync` leaves what agents wrote here before (a full echo removed earlier)
+as it is and names it. To get agent files back: drop the setting and the `disable`. The installer that runs is the
+machine's `bin/echo-install`: one older than light mode installs the hooks (`echo-install self <release>`).
 
 The echo repo runs its own tree's installer, no release needed: `python core/src/client.py --from . echo-install <args>` (e.g. `import --commit SHA` before echo 2's first release).
 

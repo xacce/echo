@@ -74,6 +74,15 @@ def classify(inst, log, code):
     return failure
 
 
+def agent_files_disabled(api):
+    """Without the SessionStart hook, the first task prompt must carry the context."""
+    local = next((unit for unit in api.units() if unit.name == "local"), None)
+    if local is None:
+        return False
+    doc = json.loads(local.resource("unit.json").read_text(encoding="utf-8-sig"))
+    return "agents:agent-files" in doc.get("disable", [])
+
+
 def start(inst, model, call, session=None):
     sid = session or str(uuid.uuid4())
     argv = ["claude", "-p", "--model", model["model"], "--output-format", "stream-json", "--verbose"]
@@ -82,7 +91,9 @@ def start(inst, model, call, session=None):
     if model.get("effort"):
         argv += ["--effort", model["effort"]]
     argv += ["--disallowedTools", *DISALLOWED_TOOLS]
-    return launch(inst, call, env(inst), argv, common.prompt(inst, call, session), sid, session)
+    include_context = not session and call.get("job") == "task" and agent_files_disabled(inst["_api"])
+    text = common.prompt(inst, call, session, include_context=include_context)
+    return launch(inst, call, env(inst), argv, text, sid, session)
 
 
 resume = common.resume_with(start)

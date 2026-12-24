@@ -600,6 +600,39 @@ class SyncTests(TestCase):
         self.assertIn("AGENTS.md", status)  # the team's file: its echo block shows
         self.assertNotIn("local.json", status)  # echo's fragment in an untracked file: excluded
 
+    def test_agent_files_off_leaves_only_what_agents_or_an_older_core_wrote(self):
+        """`by` in the registry says whose a record is; a record of an older core has none."""
+        contrib = {"core:sync": [{"id": "own", "run": "own:files"}]}
+        p = self.project(units=[], local={"contrib": contrib, "configure": {"core": {"agent_files": False}}})
+        code = "def files(api, payload):\n    return {'files': [{'path': n, 'text': 'x'} for n in %r]}\n"
+        p.write("_echo/local/src/own.py", code % (["a.txt", "b.txt", "c.txt"],))
+        self.assertEqual(p.run("sync").returncode, 0)
+        reg = p.root / ".git" / "echo" / "sync.json"
+        doc = json.loads(reg.read_text(encoding="utf-8"))
+        self.assertEqual(doc["a.txt"]["by"], "local:own")
+        doc["a.txt"]["by"] = "agents:agent-files"
+        del doc["b.txt"]["by"]
+        reg.write_text(json.dumps(doc), encoding="utf-8")
+        p.write("_echo/local/src/own.py", code % ([],))
+        r = p.run("sync")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("left as they are: a.txt, b.txt", r.stdout)
+        self.assertEqual([(p.root / n).exists() for n in ("a.txt", "b.txt", "c.txt")], [True, True, False])
+        self.assertEqual(sorted(json.loads(reg.read_text(encoding="utf-8"))), ["a.txt", "b.txt"])
+
+
+class GitHookTests(TestCase):
+    def test_git_hook_runs_nothing_in_a_project_that_turned_git_hooks_off(self):
+        """The hooks folder is the clone's: the dispatcher another worktree installed calls this project's client."""
+        for configure, code in (({}, 1), ({"core": {"git_hooks": False}}, 0)):
+            with self.subTest(configure=configure):
+                p = self.project(units=[], local={
+                    "contrib": {"core:git-pre-commit": [{"id": "no", "run": "no:veto"}]}, "configure": configure})
+                p.write("_echo/local/src/no.py", "def veto(api, payload):\n    raise api.Refuse('not today')\n")
+                r = p.run("git-hook", "pre-commit")
+                self.assertEqual((r.returncode != 0, "not today" in r.stdout + r.stderr), (bool(code), bool(code)),
+                                 r.stdout + r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

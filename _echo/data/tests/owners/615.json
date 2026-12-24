@@ -4,6 +4,7 @@
  "areas": [],
  "tests": [
   "echo:agents/test_client.Broker.test_a_slow_poll_does_not_hold_back_a_ready_instance_and_publishes_later",
+  "echo:agents/test_client.Calls.test_a_slow_custom_check_given_up_on_is_stopped_with_its_children",
   "echo:agents/test_client.FakeCLI.test_opencode_go_runs_on_the_opencode_connection_beside_another_provider",
   "echo:agents/test_client.SlowCLI.test_a_check_which_answers_after_more_than_the_old_ten_seconds_is_healthy",
   "echo:agents/test_client.SlowCLI.test_a_hung_cli_is_refused_and_its_whole_tree_stopped",

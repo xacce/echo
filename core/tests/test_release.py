@@ -347,7 +347,22 @@ class RepoPublishTests(TestCase):
     def release_actions(self):
         return [e["args"] for e in self.gh_entries() if e["args"][:1] == ["release"]]
 
+    def add_env_probe(self):
+        """A local versions:published handler that runs after repo:publish in the same process and records whether
+        ECHO_OWNER or the publication consent stayed in its environment."""
+        self.p.write("_echo/local/src/probe.py",
+                     "import json, os\n\n"
+                     "def record(api, payload):\n"
+                     "    keys = ('ECHO_OWNER', 'ECHO_RELEASE_CONSENT')\n"
+                     "    (api.project.root / 'probe.json').write_text(json.dumps({k: os.environ.get(k) for k in keys}),\n"
+                     "                                               encoding='utf-8')\n")
+        doc = self.p.local_doc()
+        doc["contrib"]["versions:published"].append({"id": "zprobe", "run": "probe:record"})
+        self.p.write("_echo/local/unit.json", json.dumps(doc, indent=1))
+        self.commit("probe")
+
     def test_versions_make_publishes_the_version_with_every_asset(self):
+        self.add_env_probe()
         with environ({"ECHO_OWNER": None}):
             r = self.p.run("versions", "make", "--bump", "minor", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -367,7 +382,9 @@ class RepoPublishTests(TestCase):
         self.assertTrue(any(a[:2] == ["release", "create"] for a in actions), actions)
         gh = [e for e in entries if e["args"][:1] == ["release"]]
         self.assertTrue(all(e["token"] == "token-echo-bot" for e in gh), gh)
-        self.assertTrue(all(e["owner"] is None and e["consent"] is None for e in gh), gh)
+        self.assertTrue(all(e["owner"] is None and e["consent"] is None for e in entries), entries)
+        probe = json.loads((self.p.root / "probe.json").read_text(encoding="utf-8"))
+        self.assertEqual(probe, {"ECHO_OWNER": None, "ECHO_RELEASE_CONSENT": None})
 
     def test_published_already_succeeds_and_missing_assets_are_uploaded(self):
         env = self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog))
@@ -375,6 +392,7 @@ class RepoPublishTests(TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         head = self.p.git("rev-parse", "HEAD")
         before = self.release_actions()
+        self.assertFalse(any(a[:2] == ["release", "upload"] for a in before), before)
         r = self.p.run("versions", "publish", "0.1.0", head, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("published already", r.stdout + r.stderr)
@@ -420,3 +438,22 @@ class RepoPublishTests(TestCase):
         self.assertIn("no release key", r.stderr)
         self.assertNotIn("token-echo-bot", r.stderr)
         self.assertFalse((self.releases / "v0.1.0").exists())
+
+    def test_a_refused_push_fails_the_handler_with_its_cause_and_no_token(self):
+        head = self.p.git("rev-parse", "HEAD")
+        self.p.git("tag", "v0.1.0", head)
+        self.p.git("remote", "set-url", "--push", "origin", str(self.tmp / "missing.git"))
+        r = self.p.run("versions", "publish", "0.1.0", head, env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("versions:published failed", r.stderr)
+        self.assertIn("the push of v0.1.0 failed", r.stderr)
+        self.assertNotIn("token-echo-bot", r.stderr)
+        self.assertFalse((self.releases / "v0.1.0").exists())
+
+    def test_a_caller_core_older_than_the_tree_still_publishes(self):
+        pinned = next((self.p.home / "store" / "core").iterdir()) / "py" / "echo" / "release.py"
+        pinned.chmod(0o666)
+        pinned.write_text("raise RuntimeError('the pinned old core must not run release')\n", encoding="utf-8")
+        r = self.p.run("versions", "make", "--bump", "minor", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((self.releases / "v0.1.0" / "manifest.json").is_file())

@@ -31,11 +31,8 @@ def run(api, paths=None, *, lists=(), everything: bool = False, changed_from: st
     Returns the content of report.json: `exit` (CLEAN, VIOLATIONS, INCOMPLETE), `result` (its word), `only`,
     `entries`, `validators` (the gates that ran), `violations`, `unchecked` (`{"by", "validator", "path", "why"}`), and
     beside it `report` and `json`, where the two files are. Nothing asked for and no gate installed are an EchoError;
-    an empty selection (`paths=[]`, nothing changed) is clean and calls no gate."""
+    an empty selection asks kinds for names only."""
     api = api.of("gates")
-    kinds = api.point("gates:kinds").handlers()
-    if not kinds:
-        raise EchoError("no gate is installed: no unit contributes to gates:kinds (`explain gates:kinds`)")
     if paths is None and not lists and not everything and changed_from is None:
         raise EchoError("nothing to check was given: name files or folders, a list, everything or a base commit")
     if only is not None:
@@ -49,16 +46,23 @@ def run(api, paths=None, *, lists=(), everything: bool = False, changed_from: st
     except OSError as e:
         raise EchoError(f"the report's folder cannot be made: {e}") from None
 
+    kinds = api.point("gates:kinds").handlers()
+    if not kinds:
+        raise EchoError("no gate is installed: no unit contributes to gates:kinds (`explain gates:kinds`)")
     asked, files, missed = entries.select(root, cwd, paths or (), lists, everything, changed_from)
     unchecked = [_unchecked(BASE, m) for m in missed]
-    validators, found = set(), []
-    if asked:
-        validators, found, failed = _run_kinds(kinds, asked, files, only, folder)
-        if not validators and not failed and only is None:
-            raise EchoError(f"no gate is installed: {', '.join(cid for cid, _ in kinds)} hold none")
-        unchecked += failed
-        unchecked += [_unchecked(BASE, {"validator": name, "why": "no gate with this name answered"})
-                      for name in only or () if name not in validators]
+    validators, found, failed = _run_kinds(kinds, asked, files, only if asked else None, folder)
+    installed = validators
+    if asked and only and not validators and not failed:
+        # A filter matching nothing can hide an installation with no validators at all.
+        installed, _, failed = _run_kinds(kinds, [], files, None, folder)
+    if not installed and not failed:
+        raise EchoError(f"no gate is installed: {', '.join(cid for cid, _ in kinds)} hold none")
+    unchecked += failed
+    unchecked += [_unchecked(BASE, {"validator": name, "why": "no gate with this name answered"})
+                  for name in only or () if name not in installed]
+    if not asked:
+        validators = set()
     violations = _merged(found)
     code = INCOMPLETE if unchecked else VIOLATIONS if violations else CLEAN
     doc = {"format": 1, "result": RESULTS[code], "exit": code, "only": only, "entries": asked,
@@ -98,13 +102,41 @@ def _run_kinds(kinds, asked: list[dict], files: list[str], only: list[str] | Non
                    "out": str(folder / cid.replace(":", "."))}
         try:
             answer = kind(payload)
+            names, violations, missed = _answer(cid, answer)
+            if not asked and violations:
+                raise EchoError("a request for names returned violations")
         except (Exception, SystemExit) as e:  # a kind that calls sys.exit ends itself, not the run
             unchecked.append(_unchecked(cid, {"why": _failure(e)}))
             continue
-        validators.update(answer["validators"], (v["validator"] for v in answer["violations"]))
-        found += answer["violations"]
-        unchecked += [_unchecked(cid, u) for u in answer["unchecked"]]
+        validators.update(names)
+        found.extend(violations)
+        unchecked.extend(missed)
     return validators, found, unchecked
+
+
+def _answer(cid: str, answer) -> tuple[set[str], list[dict], list[dict]]:
+    """Process handlers return raw JSON. Check the entire answer before accepting any of it."""
+    fields = {"validators", "violations", "unchecked"}
+    if not isinstance(answer, dict) or answer.keys() != fields or not all(isinstance(answer[k], list) for k in fields):
+        raise EchoError("expected an object with validators, violations and unchecked arrays")
+    if any(not isinstance(n, str) or not n for n in answer["validators"]):
+        raise EchoError("expected nonempty validator names")
+    names = set(answer["validators"])
+    required = {"validator", "path", "kind", "grade", "why"}
+    for i, v in enumerate(answer["violations"]):
+        if (not isinstance(v, dict) or v.keys() - required - {"line"}
+                or any(not isinstance(v.get(k), str) or not v[k] for k in required)):
+            raise EchoError(f"invalid violations[{i}]")
+        line = v.get("line")
+        if line is not None and (type(line) is not int or line < 1):
+            raise EchoError(f"invalid violations[{i}].line")
+        names.add(v["validator"])
+    for i, u in enumerate(answer["unchecked"]):
+        if (not isinstance(u, dict) or u.keys() - {"path", "validator", "why"}
+                or not isinstance(u.get("why"), str) or not u["why"]
+                or any(u.get(k) is not None and not isinstance(u[k], str) for k in ("path", "validator"))):
+            raise EchoError(f"invalid unchecked[{i}]")
+    return names, answer["violations"], [_unchecked(cid, u) for u in answer["unchecked"]]
 
 
 def _failure(e: BaseException) -> str:

@@ -155,6 +155,9 @@ class Selection:
 
     def add(self, text: str) -> None:
         """One entry. A name that is a file of the project as it stands is that file, whatever colons it has."""
+        if not text:
+            self.missed.append(miss("empty path (use . for the current folder)", text))
+            return
         found, ranges = self.tree.find(text), None
         if found is None and (m := LINES.fullmatch(text)):
             ranges = [tuple(map(int, r.split("-"))) for r in m["ranges"].split(",")]
@@ -223,11 +226,11 @@ def select(root: Path, cwd: Path, paths=(), lists=(), everything: bool = False,
            changed_from: str | None = None) -> tuple[list[dict], list[str], list[dict]]:
     """(entries, every file of the project, what could not be taken: `{"path", "why"}`). Relative names, of the lists
     too, are from `cwd`."""
-    missed, asked = [], list(paths)
-    for name in lists:
+    missed, asked = [], list(map(os.fsdecode, paths))
+    for name in map(os.fsdecode, lists):
         try:
             asked += _listed(name, cwd)
-        except (OSError, AttributeError) as e:  # AttributeError: this process has no stdin
+        except (OSError, ValueError, AttributeError) as e:  # AttributeError: this process has no stdin
             missed.append(miss(f"the list cannot be read: {e}", name))
     try:
         files = project_files(root)

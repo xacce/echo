@@ -11,7 +11,7 @@
    "schema": {
     "type": "object", "additionalProperties": false, "required": ["entries", "files", "only", "out"],
     "properties": {
-     "entries": {"type": "array", "description": "what to check, by path, never empty",
+     "entries": {"type": "array", "description": "what to check, by path. An empty array asks for all installed validator names only (only is null). Do not run validators or return violations then",
                  "items": {"type": "object", "additionalProperties": false, "required": ["path", "ranges"],
                            "properties": {
                             "path": {"type": "string", "description": "a file of `files`"},

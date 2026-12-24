@@ -74,6 +74,18 @@ class PromptGates(TestCase):
         self.assertEqual([1, 4, 5, 6], [v["line"] for v in doc["violations"]])
         self.assertEqual(2, len(list(self.out.rglob("*.jsonl"))))
 
+    def test_long_file_context_does_not_consume_the_requested_line_budget(self):
+        self.start(files={FILE: "".join(f"line {n}\n" for n in range(1, 5001))}, max_lines=3)
+        doc = self.gates(FILE + ":120-120,4900-4904")
+        # Inspect the stand-ins' actual answers before the report deduplicates overlapping work.
+        answers = []
+        for output in self.out.rglob("*.jsonl"):
+            records = [json.loads(row) for row in output.read_text(encoding="utf-8").splitlines()]
+            answers.append([r["check"] for r in records if r["type"] == "problem"])
+        self.assertCountEqual([["line 120", "line 4900", "line 4901"],
+                               ["line 4902", "line 4903", "line 4904"]], answers)
+        self.assertEqual([120, 4900, 4901, 4902, 4903, 4904], [v["line"] for v in doc["violations"]])
+
     def test_bundle_and_script_share_a_report_even_if_local_passport_is_broken(self):
         bundle = self.temp_root() / "rules"
         (bundle / "llm-gates").mkdir(parents=True)
@@ -137,6 +149,13 @@ def run(api, payload):
         self.assertIn("rejected 3 of 4", doc["unchecked"][0]["why"])
         self.assertEqual(1, len(doc["violations"]))
         self.assertEqual(2, len(list(self.out.rglob("*.jsonl"))))
+
+    def test_exactly_half_rejected_does_not_retry_or_mark_incomplete(self):
+        self.start(retries=1)
+        doc = self.gates(FILE + ":1-3", REVIEW_MODE="reject")
+        self.assertEqual([], doc["unchecked"])
+        self.assertEqual([1, 2, 3], [v["line"] for v in doc["violations"]])
+        self.assertEqual(1, len(list(self.out.rglob("*.jsonl"))))
 
     def test_successful_retry_replaces_bad_output(self):
         self.start(retries=1)

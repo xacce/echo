@@ -3960,6 +3960,8 @@ def check_session(initial_flag, resume_flag):
 
 
 def emit(**event):
+    if "type" in event and (pidfile := os.environ.pop("FAKE_CLI_PIDFILE", None)):
+        Path(pidfile).write_text(str(os.getpid()))
     print(json.dumps(event), flush=True)
 
 
@@ -4297,9 +4299,15 @@ class FakeCLI(TestCase):
             for kind in ("claude", "codex", "opencode"):
                 with self.subTest(kind=kind):
                     api = self.account(kind)
+                    pidfile = self.p.root / (kind + ".pid")
+                    env = {"FAKE_CLI_LINGER": "30", "FAKE_CLI_PIDFILE": str(pidfile)}
                     started = time.monotonic()
-                    result = client.call(dict(self.job, env={"FAKE_CLI_LINGER": "30"}), api=api)
+                    result = client.call(dict(self.job, env=env), api=api)
                     self.assertLess(time.monotonic() - started, 8)
+                    pid = int(pidfile.read_text())
+                    while client.process.birth(pid) is not None and time.monotonic() - started < 8:
+                        time.sleep(.025)
+                    self.assertIsNone(client.process.birth(pid))
                     self.assertEqual((result["outcome"], result["code"]), ("done", 0), result)
                     self.assertEqual(self.answer(result), "private prompt")
                     events = client.Machine(api).journal(None, None, 1)

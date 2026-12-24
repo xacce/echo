@@ -39,12 +39,15 @@ def windows_supervisor():
 
 
 def spawn(argv, cwd, out, env, stdin, started=None, *, contained=False, stderr=subprocess.STDOUT):
-    if started and not contained and os.name == "nt":
+    supervised = os.name == "nt" and not contained and bool(started)
+    if supervised:
         argv = [*windows_supervisor(), *argv]
     proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=stderr,
                             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
                             encoding="utf-8", errors="replace", start_new_session=not contained and os.name != "nt")
-    if not contained and os.name != "nt":
+    if supervised:
+        proc.echo_windows_job = True
+    elif not contained and os.name != "nt":
         proc.echo_group = proc.pid
     if started:
         try:
@@ -173,7 +176,11 @@ def stop_descendants(pid):
 def stop(proc):
     pgid = group(proc)
     if proc.poll() is None:
-        if os.name == "nt":
+        if os.name == "nt" and getattr(proc, "echo_windows_job", False):
+            # The supervisor owns the only kill-on-close job handle. Its exit
+            # also stops descendants, even if the CLI has already exited.
+            proc.kill()
+        elif os.name == "nt":
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
         elif pgid:
             try:

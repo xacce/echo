@@ -1,0 +1,4 @@
+bump: minor
+`rust-limits` is also a validator of `script-gates`: `gates run` reports what `echo check` does, as `max-crate-lines`, with the guidance. A crate is reported at its Cargo.toml when a named file is its own.
+It reads the unit's own settings, so there is one limit. `gates run` judges the worktree, a new file git does not ignore too. `configure.script-gates.validators.max-crate-lines` (`enabled`, `paths`, `exclude`) and `disable` of `rust-limits:script-validators/max-crate-lines.json` or `.py` turn it off or narrow what it is given; `disable` and `override` of the checks are about the checks only.
+New: the command `rust-limits gate` (the validator runs it). `rust-limits` now requires `script-gates`, which with `gates` arrives by itself on upgrade and adds nothing to the commit hook or `echo check`.

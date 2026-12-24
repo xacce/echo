@@ -1,8 +1,9 @@
 {
  "name": "unity-limits",
  "description": "File limits plus: a Unity assembly has at most max_lines lines of C#.",
- "api": 1,
- "requires": {"file-limits": ">=1"},
+ "api": 2,
+ "requires": {"file-limits": ">=2", "script-gates": ">=1"},
+ "commands": {"gate": "gate:run"},
  "settings": {"schema": {"type": "object", "additionalProperties": false,
                          "properties": {"max_lines": {"type": "integer", "minimum": 1, "default": 10000}}}},
  "contrib": {

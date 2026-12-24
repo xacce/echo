@@ -1,0 +1,13 @@
+{
+ "kinds": [
+  "assembly-lines"
+ ],
+ "grades": [
+  "B"
+ ],
+ "description": "A Unity assembly has at most max_lines lines of C# (the unit's setting).",
+ "extensions": [
+  ".cs",
+  ".asmdef"
+ ]
+}

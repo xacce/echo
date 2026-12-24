@@ -2,16 +2,26 @@
 
 A check runs on one of two views. `staged`: the index, as the commit will hold it (a partly staged file counts as
 staged), checking only what the staged change touches. `everything`: every tracked file as it is in the worktree.
+
+The script validators of the limits (`gates run`) count the same way, over the worktree files the gate is given: the
+command behind each reads the gate's input and prints violations (`gate_input`, `violation`, `gate_groups`).
 """
+import json
 import subprocess
+import sys
+from contextvars import ContextVar
 from pathlib import Path
+
+# (view, groups found over the limit) while a gate measures: check_groups then reports instead of refusing.
+_measuring: ContextVar[tuple | None] = ContextVar("echo_file_limits_measuring", default=None)
 
 
 class View:
-    def __init__(self, root: Path, staged: bool):
+    def __init__(self, root: Path, staged: bool, files: list[str] | None = None):
+        """`files`: the files to look at in place of the tracked ones."""
         self.root, self.staged = root, staged
         self._cat = None
-        self.files = self._git_z("ls-files")
+        self.files = self._git_z("ls-files") if files is None else files
         self.changed = set(self._git_z("diff", "--cached", "--name-only", "--diff-filter=ACMR")) if staged else None
 
     def _git_z(self, *args: str) -> list[str]:
@@ -55,9 +65,11 @@ class View:
 def check_groups(api, staged: bool, group_of, suffix: str, describe, limit: int, guidance: str) -> None:
     """Sum the lines of files ending in `suffix` per group (`group_of(view, f)` -> a key or None) and refuse when a
     group the view touches is over `limit`. `describe(key, total)` gives the line of a group."""
-    view = View(api.project.root, staged)
+    measuring = _measuring.get()
+    view = measuring[0] if measuring else View(api.project.root, staged)
     try:
         totals: dict = {}
+        members: dict = {}
         touched = set()
         for f in view.files:
             if not f.endswith(suffix):
@@ -66,16 +78,51 @@ def check_groups(api, staged: bool, group_of, suffix: str, describe, limit: int,
             if key is None:
                 continue
             totals[key] = totals.get(key, 0) + view.lines(f)
+            members.setdefault(key, []).append(f)
             if view.touched(f):
                 touched.add(key)
     finally:
         view.close()
-    refuse(api, [describe(k, totals[k]) + f", limit {limit}" for k in sorted(touched) if totals[k] > limit], guidance)
+    over = [(k, describe(k, totals[k]) + f", limit {limit}", members[k]) for k in sorted(touched) if totals[k] > limit]
+    if measuring:
+        measuring[1].extend(over)
+        return
+    refuse(api, [fact for _, fact, _ in over], guidance)
 
 
 def refuse(api, errors: list[str], guidance: str) -> None:
     if errors:
         raise api.Refuse("\n".join(errors + ["", guidance]))
+
+
+def gate_input() -> dict:
+    """What `script-gates` gives a validator on stdin."""
+    return json.loads(sys.stdin.buffer.read())
+
+
+def violation(path: str, kind: str, fact: str, guidance: str) -> None:
+    """One violation of a limit, as a script validator prints it: about the whole of `path`, so with no line."""
+    print(json.dumps({"path": path, "kind": kind, "grade": "B", "why": f"{fact}\n\n{guidance}"}))
+
+
+def gate_groups(api, check, kind: str, guidance: str, manifest) -> None:
+    """The validator of a limit on groups of files: what `check` (a handler built on check_groups) counts in the
+    gate's files, reported for each group over the limit that a named entry belongs to (a counted file of it, or its
+    manifest). `manifest(files, key)` gives the file that makes the group, None when the project has none: the
+    violation is then at the group's first file."""
+    given = gate_input()
+    view = View(api.project.root, False, given["all_files"])
+    over: list = []
+    token = _measuring.set((view, over))
+    try:
+        check(api, {})
+    finally:
+        _measuring.reset(token)
+    asked = {e["path"] for e in given["entries"]}
+    for key, fact, members in over:
+        home = manifest(view.files, key)
+        if not asked.isdisjoint([home, *members]):
+            violation(home or min(members), kind, fact, guidance)
 
 
 def echo1_limit(api, payload: dict, script: str) -> dict:

@@ -32,8 +32,12 @@ class Queue:
         self.backlog = []
         self.review = defaultdict(set)
 
-    def add(self, path, content, ages):
+    def add(self, path, oid, content, ages):
         self.files[path] = content
+        excluded = self.excluded.get(path, {})
+        if isinstance(excluded, dict) and excluded.get("scope") == [oid, self.validator.version]:
+            for a, b in excluded["ranges"]:
+                self.busy.update(content[a - 1:b])
         # A scan starts at the then-current dev. Hold both the requested location and
         # the original content, which may have moved elsewhere while the scan waits.
         for a, b in self.reserved.get(path, ()):
@@ -80,6 +84,13 @@ class Queue:
                 if len(used) < stop and 1 <= n + offset <= len(self.files[path]):
                     include(path, n + offset, "context")
         self.backlog.sort()
+        # Under a continuous stream of new code, periodically give the oldest
+        # stale answer one reserved line, even with a one-line budget.
+        if turn % 5 == 4:
+            for date, path, n in self.backlog:
+                if date and self.files[path][n - 1] not in used:
+                    include(path, n, "older validator")
+                    break
         for date, path, n in self.backlog:
             if date or len(used) >= limit:
                 break
@@ -103,13 +114,12 @@ class Queue:
 def pick(validators, paths, read, state, limit):
     queues = [Queue(v, state) for v in validators]
     for path, oid in paths.items():
-        applicable = [q for q in queues if q.validator.covers(path)
-                      and q.excluded.get(path) != [oid, q.validator.version]]
+        applicable = [q for q in queues if q.validator.covers(path)]
         if applicable:
             content = list(keys(state, path, oid, read(oid)))
             ages = expand(state["ages"].get(path), len(content))
             for q in applicable:
-                q.add(path, content, ages)
+                q.add(path, oid, content, ages)
     review = [dict(validator=q.validator.name, path=p, ranges=ranges(ns)) for q in queues for p, ns in q.review.items()]
     active = [q for q in queues if q.changed or q.backlog]
     picks = []

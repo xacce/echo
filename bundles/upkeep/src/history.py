@@ -87,6 +87,8 @@ def keys(state, path, oid, lines):
 def inherit(state, path, old, target, new, length, edits):
     # Keep prior revisions too. An exact revert restores even deleted occurrences.
     snapshots = state.setdefault("origins", {})
+    original = old + ":" + path
+    snapshots.setdefault(original, [[length, original, 0]])
     source = new + ":" + target
     if source in snapshots:
         return
@@ -161,31 +163,35 @@ def update(root, head, state, read):
         edits = list(edits)
         before = {path: ages.pop(path, []) for _, path, *_ in edits}
         for _, path, target, old, new in edits:
+            snapshots = state.setdefault("origins", {})
+            if old and (not new or path != target) and old + ":" + path not in snapshots:
+                snapshots[old + ":" + path] = [[len(read(old)), old + ":" + path, 0]]
             if not new:
                 continue
             if old == new:
                 ages[target] = before[path]
                 if path != target:
-                    snapshots = state.setdefault("origins", {})
-                    snapshots[new + ":" + target] = snapshots.get(old + ":" + path, [
-                        [len(read(old)), old + ":" + path, 0]])
+                    snapshots.setdefault(new + ":" + target, snapshots[old + ":" + path])
                 continue
             after = read(new)
             if not after:
                 continue
             if not old:
+                source = new + ":" + target
+                snapshots.setdefault(source, [[len(after), source, 0]])
                 ages[target] = [[len(after), clock, int(own)]]
                 continue
             original = read(old)
             prior = expand(before[path], len(original))
             current = []
-            diff = SequenceMatcher(None, original, after).get_opcodes()
+            diff = SequenceMatcher(None, original, after, autojunk=False).get_opcodes()
             inherit(state, path, old, target, new, len(original), diff)
             for op, i, j, a, b in diff:
                 if op == "equal":
                     current.extend(prior[i:j])
                 else:
-                    streak = 1 + max((s for _, s in prior[i:j]), default=0) if own else 0
-                    current.extend([(clock, streak)] * (b - a))
+                    for offset in range(b - a):
+                        previous_fixes = prior[i + offset][1] if i + offset < j else 0
+                        current.append((clock, previous_fixes + 1 if own else 0))
             ages[target] = [[len(list(group)), *value] for value, group in groupby(current)]
     state.update(head=head, clock=clock)

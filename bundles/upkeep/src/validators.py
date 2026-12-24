@@ -1,4 +1,5 @@
 """Discover names without running checks. Mirror the two passport formats for preselection."""
+import ast
 import fnmatch
 import hashlib
 import json
@@ -37,6 +38,38 @@ def matches(path, pattern, script):
     return any(fnmatch.fnmatchcase(path, p) for p in (globs(pattern) if script else [pattern]))
 
 
+def local_version(root, handler, digest):
+    """Fingerprint this contribution, its local Python imports and file resources."""
+    doc = json.loads((root / "unit.json").read_text(encoding="utf-8-sig"))
+    contribution = next(c for c in doc["contrib"]["gates:kinds"] if "local:" + c["id"] == handler)
+    digest.update(json.dumps(contribution, sort_keys=True).encode())
+    source = root / "src"
+    module = contribution["run"].partition(":")[0]
+    pending = [source.joinpath(*module.split(".")).with_suffix(".py")]
+    visited = set()
+    resources = set()
+    while pending:
+        path = pending.pop()
+        if path in visited or not path.is_file():
+            continue
+        visited.add(path)
+        data = path.read_bytes()
+        for node in ast.walk(ast.parse(data)):
+            if isinstance(node, ast.ImportFrom) and node.level:
+                base = path.parents[node.level - 1]
+                names = [node.module] if node.module else [alias.name for alias in node.names]
+                pending.extend(base.joinpath(*name.split(".")).with_suffix(".py") for name in names)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                resources.add(node.value)
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path not in visited and rel not in resources and path.name not in resources:
+            continue
+        if path.is_file() and rel != "unit.json" and not path.is_symlink():
+            digest.update(rel.encode())
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+
+
 class Validator:
     def __init__(self, api, name, handler, configured):
         self.name = name
@@ -47,6 +80,8 @@ class Validator:
         self.settings = configured.get(owner, {}).get("validators", {}).get(name, {}) if self.script or self.prompt else {}
         digest = hashlib.sha256(json.dumps([handler, self.settings], sort_keys=True).encode())
         if self.script or self.prompt:
+            if self.settings.get("paths") == []:
+                raise EchoError(f"{name}: paths must not be empty")
             point = api.point(owner + ":validators")
             given = dict(point.files())
             providers = []
@@ -69,6 +104,8 @@ class Validator:
                         self.profile = json.loads(data.decode("utf-8-sig"))
                     except ValueError as exc:
                         raise EchoError(f"{name}: invalid passport: {exc}") from None
+                    if isinstance(self.profile, dict) and self.profile.get("extensions") == []:
+                        raise EchoError(f"{name}: extensions must not be empty")
                     if not isinstance(self.profile, dict) or any(
                             not isinstance(values, list) or not all(isinstance(s, str) for s in values)
                             for values in (self.profile.get("extensions", []), self.profile.get("exclude", []))):
@@ -77,9 +114,7 @@ class Validator:
             unit = next(u for u in api.units() if u.name == owner)
             digest.update(json.dumps(configured.get(owner, {}), sort_keys=True).encode())
             if owner == "local":
-                digest.update((unit.path / "unit.json").read_bytes())
-                for path in sorted((unit.path / "src").rglob("*.py")):
-                    digest.update(hashlib.sha256(path.read_bytes()).digest())
+                local_version(unit.path, handler, digest)
             else:
                 digest.update(unit.version.encode())
         self.version = digest.hexdigest()

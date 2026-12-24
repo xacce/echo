@@ -198,6 +198,10 @@ def check(api, data):
         self.assertEqual([dict(path="a.txt", ranges=[[1, 2]])], first["entries"])
         self.assertEqual([dict(path=FILE, ranges=[[1, 2]])], second["entries"])
         self.drain()
+        for job in (first, second):
+            answer = self.call("upkeep-tasks", "result", str(job["id"]))
+            self.assertEqual("done", answer["status"], answer)
+            self.assertEqual("clean", answer["outcomes"][0]["outcome"])
         self.p.write(FILE, "def b():\n    return None\n")
         self.p.git("commit", "-qam", "remove the checked function")
         remaining, = self.call("upkeep", "run", "--dry-run")["picks"]

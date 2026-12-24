@@ -27,7 +27,9 @@ def submit(api, store, state, job):
 
 def chain(api, land):
     """The result names the endpoints. A dependency between them may itself be blocked."""
-    with Store(api, readonly=True) as tasks:
+    # upkeep.result has validated this scan's picker, work and land token.
+    # Its independent repair chain is outside the picker's ordinary task scope.
+    with Store(api, readonly=True, scoped=False) as tasks:
         waiting, visited = {land}, set()
         commit = None
         while waiting:
@@ -84,7 +86,7 @@ def exclusions(api, answer, name):
     """Only explicit negative coverage from a successful scan is evidence of filtering."""
     if answer["status"] != "done" or answer["unchecked"]:
         return set()
-    with Store(api, readonly=True) as tasks:
+    with Store(api, readonly=True, scoped=False) as tasks:
         doc = tasks.get(answer["id"])["fields"].get("scan", {})
     coverage = doc.get("coverage", {})
     if name not in coverage:
@@ -125,7 +127,19 @@ def reconcile(api, state, read, head):
                 continue
             oid = paths[path]
             if path in filtered:
-                state.setdefault("excluded", {}).setdefault(name, {})[path] = [oid, version]
+                exclusions_by_path = state.setdefault("excluded", {}).setdefault(name, {})
+                prior = exclusions_by_path.get(path, {})
+                scope = [oid, version]
+                ranges = list(row["ranges"])
+                if isinstance(prior, dict) and prior.get("scope") == scope:
+                    ranges.extend(prior["ranges"])
+                merged = []
+                for a, b in sorted(ranges):
+                    if merged and a <= merged[-1][1] + 1:
+                        merged[-1][1] = max(b, merged[-1][1])
+                    else:
+                        merged.append([a, b])
+                exclusions_by_path[path] = dict(scope=scope, ranges=merged)
                 continue
             content = list(history.keys(state, path, oid, read(oid)))
             for a, b in row["ranges"]:

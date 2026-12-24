@@ -1,1 +1,2 @@
 {"time": "2026-12-24T18:32:52.303061+00:00", "sha": "1642a30c25619b3274c3ffdbf52a7c198092fdef", "areas": ["bundles", "tasks"], "tags": ["code", "feature"], "served": [["*", "code"], ["bundles", null], ["bundles", "code"], ["tasks", null]], "missing": [["bundles", "feature"], ["tasks", "feature"]]}
+{"time": "2026-12-24T18:53:44.955546+00:00", "sha": "2fa4e011fa677f3f4ca7e8c919068055181f051d", "areas": ["install", "tasks"], "tags": ["merge"], "served": [["*", "merge"], ["install", null], ["tasks", null]], "missing": []}

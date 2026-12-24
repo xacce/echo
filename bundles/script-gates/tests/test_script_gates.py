@@ -253,14 +253,14 @@ class EchoTest(ScriptCase):
     def test_disable_of_one_file_turns_off_a_validator_whose_other_file_is_overridden(self):
         unit = self.unit({**validator("rule", "raise SystemExit(5)", at="script-validators"),
                           **validator("other", "raise SystemExit(5)", at="script-validators")})
-        self.start({**validator("no-bad"), "_echo/local/mine.py": "raise SystemExit(5)",
-                    "_echo/local/mine.json": passport(), "a.txt": "BAD\n"}, extra=[unit])
+        self.start({**validator("no-bad"), "_echo/local/for_rule.py": "raise SystemExit(5)",
+                    "_echo/local/for_other.json": passport(), "a.txt": "BAD\n"}, extra=[unit])
         doc = self.p.local_doc()
         doc["disable"], doc["override"] = [], {}
         for name, gone, mine in (("rule", "json", "py"), ("other", "py", "json")):
             base = build.sha(build.content(unit / "script-validators" / f"{name}.{mine}"))
             doc["disable"].append(f"word-rules:script-validators/{name}.{gone}")
-            doc["override"][f"word-rules:script-validators/{name}.{mine}"] = {"file": f"mine.{mine}", "base": base}
+            doc["override"][f"word-rules:script-validators/{name}.{mine}"] = {"file": f"for_{name}.{mine}", "base": base}
         self.p.write("_echo/local/unit.json", json.dumps(doc))
         self.assertEqual(["no-bad"], self.gates("a.txt", code=10)["validators"])
 

@@ -75,7 +75,8 @@ class GatesCase(TestCase):
 
     def given(self):
         """What the kind `words` got."""
-        return json.loads((self.out / "local.words" / "payload.json").read_text(encoding="utf-8"))
+        payload, = self.out.glob(".gates-runs/run-*/local.words/payload.json")
+        return json.loads(payload.read_text(encoding="utf-8"))
 
     def asked(self, *argv, code=0, **kw):
         """The entries a run makes of `argv`, as {path: ranges}."""
@@ -128,6 +129,62 @@ class ReportTest(GatesCase):
         self.assertIn("no gate is installed", r.stderr)
         self.assertFalse((self.out / "report.json").exists())
 
+    def test_output_inside_the_project_does_not_feed_the_next_run(self):
+        self.start(files={"a.txt": "ok"})
+        self.out = self.p.root / "artifacts"
+        self.gates("a.txt", code=0)
+        self.p.write("artifacts/keep.txt", "ok")
+        doc = self.gates("--changed-from", "HEAD", code=0)
+        self.assertEqual([{"path": "artifacts/keep.txt", "ranges": None}], doc["entries"])
+        doc = self.gates("--all", code=10)
+        self.assertEqual(["artifacts/keep.txt"], [e["path"] for e in doc["entries"] if e["path"].startswith("artifacts/")])
+        logs = list(self.out.glob(".gates-runs/run-*/local.words/payload.json"))
+        self.assertEqual(3, len(logs))
+        for log in logs:
+            files = json.loads(log.read_text(encoding="utf-8"))["files"]
+            self.assertFalse(any(f.startswith("artifacts/.gates-runs/") for f in files))
+
+    def test_project_documents_and_edited_reports_are_preserved(self):
+        self.start(files={"report.md": "original", "report.json": "{}"})
+        r = self.p.run("gates", "run", "report.md", "--out", ".")
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertEqual("original", (self.p.root / "report.md").read_text())
+        self.assertEqual("{}", (self.p.root / "report.json").read_text())
+        self.gates("report.md", code=0)
+        (self.out / "report.json").write_text("edited")
+        r = self.p.run("gates", "run", "report.md", "--out", str(self.out))
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertEqual("edited", (self.out / "report.json").read_text())
+        self.assertTrue((self.out / "report.md").exists())
+
+    def test_a_second_process_cannot_write_into_an_active_output_folder(self):
+        self.start(kinds=(OTHER_KIND,), files={"a.txt": "ok", "_echo/local/src/other.py": """
+from pathlib import Path
+
+def run(api, payload):
+    if payload["only"] is None:
+        folder = Path(payload["out"]).parents[2]
+        r = api.run("gates", "run", ["a.txt", "--out", str(folder), "--only", "mine"],
+                    capture_output=True, text=True, timeout=10)
+        assert r.returncode == 1 and "cannot lock" in r.stderr, r
+    return dict(validators=["mine"], violations=[], unchecked=[])
+"""})
+        doc = self.gates("a.txt", code=0)
+        self.assertIsNone(doc["only"])
+        self.assertNotIn("Only:", (self.out / "report.md").read_text())
+
+    def test_removing_the_last_kind_clears_the_previous_report(self):
+        self.start(files={"a.txt": "ok"})
+        self.gates("a.txt", code=0)
+        local = self.p.local_doc()
+        del local["contrib"]
+        self.p.write("_echo/local/unit.json", json.dumps(local))
+        r = self.p.run("gates", "run", "a.txt", "--out", str(self.out))
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertIn("no gate is installed", r.stderr)
+        for name in ("report.md", "report.json"):
+            self.assertFalse((self.out / name).exists())
+
     def test_a_unit_above_gets_the_result_as_data(self):
         self.start(files={"a.txt": "BAD WORSE\n"})
         r = self.p.run("local", "call", "a.txt:1-1")
@@ -139,6 +196,28 @@ class ReportTest(GatesCase):
 
 
 class InputTest(GatesCase):
+    def test_empty_argument_does_not_select_the_current_folder(self):
+        self.start(files={"a.txt": "ok", "other.txt": "BAD"})
+        doc = self.gates("", "a.txt", code=11)
+        self.assertEqual([{"path": "a.txt", "ranges": None}], doc["entries"])
+        self.assertEqual([""], [u["path"] for u in doc["unchecked"]])
+
+    def test_path_objects_in_the_exported_api(self):
+        self.start(files={"a.txt": "BAD", "_echo/local/src/caller.py": """
+import json
+from pathlib import Path
+from echo_ext.gates import gates
+
+def run(api, argv):
+    print(json.dumps(gates.run(api, [Path("a.txt")], lists=[Path("missing.txt")])))
+"""})
+        r = self.p.run("local", "call")
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        doc = json.loads(r.stdout)
+        self.assertEqual(11, doc["exit"])
+        self.assertEqual(["missing.txt"], [u["path"] for u in doc["unchecked"]])
+        self.assertEqual(["a.txt"], [v["path"] for v in doc["violations"]])
+
     def test_ranges_folders_and_lists_are_one_selection(self):
         ten = "ok\n" * 10
         self.start(files={"a.txt": ten, "b.txt": ten, "src/c.txt": ten, "src/deep/d.txt": ten, "srcs/e.txt": ten})
@@ -173,7 +252,11 @@ class InputTest(GatesCase):
         self.p.write("ещё один.txt", "ok\n")
         self.p.write("ignored.txt", "ok\n")
         (self.p.root / "gone.txt").unlink()
-        got = self.asked("--all")
+        # The project's own gate source contains both forbidden words.
+        doc = self.gates("--all", code=10)
+        self.assertCountEqual([("_echo/local/src/words.py", g) for g in ("no-bad", "no-worse")],
+                              [(v["path"], v["validator"]) for v in doc["violations"]])
+        got = {e["path"] for e in doc["entries"]}
         self.assertLessEqual(names | {"ещё один.txt", ".gitignore"}, set(got))
         self.assertTrue({"ignored.txt", "gone.txt"}.isdisjoint(got))
         self.assertEqual(set(got), set(self.given()["files"]))
@@ -264,6 +347,19 @@ class IncompleteTest(GatesCase):
         self.assertEqual([], doc["entries"])
         self.assertIn("ls-files", doc["unchecked"][0]["why"])
 
+    def test_a_malformed_process_reply_is_discarded_as_a_whole(self):
+        self.start(kinds=({**OTHER_KIND, "exec": "process"}, WORDS_KIND), files={"bad.txt": "BAD"})
+        for body in ("return {}", "import sys; sys.exit(0)",
+                     "return dict(validators=['g'], violations=[], unchecked=[{'why': 3}])",
+                     "return dict(validators=['g'], violations=[dict(validator='g', path='bad.txt', "
+                     "line=False, kind='K', grade='A', why='bad')], unchecked=[])"):
+            with self.subTest(body):
+                self.p.write("answer.py", f"def answer(p):\n    {body}\n")
+                doc = self.gates("bad.txt", code=11)
+                self.assertEqual(["no-bad", "no-worse"], doc["validators"])
+                self.assertEqual(["no-bad"], [v["validator"] for v in doc["violations"]])
+                self.assertEqual(["local:other"], [u["by"] for u in doc["unchecked"]])
+
     def test_a_failing_kind_stops_no_other(self):
         self.start(kinds=(OTHER_KIND, WORDS_KIND), files={"bad.txt": "BAD\n"})
         for body, why in (("raise ValueError('boom')", "ValueError: boom"),
@@ -284,6 +380,17 @@ class GateChoiceTest(GatesCase):
     def test_no_gate_installed_is_an_error(self):
         self.start(kinds=(), files={"a.txt": "ok\n"})
         r = self.p.run("gates", "run", "a.txt")
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertIn("no gate is installed", r.stderr)
+
+    def test_empty_input_still_checks_the_installed_names(self):
+        self.start(kinds=(OTHER_KIND,), files={"answer.py":
+                   "def answer(p):\n    assert not p['entries'] and p['only'] is None\n"
+                   "    return dict(validators=['g'], violations=[], unchecked=[])\n"})
+        doc = self.gates("--changed-from", "HEAD", "--only", "typo", code=11)
+        self.assertEqual(["typo"], [u["validator"] for u in doc["unchecked"]])
+        self.p.write("answer.py", "def answer(p):\n    return dict(validators=[], violations=[], unchecked=[])\n")
+        r = self.p.run("gates", "run", "--list", "-", input="")
         self.assertEqual(1, r.returncode, r.stdout + r.stderr)
         self.assertIn("no gate is installed", r.stderr)
 

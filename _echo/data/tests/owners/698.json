@@ -5,8 +5,10 @@
  "tests": [
   "echo:gates/test_gates.ReportTest.test_a_kind_without_filters_covers_all_requested_files",
   "echo:llm-gates/test_llm_gates.PromptGates.test_coverage_contains_only_files_assigned_to_jobs",
+  "echo:matt-flow/test_mattflow.ArcStepTests.test_arc_priority_is_opt_in_and_normalized",
   "echo:matt-flow/test_mattflow.ArcStepTests.test_background_comparison_keeps_the_tests_priority",
   "echo:matt-flow/test_mattflow.ArcStepTests.test_wrapped_work_can_pick_tests_and_sync_its_branch",
+  "echo:matt-flow/test_mattflow.TestsStepTests.test_verified_work_returns_before_pr_if_sync_or_arc_changed_head",
   "echo:matt-flow/test_plan_slots.PlanSlots.test_scoped_tag_restores_the_callers_choice_even_after_a_failed_step",
   "echo:script-gates/test_script_gates.RunTest.test_coverage_excludes_files_outside_the_script_filter",
   "echo:upkeep-tasks/alone",
@@ -15,10 +17,12 @@
   "echo:upkeep-tasks/test_evidence.Evidence.test_filtered_and_case_resolved_entries_keep_the_callers_spelling",
   "echo:upkeep-tasks/test_evidence.Evidence.test_owner_commit_is_checked_and_an_additional_false_finding_is_preserved",
   "echo:upkeep-tasks/test_evidence.Evidence.test_partial_results_survive_and_only_missing_validator_is_repeated",
+  "echo:upkeep-tasks/test_evidence.Evidence.test_silence_on_the_same_tree_and_lost_coverage_do_not_resolve_an_additional_finding",
   "echo:upkeep-tasks/test_upkeep.Upkeep.test_all_grades_are_fixed_rechecked_reviewed_and_landed_through_matt_flow",
   "echo:upkeep-tasks/test_upkeep.Upkeep.test_false_positive_needs_no_dummy_commit",
   "echo:upkeep-tasks/test_upkeep.Upkeep.test_missing_tag_refuses_without_using_work",
   "echo:upkeep-tasks/test_upkeep.Upkeep.test_project_picker_without_upkeep_runs_two_chains_concurrently_without_holding_dev",
+  "echo:upkeep-tasks/test_upkeep.Upkeep.test_scoped_picker_can_read_its_scan_and_repair_but_another_task_cannot",
   "echo:upkeep-tasks/test_upkeep.Upkeep.test_two_picks_on_dev_clean_and_unchecked_neither_makes_a_pr"
  ]
 }

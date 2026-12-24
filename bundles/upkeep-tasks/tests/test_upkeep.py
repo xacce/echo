@@ -216,6 +216,21 @@ class Upkeep(TestCase):
         self.assertEqual("clean", answer["outcomes"][0]["outcome"])
         self.assertEqual([pick["entries"]], [entries for _, entries, _ in self.calls()])
 
+    def test_removed_case_alias_is_stale_before_gate_resolution(self):
+        self.setup_project("first\nsecond\n")
+        self.p.git("config", "core.ignorecase", "true")
+        pick = {"entries": [{"path": FILE.upper(), "ranges": [[2, 2]]}], "validators": ["words"]}
+        tid = json.loads(self.call("upkeep-tasks", "start", "-", "--expected-commit", self.head,
+                                   input=json.dumps(pick)))["id"]
+        self.p.git("switch", "-q", "develop")
+        self.p.git("mv", FILE, "renamed.txt")
+        self.p.git("commit", "-qm", "rename before scan")
+        self.p.git("switch", "-q", "main")
+        answer = self.drain(tid)
+        self.assertEqual("done", answer["status"])
+        self.assertTrue(answer["stale"])
+        self.assertFalse(self.log.exists())
+
     def test_unguarded_pick_keeps_requested_coordinates_on_new_dev(self):
         self.setup_project("first\nsecond\n")
         tid = self.start()

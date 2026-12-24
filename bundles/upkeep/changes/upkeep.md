@@ -10,3 +10,7 @@ Upkeep reads tracked regular text files on dev, using origin when present. On fi
 The clone store `upkeep:memory` keeps content fingerprints for individual line occurrences. It follows them across edits and renames and retains earlier revisions for reverts. Context may accompany a new edit again. Script and prompt validators are versioned by their passport, script or prompt, and individual project settings. For a custom local kind, upkeep tracks the handler module, relative imports, local settings and resources named literally in the code. A successful scan that excludes a path from coverage skips only the requested ranges until the path, content or validator version changes. Unchecked errors remain eligible. Removing memory makes code eligible again.
 
 The report's `review` list names locations changed by three consecutive upkeep repairs. They stay out of automatic selection until an outside edit there. The list is also kept in the clone store's state.json.
+
+Guarded picks reserve the selected content as it moves. New lines at old coordinates are eligible immediately. The picker follows moved blocks and uses neighbouring occurrences to recognise partial reverts. A third repair returning to previously seen text still appears in `review`.
+
+Manual runs and task runs can collect each other's keyed submissions. Upkeep checks the installed set used by the scan before crediting a validator version. If that version cannot be confirmed the code remains eligible. Local overrides, package initializers and their relative imports participate in version tracking.

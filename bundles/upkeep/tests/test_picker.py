@@ -3,7 +3,7 @@ import json
 import subprocess
 import sys
 
-from echo import testkit
+from echo import build, testkit
 from echo.testkit import TestCase
 
 FILE = "пример file.txt"
@@ -135,6 +135,77 @@ class Picker(TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("absent", result.stderr)
         self.assertEqual([], self.call("tasks", "list", "--json"))
+
+    def test_guard_reserves_content_and_leaves_new_prefix_available(self):
+        self.setup_project(size=2, files={FILE: "A\nB\n"})
+        self.call("upkeep", "run")
+        self.p.write(FILE, "X\nA\nB\n")
+        self.p.git("commit", "-qam", "insert before reserved lines")
+        job, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertEqual([dict(path=FILE, ranges=[[1, 1]])], job["entries"])
+
+    def test_partial_revert_and_block_move_preserve_distinct_answers(self):
+        self.setup_project(size=20, files={FILE: "a\nb\nc\n", "blocks.txt": "a\nb\nc\nd\ne\nf\n"})
+        self.call("upkeep", "run")
+        self.drain()
+        p = self.p
+        p.write(FILE, "b\nc\n")
+        p.git("commit", "-qam", "remove a")
+        p.write(FILE, "b\nc\nZ\n")
+        p.git("commit", "-qam", "unrelated addition")
+        self.call("upkeep", "run")
+        self.drain()
+        p.write(FILE, "a\nb\nc\nZ\n")
+        p.write("blocks.txt", "d\ne\nf\na\nb\nc\n")
+        p.git("commit", "-qam", "restore a and swap blocks")
+        self.assertEqual([], self.call("upkeep", "run")["picks"])
+
+    def test_other_picker_can_reconcile_but_cannot_read_the_original_scan(self):
+        self.setup_project(size=1, files={FILE: "a\nb\n"})
+        a, b = [str(self.call("tasks", "add", title, "--model-tag", "medium", "--json")["id"])
+                for title in ("First picker", "Next picker")]
+        self.env["ECHO_TASK_SCOPE"] = a
+        first, = self.call("upkeep", "run")["picks"]
+        self.env.clear()
+        self.drain()
+        self.env["ECHO_TASK_SCOPE"] = b
+        preview, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertEqual([[2, 2]], preview["entries"][0]["ranges"])
+        self.env.clear()
+        second, = self.call("upkeep", "run")["picks"]
+        self.assertEqual([[2, 2]], second["entries"][0]["ranges"])
+        self.env["ECHO_TASK_SCOPE"] = b
+        for job in (first, second):
+            denied = self.p.run("upkeep-tasks", "result", str(job["id"]), env=self.env)
+            self.assertNotEqual(0, denied.returncode)
+        self.assertEqual([], self.call("upkeep", "run")["picks"])
+
+    def test_package_override_tracks_initializer_and_relative_import(self):
+        self.setup_project(size=100000, names=["custom"])
+        p = self.p
+        original = p.api("script-gates").unit.path / "py/echo_ext/script_gates/scripts.py"
+        doc = p.local_doc()
+        doc["override"] = {"script-gates:scripts": {"base": build.sha(build.content(original)),
+                                                    "run": "rules:check"}}
+        p.local(doc)
+        module = "_echo/local/src/rules/__init__.py"
+        helper = "_echo/local/src/rules/helper.py"
+        code = ("from . import helper\n"
+                "def check(api, data):\n"
+                "    return dict(validators=[helper.NAME], violations=[], unchecked=[])\n")
+        p.write(module, code)
+        p.write(helper, "NAME = 'custom'\n")
+        p.git("add", "-A")
+        p.git("commit", "-qm", "override installed kind")
+        self.call("upkeep", "run")
+        self.drain()
+        self.assertEqual([], self.call("upkeep", "run")["picks"])
+        for path, text in ((module, code + "# new rule\n"), (helper, "NAME = 'custom'  # revision\n")):
+            p.write(path, text)
+            p.git("commit", "-qam", "update rule")
+            job, = self.call("upkeep", "run", "--dry-run")["picks"]
+            self.assertIn(FILE, [e["path"] for e in job["entries"]])
+            p.git("revert", "--no-edit", "HEAD")
 
     def test_insert_above_queued_range_releases_it_without_answering_for_shifted_code(self):
         self.setup_project(size=1, files={FILE: "A\nB\n"})

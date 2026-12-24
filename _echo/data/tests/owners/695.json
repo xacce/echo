@@ -1,0 +1,16 @@
+{
+ "task": 695,
+ "chain": "chain/gates-upkeep",
+ "areas": [],
+ "tests": [
+  "echo:analysis/test_move.OwnGate.test_the_gate_of_the_note_refuses_and_passes",
+  "echo:analysis/test_upgrade.UpgradeTest.test_disabled_builtin_profile",
+  "echo:analysis/test_upgrade.UpgradeTest.test_disabled_gate",
+  "echo:analysis/test_upgrade.UpgradeTest.test_overridden_builtin_profile",
+  "echo:analysis/test_upgrade.UpgradeTest.test_own_profile_and_settings",
+  "echo:defensive-checks/alone",
+  "echo:defensive-checks/test_defensive_checks.DefensiveChecks.test_an_override_of_the_analysis_file_moves_with_its_base",
+  "echo:defensive-checks/test_defensive_checks.DefensiveChecks.test_requiring_the_bundle_is_enough_to_run_it",
+  "echo:defensive-checks/test_defensive_checks.DefensiveChecks.test_the_passport_and_prompt_are_those_of_the_analysis_profile"
+ ]
+}

@@ -3780,30 +3780,36 @@ def limits(inst):
         self.hang_first_probe()
         self.gate.touch()
         poller = self.machine.poller = broker.Poller(self.api, self.machine, Event())
-        probes = []
+        chosen = []
 
         def exchange(address, request):
             reply = self.machine.dispatch(request, broker=123)
             if request["op"] == "admit":
-                self.assertEqual(reply["chosen"], ["y", "m"])
-                probe = json.loads(self.probe_marker.read_bytes())
-                self.assert_probe_stopped(probe)
-                probes.append(probe)
-                self.assertFalse(poller.flights)
+                chosen.append(reply["chosen"])
             return reply
 
         with mock.patch.object(transport, "discover", return_value={"version": 2}), \
                 mock.patch.object(transport, "exchange", side_effect=exchange), \
                 mock.patch.object(client.polling, "PROBE_TIMEOUT", 4):
             answer = client.call(self.job, api=self.api)
+            # The decision need not wait for the hung probe. The probe still ends at its own bound.
+            self.until(lambda: not poller.flights)
+        self.assertEqual(chosen, [["y", "m"]])
         self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))
-        probe, = probes
-        self.assert_probe_stopped(probe)
-        self.assertFalse(poller.flights)
+        self.assert_probe_stopped(json.loads(self.probe_marker.read_bytes()))
+
+        def failures():
+            return [e for e in self.machine.journal(None, None, 10) if e["event"] == "poll_failed"]
+
+        self.until(failures)  # recorded just after the flight ends
+        failure, = failures()
+        self.assertEqual(failure["instance"], "x")
+        self.assertIn("TimeoutError", failure["reason"])
         selection_event, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
         self.assertEqual(selection_event["broker"], 123)
         x, = [r for r in selection_event["candidates"] if r["instance"] == "x"]
-        self.assertIn("TimeoutError", x["detail"])
+        # Refused as still running, or with the probe's own failure when that came first.
+        self.assertRegex(x["detail"], "quota probe timed out|TimeoutError")
 
     def test_a_slow_poll_does_not_hold_back_a_ready_instance_and_publishes_later(self):
         adapter = self.p.write("slow.py", CUSTOM + """

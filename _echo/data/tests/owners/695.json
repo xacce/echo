@@ -3,7 +3,7 @@
  "chain": "chain/gates-upkeep",
  "areas": [],
  "tests": [
-  "echo:analysis/test_move.OwnGate.test_the_gate_of_the_note_refuses_and_passes",
+  "echo:analysis/test_move.Move.test_a_project_moves_by_the_note",
   "echo:analysis/test_upgrade.UpgradeTest.test_disabled_builtin_profile",
   "echo:analysis/test_upgrade.UpgradeTest.test_disabled_gate",
   "echo:analysis/test_upgrade.UpgradeTest.test_overridden_builtin_profile",

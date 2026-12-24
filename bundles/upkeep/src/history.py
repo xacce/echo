@@ -48,12 +48,22 @@ def reader(root):
             header = proc.stdout.readline().split()
             if len(header) != 3 or header[1] != b"blob":
                 raise EchoError(f"cannot read blob {oid}")
-            data = proc.stdout.read(int(header[2]))
+            size = int(header[2])
+            data = proc.stdout.read(min(size, 8192))
+            remaining = size - len(data)
+            if b"\0" in data:
+                while remaining:
+                    chunk = proc.stdout.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise EchoError(f"incomplete blob {oid}")
+                    remaining -= len(chunk)
+            else:
+                data += proc.stdout.read(remaining)
             if proc.stdout.read(1) != b"\n":
                 raise EchoError(f"incomplete blob {oid}")
             if not data or b"\0" in data:
                 return []
-            return data.removesuffix(b"\n").replace(b"\r\n", b"\n").split(b"\n")
+            return data.replace(b"\r\n", b"\n").removesuffix(b"\n").split(b"\n")
         try:
             yield read
         finally:
@@ -75,7 +85,7 @@ def changes(root, head, previous):
               "--raw", "--no-abbrev", "--find-renames", "-z", *args, "--")
     fields = iter(raw.split(b"\0"))
     for field in fields:
-        if not field:
+        if not field.strip():
             continue
         if not field.lstrip().startswith(b":"):
             commit, *parents = field.decode().split()
@@ -94,12 +104,28 @@ def expand(runs, length):
     return [(date, fixes) for count, date, fixes in runs for _ in range(count)]
 
 
+def ancestor(root, earlier, later):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", earlier, later],
+                          cwd=root, capture_output=True).returncode == 0
+
+
+def repair(root, state, commit):
+    if commit in state["repairs"]:
+        return
+    state["repairs"].append(commit)
+    # dev can already include the merge when land has not yet written its evidence.
+    # Replay from before the first repair in that case, preserving content coverage.
+    if ancestor(root, commit, state["head"]):
+        state.pop("ages", None)
+        first = next(c for c in state["repairs"] if ancestor(root, c, state["head"]))
+        state["head"] = git(root, "rev-parse", first + "^1").decode().strip()
+
+
 def update(root, head, state, read):
     previous = state.get("head")
     if previous == head:
         return
-    if previous and subprocess.run(["git", "merge-base", "--is-ancestor", previous, head],
-                                   cwd=root, capture_output=True).returncode:
+    if previous and not ancestor(root, previous, head):
         previous = None
         state.pop("ages", None)
     ages = state.setdefault("ages", {})
@@ -118,7 +144,10 @@ def update(root, head, state, read):
             after = read(new)
             if not after:
                 continue
-            original = read(old) if old else []
+            if not old:
+                ages[target] = [[len(after), clock, int(own)]]
+                continue
+            original = read(old)
             prior = expand(before[path], len(original))
             current = []
             for op, i, j, a, b in SequenceMatcher(None, original, after).get_opcodes():

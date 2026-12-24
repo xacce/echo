@@ -43,26 +43,24 @@ def chain(api, land):
     return False, commit
 
 
-def reconcile(api, store, state, read, dry):
+def reconcile(api, state, read):
     pending = []
     for job in state["pending"]:
-        if "id" not in job:
-            if dry:
-                pending.append(job)
-                continue
-            submit(api, store, state, job)
         answer = upkeep.result(api, job["id"])
         failed = answer["status"] in ("blocked", "dropped")
         landed = answer.get("land_status") == "done"
         if "land" in answer:
             stopped, merge = chain(api, answer["land"])
-            failed |= stopped
-            if merge and merge not in state["repairs"]:
-                state["repairs"].append(merge)
+            failed |= stopped or answer["work_status"] in ("blocked", "dropped") or answer["land_status"] in (
+                "blocked", "dropped")
+            if merge:
+                history.repair(api.project.root, state, merge)
         if not failed and (answer["status"] != "done" or ("land" in answer and not landed)):
             pending.append(job)
             continue
-        if not answer["commit"]:
+        answered = [row for row in answer["outcomes"] if row["outcome"] in ("clean", "false")
+                    or (landed and row["outcome"] == "fixed")]
+        if not answer["commit"] or not answered:
             continue
         paths = history.tree(api.project.root, answer["commit"])
         name = job["validator"]
@@ -71,9 +69,7 @@ def reconcile(api, store, state, read, dry):
             # The scan slot may have got a newer dev than the picker.
             version = validators.discover(api, answer["commit"], [name], paths)[0].version
         seen = state["seen"].setdefault(name, {})
-        for row in answer["outcomes"]:
-            if row["outcome"] not in ("clean", "false") and not (landed and row["outcome"] == "fixed"):
-                continue
+        for row in answered:
             if row["path"] not in paths:
                 continue
             content = list(history.keys(read(paths[row["path"]])))
@@ -92,18 +88,24 @@ def schedule(api, store, dry):
     paths = history.tree(root, head)
     enabled = validators.discover(api, head, names, paths)
     state = load(store)
-    with history.reader(root) as read:
-        reconcile(api, store, state, read, dry)
-        history.update(root, head, state, read)
-        picks, review = picker.pick(enabled, paths, read, state, api.settings["lines"])
+    picks = [job for job in state["pending"] if "id" not in job]
+    if picks:
+        # A retry finishes the interrupted portion without spending a second budget.
+        head, review = state["head"], state["review"]
+    else:
+        with history.reader(root) as read:
+            reconcile(api, state, read)
+            history.update(root, head, state, read)
+            picks, review = picker.pick(enabled, paths, read, state, api.settings["lines"])
+        if not dry:
+            state["review"] = review
+            state["turn"] += 1
+            for job in picks:
+                job.update(head=head, key="upkeep-" + uuid.uuid4().hex)
+            state["pending"].extend(picks)
+            # Journal intent before creating anything. Retrying the same key recovers a stopped submission.
+            store.write(FILE, json.dumps(state))
     if not dry:
-        state["review"] = review
-        state["turn"] += 1
-        for job in picks:
-            job.update(head=head, key="upkeep-" + uuid.uuid4().hex)
-        state["pending"].extend(picks)
-        # Journal intent before creating anything. Retrying the same key recovers a stopped submission.
-        store.write(FILE, json.dumps(state))
         for job in picks:
             submit(api, store, state, job)
     return {"commit": head, "review": review, "picks": [

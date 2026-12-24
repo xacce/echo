@@ -1,6 +1,5 @@
 """Budget by validator and line, including the context of a change."""
 from collections import defaultdict
-from itertools import groupby
 
 from .history import expand, keys
 
@@ -19,21 +18,30 @@ class Queue:
     def __init__(self, validator, state):
         self.validator = validator
         self.seen = state["seen"].get(validator.name, {})
-        self.busy = {key for job in state["pending"] if job["validator"] == validator.name
-                     for key in job["keys"]}
+        self.busy = set()
+        self.reserved = defaultdict(list)
+        for job in state["pending"]:
+            if job["validator"] == validator.name:
+                self.busy.update(job["keys"])
+                for entry in job["entries"]:
+                    self.reserved[entry["path"]].extend(entry["ranges"])
         self.files = {}
         self.changed = []
         self.backlog = []
-        self.review = defaultdict(list)
+        self.review = defaultdict(set)
 
     def add(self, path, content, ages):
         self.files[path] = content
+        # A scan starts at the then-current dev. Hold both the requested location and
+        # the original content, which may have moved elsewhere while the scan waits.
+        for a, b in self.reserved.get(path, ()):
+            self.busy.update(content[a - 1:b])
         for n, (key, (date, fixes)) in enumerate(zip(content, ages), 1):
             versions = self.seen.get(key, {})
             if key in self.busy or self.validator.version in versions:
                 continue
             if fixes >= 3:
-                self.review[path].append(n)
+                self.review[path].add(n)
             elif versions:
                 self.backlog.append((max(versions.values()), path, n))
             elif date:
@@ -57,29 +65,28 @@ class Queue:
             else:
                 why.append(dict(path=path, first=n, last=n, reason=reason))
 
-        def recent(stop):
-            for _, path, n in sorted(self.changed):
-                if len(used) >= stop:
-                    break
-                if self.files[path][n - 1] in used:
-                    continue
-                include(path, n, "changed")
-                for offset in (-1, 1, -2, 2):
-                    if len(used) < stop and 1 <= n + offset <= len(self.files[path]):
-                        include(path, n + offset, "context")
-
         reserve = max(1, limit // 5) if limit > 1 else int(turn % 5 == 4)
-        recent(limit - reserve)
-        # When even the backlog consists of changes, give the oldest ones a turn too.
+        stop = limit - reserve
+        self.changed.sort()
+        for _, path, n in self.changed:
+            if len(used) >= stop:
+                break
+            if self.files[path][n - 1] in used or self.files[path][n - 1] in self.busy:
+                continue
+            include(path, n, "changed")
+            for offset in (-1, 1, -2, 2):
+                if len(used) < stop and 1 <= n + offset <= len(self.files[path]):
+                    include(path, n + offset, "context")
         for date, path, n in sorted(self.backlog):
             if len(used) >= limit:
                 break
             include(path, n, "older validator" if date else "unseen")
-        for _, path, n in sorted(self.changed, key=lambda row: -row[0]):
-            if len(used) >= limit:
-                break
-            include(path, n, "unseen")
-        recent(limit)
+        # When even the unseen backlog consists of changes, give the oldest ones a turn too.
+        if len(used) < limit and self.changed:
+            for _, path, n in sorted(self.changed, key=lambda row: -row[0]):
+                if len(used) >= limit:
+                    break
+                include(path, n, "unseen")
         entries = [{"path": p, "ranges": ranges(lines)} for p, lines in selected.items()]
         return dict(validator=self.validator.name, version=self.validator.version, entries=entries,
                     keys=sorted(used), why=why)
@@ -102,9 +109,13 @@ def pick(validators, paths, read, state, limit):
         active = active[index:] + active[:index]
         # Satisfy short queues first so a validator with few inputs wastes no budget.
         active = sorted(active[:limit], key=lambda q: len(q.changed) + len(q.backlog))
+        turns = state.setdefault("turns", {})
         for i, queue in enumerate(active):
-            job = queue.take(limit // (len(active) - i), state["turn"])
+            name = queue.validator.name
+            turn = turns.get(name, 0)
+            job = queue.take(limit // (len(active) - i), turn)
             if job["entries"]:
                 picks.append(job)
+                turns[name] = turn + 1
                 limit -= len(job["keys"])
     return picks, review

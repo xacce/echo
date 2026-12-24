@@ -17,6 +17,16 @@ EXCLUDE = ("*/test/*", "*/tests/*", "*/Tests/*", "*/__tests__/*", "*/spec/*", "*
            "*/vendor/*")
 
 
+def globs(pattern):
+    match = re.search(r"(?<![^/])\*\*/", pattern)
+    if not match:
+        yield pattern
+        return
+    for tail in globs(pattern[match.end():]):
+        yield pattern[:match.end()] + tail
+        yield pattern[:match.start()] + tail
+
+
 def matches(path, pattern, script):
     original = pattern
     while pattern.startswith("./"):
@@ -24,15 +34,7 @@ def matches(path, pattern, script):
     folder = pattern.rstrip("/")
     if pattern == "." or (original and not pattern) or path == folder or path.startswith(folder + "/"):
         return True
-    if fnmatch.fnmatchcase(path, pattern):
-        return True
-    if script:
-        for m in re.finditer(r"(?<![^/])\*\*/", pattern):
-            if matches(path, pattern[:m.start()] + pattern[m.end():], False):
-                return True
-            if matches(path, pattern[:m.start()] + pattern[m.end():], True):
-                return True
-    return False
+    return any(fnmatch.fnmatchcase(path, p) for p in (globs(pattern) if script else [pattern]))
 
 
 class Validator:
@@ -42,7 +44,7 @@ class Validator:
         self.script = owner == "script-gates"
         self.prompt = owner == "llm-gates"
         self.profile = {}
-        self.settings = configured.get(owner, {}).get("validators", {}).get(name, {})
+        self.settings = configured.get(owner, {}).get("validators", {}).get(name, {}) if self.script or self.prompt else {}
         digest = hashlib.sha256(json.dumps([handler, self.settings], sort_keys=True).encode())
         if self.script or self.prompt:
             point = api.point(owner + ":validators")
@@ -55,7 +57,14 @@ class Validator:
                 data = path.read_bytes().replace(b"\r\n", b"\n")
                 digest.update(hashlib.sha256(data).digest())
                 if fid.endswith(".json"):
-                    self.profile = json.loads(data.decode("utf-8-sig"))
+                    try:
+                        self.profile = json.loads(data.decode("utf-8-sig"))
+                    except ValueError as exc:
+                        raise EchoError(f"{name}: invalid passport: {exc}") from None
+                    if not isinstance(self.profile, dict) or any(
+                            not isinstance(values, list) or not all(isinstance(s, str) for s in values)
+                            for values in (self.profile.get("extensions", []), self.profile.get("exclude", []))):
+                        raise EchoError(f"{name}: invalid passport")
         else:
             unit = next(u for u in api.units() if u.name == owner)
             if owner == "local":
@@ -99,7 +108,8 @@ def discover(api, commit, names, paths):
     with local_at(api, commit) as dev, TemporaryDirectory() as tmp:
         sources = {}
         for cid, handler in dev.point("gates:kinds").handlers():
-            answer = handler({"entries": [], "only": None, "files": list(paths), "out": str(Path(tmp) / cid.replace(":", "."))})
+            answer = handler({"entries": [], "only": None, "files": list(paths),
+                              "out": str(Path(tmp) / cid.replace(":", "."))})
             for name in answer["validators"]:
                 sources.setdefault(name, []).append(cid)
         local = dev.project.root / "_echo/local/unit.json"

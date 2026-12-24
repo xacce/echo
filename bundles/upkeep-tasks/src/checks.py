@@ -84,7 +84,7 @@ def exceptions(task, findings):
     return reasons
 
 
-def outcomes(selection, initial, proof=None):
+def outcomes(selection, initial, proof, unchecked):
     """An unchecked pair or one still awaiting a fix never advances a caller's coverage."""
     rows = []
     checked = {e["path"] for e in initial["entries"]} if initial else set()
@@ -95,7 +95,7 @@ def outcomes(selection, initial, proof=None):
             rows.append(row)
             if not initial:
                 continue
-            missed = [u for u in initial["unchecked"] if u.get("validator") in (None, name)
+            missed = [u for u in unchecked if u.get("validator") in (None, name)
                       and u.get("path") in (None, path, spec(entry))]
             if missed:
                 row["why"] = [u["why"] for u in missed]

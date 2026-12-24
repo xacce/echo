@@ -39,6 +39,8 @@ def start(api, entries, validators, *, key=None):
 
 def result(api, tid):
     with Store(api, readonly=True) as store:
+        if not store.exists:
+            raise EchoError(f"no upkeep scan #{tid}")
         scan = store.get(tid)
         if scan["type"] != SCAN:
             raise EchoError(f"#{tid} is not an upkeep scan")
@@ -46,6 +48,7 @@ def result(api, tid):
         plan = fields.get("plan")
         answer = {"id": tid, "status": scan["status"], "commit": fields.get("commit")}
         proof = None
+        unchecked = []
         if plan:
             work = store.get(plan["tasks"]["fix"]["work"])
             land = store.get(plan["land"])
@@ -54,18 +57,24 @@ def result(api, tid):
             if work["status"] == "done":
                 proof = work["fields"].get("verified")
             answer["result"] = flow.section(work, "result")
+            unchecked = work["fields"].get("unchecked", [])
         doc = fields.get("scan")
-        answer["outcomes"] = checks.outcomes(fields["selection"], doc, proof)
-        if doc:
-            answer["unchecked"] = doc["unchecked"]
+        answer["unchecked"] = (doc["unchecked"] if doc else []) + unchecked
+        answer["outcomes"] = checks.outcomes(fields["selection"], doc, proof, answer["unchecked"])
         return answer
+
+
+def scan_branch(task):
+    return f"upkeep/{task['id']}-{task['fields']['token'][:12]}"
 
 
 def prepare(task):
     if task["fields"].get("plan"):
         return {"cwd": str(flow.root()), "input": SCAN}
     tid = task["id"]
-    cwd = flow.slot_for(f"upkeep{tid}", f"upkeep/{tid}", flow.dev_branch())
+    if "token" not in task["fields"]:
+        flow.set_field(task, "token", uuid.uuid4().hex)
+    cwd = flow.slot_for(f"upkeep{tid}", scan_branch(task), flow.dev_branch())
     if isinstance(cwd, str):
         return {"wait": cwd}
     flow.set_field(task, "slot", str(cwd))
@@ -77,7 +86,7 @@ def release(cwd, owner, branch, commit):
     r = flow.release_slot(str(cwd), "--expect-task", owner, "--expect-branch", branch)
     if r.returncode not in (0, 3):
         raise flow.FlowError(f"could not release {owner}: {r.stderr or r.stdout}")
-    if commit and not flow.worktree_of(branch):
+    if commit and not flow.worktree_of(branch) and flow.local_ref(f"refs/heads/{branch}", flow.root())[0] == commit:
         flow.git("update-ref", "-d", f"refs/heads/{branch}", commit, cwd=flow.root())
 
 
@@ -88,8 +97,6 @@ def describe(findings):
 def make_plan(task, doc, commit):
     tid = task["id"]
     fields = task["fields"]
-    if "token" not in fields:
-        flow.set_field(task, "token", uuid.uuid4().hex)
     token = fields["token"]
     name = f"upkeep-{tid}-{token[:12]}"
     # A stop during flow.plan may have left only part of the graph. Never touch another pick's drafts.
@@ -147,7 +154,7 @@ def scan(api, tid):
         cwd = Path(fields["slot"])
         head = flow.git("rev-parse", "HEAD", cwd=cwd)
         try:
-            if flow.branch_of(cwd) != f"upkeep/{tid}":
+            if flow.branch_of(cwd) != scan_branch(task):
                 raise flow.FlowError("the assigned slot no longer holds the scan branch")
             dev = flow.chain_base(cwd, flow.dev_branch())
             if head != flow.git("rev-parse", dev, cwd=cwd):
@@ -161,10 +168,10 @@ def scan(api, tid):
             if doc["violations"]:
                 make_plan(task, doc, head)
         finally:
-            release(cwd, f"upkeep{tid}", f"upkeep/{tid}", head)
+            release(cwd, f"upkeep{tid}", scan_branch(task), head)
     else:
         # A session interrupted between persisting the plan and returning the scan slot.
-        release(fields["slot"], f"upkeep{tid}", f"upkeep/{tid}", fields["commit"])
+        release(fields["slot"], f"upkeep{tid}", scan_branch(task), fields["commit"])
     message = f"Clean at {fields['commit']}"
     if fields.get("plan"):
         publish(task)
@@ -183,15 +190,29 @@ def verify(api, work, source):
     if "verified" in work["fields"]:
         flow.tasks("field", tid, "verified", "--remove")
     initial = source["scan"]["violations"]
-    reasons = checks.exceptions(work, initial)
+    findings = initial + work["fields"].get("additional", [])
+    reasons = checks.exceptions(work, findings)
     doc = checks.run(api, cwd, source["selection"], source["commit"])
     if doc["exit"] == gates.INCOMPLETE:
+        flow.set_field_file(work, "unchecked", doc["unchecked"])
         why = "Incomplete after retry: " + checks.reason(doc)
         flow.tasks("move", tid, "blocked", "--reason", why[:1500])
         return why
-    left = [v for v in doc["violations"] if checks.identity(v) not in reasons]
+    if "unchecked" in work["fields"]:
+        flow.tasks("field", tid, "unchecked", "--remove")
+    numbers = {checks.identity(v): n for n, v in enumerate(findings, 1)}
+    left = []
+    for v in doc["violations"]:
+        key = checks.identity(v)
+        if key not in numbers:
+            findings.append(v)
+            numbers[key] = len(findings)
+        if key not in reasons:
+            left.append(f"{numbers[key]}. {json.dumps(v, ensure_ascii=False)}")
+    if len(findings) > len(initial) + len(work["fields"].get("additional", [])):
+        flow.set_field_file(work, "additional", findings[len(initial):])
     if left:
-        return f"Fix the remaining findings ({doc['report']}):\n{describe(left)}"
+        return f"Fix the remaining findings ({doc['report']}):\n" + "\n".join(left)
     if commit != flow.git("rev-parse", "HEAD", cwd=cwd) or flow.dirty(cwd):
         return "The work changed during validation. Commit and check it again."
     false = [{**v, "reason": reasons[checks.identity(v)]} for v in initial if checks.identity(v) in reasons]
@@ -211,7 +232,11 @@ def finish(api, data):
         return
     fields = work["fields"]
     source = flow.tasks("show", str(fields["scan"]))["fields"]
+    if fields.get("retiring"):
+        return retire(work, source)
     cwd = Path(fields["slot"])
+    if flow.branch_of(cwd) != f"task/{work['id']}":
+        raise flow.FlowError("the assigned slot no longer holds the work branch")
     if not flow.uncommitted(work, cwd):
         return
     proof = fields.get("verified", {})
@@ -226,13 +251,19 @@ def finish(api, data):
     if not fields["verified"]["unchanged"]:
         flow.finish_work(data)
         return
-    # Every finding was explained. There is no diff for a PR. Retire only this plan's unused tail.
+    flow.set_field(work, "retiring", True)
+    retire(work, source)
+
+
+def retire(work, source):
+    """All findings explained. On a repeated finish the slot may already hold someone else's work."""
+    fields = work["fields"]
     plan = source["plan"]
     for tid in (plan["land"], plan["post_merge"], plan["merge"], plan["end"], fields["tests"], fields["check"]):
         tail = flow.tasks("show", str(tid))
         if tail["status"] == "open" and tail["fields"].get("plan_token") == source["token"]:
             flow.tasks("move", str(tid), "dropped", "--reason", "all findings were false positives")
-    release(cwd, f"t{work['id']}", f"task/{work['id']}", fields["verified"]["commit"])
+    release(fields["slot"], f"t{work['id']}", f"task/{work['id']}", fields["verified"]["commit"])
     trouble, _ = flow.cleanup_branch(work, plan["chain"], source["commit"], flow.root())
     if trouble:
         raise flow.FlowError("\n".join(trouble))

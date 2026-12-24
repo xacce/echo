@@ -106,11 +106,12 @@ file.write_text(json.dumps(prs))
 class Upkeep(TestCase):
     tags = ("cpu-low", "disk-mid")
 
-    def setup_project(self, content, tagged=True):
+    def setup_project(self, content, tagged=True, count=2):
         self.p = p = self.project(units=["upkeep-tasks", "runner"], local={
             "requires": {"upkeep-tasks": ">=1", "gates": ">=1", "runner": ">=1", "pr": ">=1", "slots": ">=4"},
             "commands": testkit.STAND_COMMANDS,
-            "configure": {"slots": {"count": 2, "tags": {"Work": [1], **({"Upkeep": [2]} if tagged else {})}},
+            "configure": {"slots": {"count": count, "tags": {"Work": [1],
+                                                            **({"Upkeep": list(range(2, count+1))} if tagged else {})}},
                           "pr": {"dev": "develop", "gh_user": "owner"}, "runner": {"poll_seconds": 0.01}},
             "contrib": {"gates:kinds": [{"id": "words", "run": "kind:check"}]}},
             files={"_echo/local/src/kind.py": KIND, FILE: "main\n", "other.txt": "original\n"})
@@ -149,7 +150,7 @@ class Upkeep(TestCase):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
 
     def test_two_picks_on_dev_clean_and_unchecked_neither_makes_a_pr(self):
-        self.setup_project("ERROR\nOK\n")
+        self.setup_project("ERROR\nOK\n", count=3)
         clean, failed = self.start(), self.start(1, "other")
         self.assertNotEqual(clean, failed)
         answer = self.drain(clean)
@@ -160,8 +161,10 @@ class Upkeep(TestCase):
         self.assertEqual("blocked", blocked["status"])
         self.assertEqual("not checked", blocked["outcomes"][0]["outcome"])
         self.assertIn("reader offline", str(blocked["unchecked"]))
-        self.assertCountEqual([["2", [{"path": FILE, "ranges": [[n, n]]}], ["words"]] for n in (2, 1, 1)],
-                              self.calls())
+        calls = self.calls()
+        self.assertTrue(all(slot in ("2", "3") for slot, _, _ in calls))
+        self.assertCountEqual([[[{"path": FILE, "ranges": [[n, n]]}], ["words"]] for n in (2, 1, 1)],
+                              [call[1:] for call in calls])
         self.assertEqual(2, len(json.loads(self.call("tasks", "list", "--json"))))
         self.assertFalse(self.prs.exists())
 

@@ -885,6 +885,41 @@ class SweepTests(TestCase):
         self.assertEqual(self.rounds(1), 20)
         self.assertIsNone(self.state()["current"])
 
+    def test_saved_pool_resumes_before_add_and_before_release_without_a_second_quota_charge(self):
+        self.quota_used()
+        self.sweep_red(2)
+        self.rounds(2)
+        self.sweep_red(3)
+        self.rounds(2)
+        self.clock += self.sweep.timedelta(seconds=60)
+        with mock.patch.object(self.sweep, "make_task", side_effect=Stop):
+            with self.assertRaises(Stop):
+                self.rounds(1)
+        intent = self.state()["pending"]
+        self.assertTrue(intent["sending"])
+        self.assertEqual(len(self.made), 1)
+
+        self.restart()
+        self.stop_before = "tasks release"
+        with self.assertRaises(Stop):
+            self.rounds(1)
+        _, draft = self.made
+        self.assertEqual(draft["status"], "draft")
+        self.assertEqual(draft["fields"]["tests"], ["py:t2", "py:t3"])
+        self.assertEqual(self.task_keys[intent["token"]][0], draft["id"])
+        self.assertEqual(self.state()["pending"]["task"], draft["id"])
+        charged = [self.sweep.iso(self.clock)]
+        self.assertEqual(self.state()["tasks_at"], charged)
+
+        self.restart()
+        self.stop_before = None
+        self.clock += self.sweep.timedelta(seconds=10)
+        self.rounds(1)
+        self.assertEqual(draft["status"], "open")
+        self.assertEqual(len(self.made), 2)
+        self.assertEqual(self.state()["tasks_at"], charged)
+        self.assertIsNone(self.sweep.view(self.api)["held"])
+
     def test_waiting_reds_survive_stops_after_add_and_release_while_arc_is_busy(self):
         self.quota_used()
         self.sweep_red(2)

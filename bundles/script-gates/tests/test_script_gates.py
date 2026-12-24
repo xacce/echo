@@ -163,6 +163,23 @@ class RunTest(ScriptCase):
                     "out-folder": both[1:], "out-twice": both[1:], "passport-out": both[1:]}
         self.assertCountEqual([(n, path, 1) for n, paths in expected.items() for path in paths], self.found(doc))
 
+    def test_two_stars_and_a_slash_are_any_number_of_folders_none_too(self):
+        every = ["a.cs", "Assets/Foo.cs", "Assets/a/Foo.cs", "Generated/x.cs", "Assets/Generated/y.cs",
+                 "Assets/a/Generated/z.cs"]
+        files = dict.fromkeys(every, "BAD\n")
+        for name in ("under", "anywhere", "nested", "mine"):
+            files |= validator(name)
+        files |= validator("theirs", exclude=["**/Generated/**"])
+        self.start(files)
+        self.configure(validators={"under": {"paths": ["Assets/**/*.cs"]}, "anywhere": {"paths": ["**/*.cs"]},
+                                   "nested": {"paths": ["./**/Assets/**/Generated/**"]},
+                                   "mine": {"exclude": ["**/Generated/**"]}})
+        doc = self.gates("a.cs", "Assets", "Generated", code=10)
+        plain = every[:3]
+        expected = {"under": [f for f in every if f.startswith("Assets/")], "anywhere": every, "nested": every[4:],
+                    "mine": plain, "theirs": plain}
+        self.assertCountEqual([(n, path, 1) for n, paths in expected.items() for path in paths], self.found(doc))
+
     def test_an_empty_selection_asks_for_names_and_reads_no_passport(self):
         self.start({**validator("good", "raise SystemExit(5)"), f"{DIR}/bad.json": "{", f"{DIR}/bad.py": "",
                     f"{DIR}/alone.py": ""})

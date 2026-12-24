@@ -113,10 +113,10 @@ def made(api, key: str) -> tuple[str, str] | None:
 
 def _update_refs(api, lines: list[str]) -> None:
     """The ref changes in one transaction: all or none."""
-    r = subprocess.run(["git", "-C", str(api.project.root), "update-ref", "--stdin"], capture_output=True, text=True,
-                       input="".join(f"{line}\n" for line in lines))
+    r = subprocess.run(["git", "-C", str(api.project.root), "update-ref", "--stdin"], capture_output=True,
+                       input="".join(f"{line}\n" for line in lines).encode())  # bytes: text gets \r\n on Windows
     if r.returncode != 0:
-        raise api.EchoError(f"git update-ref: {r.stderr.strip()}")
+        raise api.EchoError(f"git update-ref: {r.stderr.decode('utf-8', 'replace').strip()}")
 
 
 def forget(api, key: str) -> None:

@@ -4729,7 +4729,7 @@ class ReleaseGitTests(TestCase):
             tagged = git(where, "tag", "--points-at", "HEAD").split()
             if tagged:
                 return types.SimpleNamespace(returncode=1, stdout="", stderr=f"HEAD is already {tagged[0]}")
-            version = f"1.{len(git(where, 'tag').split()) + 1}.0"
+            version = f"1.{sum(a[0] == 'make' for _, a in self.made)}.0"
             self.commit(where, "VERSION", version + "\n")
             git(where, "tag", "v" + version)
             self.keys[key], out = (version, self.rev(where, "HEAD")), f"made {version}"

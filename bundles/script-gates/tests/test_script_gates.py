@@ -167,9 +167,10 @@ class RunTest(ScriptCase):
         self.start({**validator("good", "raise SystemExit(5)"), f"{DIR}/bad.json": "{", f"{DIR}/bad.py": "",
                     f"{DIR}/alone.py": ""})
         self.configure(validators={"good": {"paths": []}, "nobody": {}})
+        self.p.git("commit", "-qam", "settings")  # nothing differs from HEAD: the selection is empty
         for name in ("good", "bad", "alone"):
             doc = self.gates("--changed-from", "HEAD", "--only", name, code=0)
-            self.assertEqual([], doc["unchecked"])
+            self.assertEqual(([], []), (doc["entries"], doc["unchecked"]))
         doc = self.gates("--changed-from", "HEAD", "--only", "typo", code=11)
         self.assertEqual(["typo"], [u["validator"] for u in doc["unchecked"]])
 

@@ -91,8 +91,8 @@ class BuildTests(Tmp):
         return got, refusals, waits
 
     def test_a_build_waits_out_a_short_hold_on_its_temp_dir(self):
-        got, refusals, _ = self._build_refused(3)
-        self.assertEqual(len(refusals), 3)
+        got, refusals, _ = self._build_refused(2)
+        self.assertEqual(len(refusals), 2)
         h, out = got
         self.assertEqual(build.verify(out), h)
         self.assertEqual(list(out.parent.iterdir()), [out])

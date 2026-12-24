@@ -21,7 +21,8 @@ def load(store):
 
 
 def submit(api, store, state, job):
-    job["id"] = upkeep.start(api, job["entries"], [job["validator"]], key=job["key"])
+    job["id"] = upkeep.start(api, job["entries"], [job["validator"]], key=job["key"],
+                             expected_commit=job["head"])
     store.write(FILE, json.dumps(state))
 
 

@@ -2,7 +2,7 @@
  "name": "upkeep",
  "description": "Pick a bounded portion of dev for installed validators and submit upkeep scans once.",
  "api": 1,
- "requires": {"upkeep-tasks": ">=1", "gates": ">=3", "pr": ">=1", "tasks": ">=4", "matt-flow": ">=5"},
+ "requires": {"upkeep-tasks": ">=2", "gates": ">=3", "pr": ">=1", "tasks": ">=4", "matt-flow": ">=5"},
  "commands": {"run": "cli:run"},
  "data": {"memory": {"scope": "clone", "format": 1}},
  "settings": {

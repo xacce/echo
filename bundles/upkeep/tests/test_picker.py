@@ -136,6 +136,52 @@ class Picker(TestCase):
         self.assertIn("absent", result.stderr)
         self.assertEqual([], self.call("tasks", "list", "--json"))
 
+    def test_insert_above_queued_range_releases_it_without_answering_for_shifted_code(self):
+        self.setup_project(size=1, files={FILE: "A\nB\n"})
+        first, = self.call("upkeep", "run")["picks"]
+        self.assertEqual([[1, 1]], first["entries"][0]["ranges"])
+        self.drain()
+        second, = self.call("upkeep", "run")["picks"]
+        self.assertEqual([[2, 2]], second["entries"][0]["ranges"])
+        self.p.write(FILE, "X\nA\nB\n")
+        self.p.git("commit", "-qam", "shift queued lines")
+        self.drain()
+        answer = self.call("upkeep-tasks", "result", str(second["id"]))
+        self.assertTrue(answer["stale"])
+        self.assertEqual("not checked", answer["outcomes"][0]["outcome"])
+        for line in (1, 3):
+            job, = self.call("upkeep", "run")["picks"]
+            self.assertEqual([[line, line]], job["entries"][0]["ranges"])
+        self.assertEqual([], self.call("upkeep", "run")["picks"])
+
+    def test_unrelated_dev_commit_still_advances_coverage(self):
+        self.setup_project(size=2, files={FILE: "A\nB\n", "notes.md": "before\n"})
+        job, = self.call("upkeep", "run")["picks"]
+        task = self.call("tasks", "show", str(job["id"]), "--json")
+        self.assertEqual(self.p.git("rev-parse", "HEAD").strip(), task["fields"]["selection"]["expected_commit"])
+        self.p.write("notes.md", "after\n")
+        self.p.git("commit", "-qam", "unrelated")
+        self.drain()
+        answer = self.call("upkeep-tasks", "result", str(job["id"]))
+        self.assertEqual(self.p.git("rev-parse", "HEAD").strip(), answer["commit"])
+        self.assertEqual("clean", answer["outcomes"][0]["outcome"])
+        self.assertEqual([], self.call("upkeep", "run")["picks"])
+
+    def test_direct_start_without_commit_is_independent_of_picker_memory(self):
+        self.setup_project(size=1, files={FILE: "A\nB\n"})
+        pick = {"entries": [{"path": FILE, "ranges": [[2, 2]]}], "validators": ["words"]}
+        result = self.p.run("upkeep-tasks", "start", "-", input=json.dumps(pick))
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        tid = json.loads(result.stdout)["id"]
+        self.p.write(FILE, "X\nA\nB\n")
+        self.p.git("commit", "-qam", "shift unguarded lines")
+        self.drain()
+        answer = self.call("upkeep-tasks", "result", str(tid))
+        self.assertEqual("clean", answer["outcomes"][0]["outcome"])
+        self.assertEqual(self.p.git("rev-parse", "HEAD").strip(), answer["commit"])
+        job, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertEqual([[1, 1]], job["entries"][0]["ranges"])
+
     def test_empty_validator_filters_are_errors_even_on_preview(self):
         self.setup_project()
         p = self.p

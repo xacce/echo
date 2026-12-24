@@ -1,8 +1,9 @@
 """Exercise the installed kind through gates run, with only a local script for a model."""
 import json
 from pathlib import Path
+from unittest.mock import patch
 
-from echo.testkit import STAND_COMMANDS, STAND_PY, TestCase, stand_registry
+from echo.testkit import STAND_COMMANDS, STAND_PY, TestCase, module, stand_registry
 
 PROFILE = {"grades": ["A", "B"], "kinds": ["DROP", "HIDE"], "sources": ["input"]}
 FILE = "src/два слова.cs"
@@ -275,6 +276,31 @@ def run(api, payload):
         self.p.write(FILE, "dirty\n")
         doc = self.gates(FILE, code=11, REVIEW_MODE="change")
         self.assertIn("changed the working tree", doc["unchecked"][0]["why"])
+
+    def test_snapshot_between_publications_ignores_only_unedited_reports(self):
+        self.start()
+        prompts = module("llm-gates.prompts")
+        report = module("gates.report")
+        folder = self.p.root / "beside"
+        before = prompts._snapshot(self.p.root)
+        publish = report._publish
+        snapshots = []
+
+        def observe(source, target):
+            publish(source, target)
+            if target.name == "report.md":
+                self.assertFalse((folder / "report.json").exists())
+                snapshots.append(prompts._snapshot(self.p.root))
+                target.write_text("edited", encoding="utf-8")
+                snapshots.append(prompts._snapshot(self.p.root))
+
+        with report.output(folder), patch.object(report, "_publish", observe):
+            report.write(folder, dict(result="clean", exit=0, only=None, entries=[], validators=[],
+                                      violations=[], unchecked=[]))
+        clean, edited = snapshots
+        self.assertEqual(before, clean)
+        self.assertEqual({"beside/report.md"}, edited.keys() - before.keys())
+        self.assertEqual(edited, prompts._snapshot(self.p.root))
 
     def test_another_run_writing_its_report_inside_the_project_is_no_change_of_the_agents(self):
         self.start(files={"_echo/local/llm-gates/idle.json": json.dumps(PROFILE),

@@ -49,6 +49,12 @@ def run(api, paths=None, *, lists=(), everything: bool = False, changed_from: st
         raise EchoError(f"cannot use the report folder: {e}") from None
 
 
+def inputs(root: Path | str, names) -> set[str]:
+    """`names` (files of the project, from `root`, with /) without what runs of gates wrote inside the project: the
+    logs and the reports nobody edited, also of a run still going on. For a kind that compares the worktree."""
+    return report.inputs(Path(root), set(names))
+
+
 def _run(api, folder, root, cwd, paths, lists, everything, changed_from, only):
     asked, files, missed = entries.select(root, cwd, paths or (), lists, everything, changed_from)
     unchecked = [_unchecked(BASE, m) for m in missed]

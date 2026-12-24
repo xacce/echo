@@ -17,6 +17,7 @@ A new machine: `python get-echo.py` (an asset of every release on this repo's Gi
 
 ```
 ~/.echo/bin/echo-install init --release X.Y.Z      # a new project
+~/.echo/bin/echo-install init --release X.Y.Z --light  # without git hooks and agent files
 ~/.echo/bin/echo-install import --release X.Y.Z    # once, a project on echo 1
 ~/.echo/bin/echo-install attach                    # a new clone of a project on echo 2
 ~/.echo/bin/echo-install use X.Y.Z                 # another version of echo

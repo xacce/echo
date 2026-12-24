@@ -72,10 +72,11 @@ since=None) -> [unit]`: builds `rev` and the last release, refuses (`EchoError`)
 change without a bigger `api`, and no change; else the changed units. With `since` (a branch) it compares `rev` to its
 merge base with `since` instead, and no change is fine: a PR's check. The echo repo's local unit feeds them to
 `versions:notes`, `versions:new-version` and `pr:before`, and contributes `versions:published`: for the exact version
-and commit versions tagged it runs the tree's own core `release publish VERSION COMMIT` (the version and commit are
-arguments, not environment; an `X.Y.Z` version is validated before dispatch, so no other command such as `check` is
-selected) with `GH_TOKEN` of pr's `gh_user` (`echo_ext.pr.gh.env`). A plain `echo release` still passes
-`api.owner_confirm`; `ECHO_OWNER` stays dropped from every child.
+and commit versions tagged it runs the tree's internal `echo.publish` entry point via
+`client.py --from TREE --publish VERSION COMMIT` (the version and commit are arguments, not environment; an `X.Y.Z`
+version is validated before dispatch, so no other command such as `check` is selected) with `GH_TOKEN` of pr's
+`gh_user` (`echo_ext.pr.gh.env`). `echo release` has no publication shortcut and still passes `api.owner_confirm`;
+`ECHO_OWNER` stays dropped from every child.
 
 ## Import (core:import, points.md)
 

@@ -7,9 +7,9 @@
 - versions:notes: the changes/ notes since the last release; versions:new-version: the commit is releasable
   (`api.release_check`).
 - versions:published: the version `versions make` tagged is published by the tree's own core (`core/src/client.py
-  --from FOLDER release publish VERSION COMMIT`), consenting to exactly that version and commit through the release
-  entry point (never through the environment), through pr's gh account. A plain `echo release` by hand still passes
-  the owner's gate (core/src/release.py)."""
+  --from FOLDER --publish VERSION COMMIT`), a tree-internal entry point consenting to exactly that version and commit
+  (never through the environment, never through `echo release`), through pr's gh account. A plain `echo release` by
+  hand still passes the owner's gate (core/src/release.py)."""
 import os
 import re
 import subprocess
@@ -72,9 +72,8 @@ def publish(api, payload: dict) -> None:
     token = account.get("GH_TOKEN", "")
     if token:
         env["GH_TOKEN"] = token
-    r = subprocess.run([sys.executable, str(root / "core" / "src" / "client.py"), "--from", str(root), "release",
-                        "publish", version, commit], cwd=root, env=env, capture_output=True, text=True,
-                       encoding="utf-8")
+    r = subprocess.run([sys.executable, str(root / "core" / "src" / "client.py"), "--from", str(root), "--publish",
+                        version, commit], cwd=root, env=env, capture_output=True, text=True, encoding="utf-8")
     said = _clean("\n".join(x for x in (r.stdout.strip(), r.stderr.strip()) if x), token,
                   os.environ.get("GH_TOKEN", ""))
     if r.returncode != 0:

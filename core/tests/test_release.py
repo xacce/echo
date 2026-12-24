@@ -33,21 +33,37 @@ if fail == "1" or (fail == "create" and args[:2] in (["release", "create"], ["re
         message += " token=" + (os.environ.get("GH_TOKEN") or "")
     sys.exit(message)
 d = Path(os.environ["FAKE_GH_RELEASES"])
+url = "https://github.com/x/echo/releases/tag/"
 if args[:2] == ["release", "view"]:
+    if os.environ.get("FAKE_GH_VIEW_ERROR"):
+        sys.exit(os.environ["FAKE_GH_VIEW_ERROR"])
     if not (d / args[2]).is_dir():
         sys.exit("release not found")
-    print(json.dumps({"assets": [{"name": p.name} for p in (d / args[2]).iterdir()]}))
+    assets = []
+    for p in (d / args[2]).iterdir():
+        size = p.stat().st_size
+        assets.append({"name": p.name, "size": size, "state": "uploaded" if size else "starter"})
+    print(json.dumps({"assets": assets, "isDraft": (d / (args[2] + ".draft")).exists()}))
+    sys.exit(0)
+if args[:2] == ["release", "edit"]:
+    if os.environ.get("FAKE_GH_EDIT_ERROR"):
+        sys.exit(os.environ["FAKE_GH_EDIT_ERROR"])
+    if args[3:] == ["--draft=false"]:
+        (d / (args[2] + ".draft")).unlink(missing_ok=True)
+    print(url + args[2])
     sys.exit(0)
 if args[:2] == ["release", "create"]:
     i = args.index("--notes-file")
     (d / args[2]).mkdir(parents=True)
+    if os.environ.get("FAKE_GH_DRAFT"):
+        (d / (args[2] + ".draft")).write_text("", encoding="utf-8")
     shutil.copyfile(args[i + 1], d / (args[2] + ".notes.md"))
     files = args[i + 2:]
 else:
     files = [a for a in args[3:] if a != "--clobber"]
 for f in files:
     shutil.copy(f, d / args[2])
-print("https://github.com/x/echo/releases/tag/" + args[2])
+print(url + args[2])
 """
 NOTES = {"name": "notes", "description": "notes.", "api": 1, "commands": {"show": "cli:show"}}
 CLI = "def show(api, argv):\n    print('notes')\n    return 0\n"
@@ -216,6 +232,13 @@ class ReleaseTests(TestCase):
         with environ({"FAKE_GH_FAIL": "1"}):
             with self.assertRaisesRegex(EchoError, "cannot read GitHub Release v0.1.0: gh is down"):
                 self.release()
+        self.assertFalse(self.on_origin("v0.1.0"))
+        self.assertFalse(any(a == ["release", "create"] for a in self.gh_calls()))
+        for said in ("Get https://api.github.com/repos/x/y/releases/tags/v0.1.0: dial tcp: lookup: no such host",
+                     "HTTP 404: Not Found (https://api.github.com/repos/x/y/releases/tags/v0.1.0)"):
+            with environ({"FAKE_GH_VIEW_ERROR": said}):
+                with self.assertRaisesRegex(EchoError, "cannot read GitHub Release v0.1.0"):
+                    self.release()
         self.assertFalse(self.on_origin("v0.1.0"))
         self.assertFalse(any(a == ["release", "create"] for a in self.gh_calls()))
 
@@ -502,3 +525,78 @@ class RepoPublishTests(TestCase):
         self.assertIn("is not a release version X.Y.Z", r.stderr)
         self.assertNotIn("vcheck published", r.stdout + r.stderr)
         self.assertFalse((self.releases / "vcheck").exists())
+
+    def test_the_manual_release_command_does_not_take_the_publish_shortcut(self):
+        head = self.p.git("rev-parse", "HEAD")
+        self.p.git("tag", "v0.1.0", head)
+        with environ({"ECHO_OWNER": None}):
+            r = self.p.run("release", "publish", "0.1.0", head, env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("only the owner makes this change", r.stderr)
+        self.assertFalse((self.releases / "v0.1.0").exists())
+        r = self.p.run("release", "publish", "0.1.0", head,
+                       env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog), ECHO_OWNER="1"))
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse((self.releases / "v0.1.0").exists())
+        self.assertFalse(any(a[:2] in (["release", "create"], ["release", "upload"])
+                             for a in self.release_actions()))
+
+    def test_a_draft_is_filled_and_published(self):
+        env = self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog))
+        r = self.p.run("versions", "make", "--bump", "minor", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        head = self.p.git("rev-parse", "HEAD")
+        draft = self.releases / "v0.1.0.draft"
+        draft.write_text("", encoding="utf-8")
+        before = len(self.release_actions())
+        r = self.p.run("versions", "publish", "0.1.0", head, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(draft.exists())
+        actions = self.release_actions()[before:]
+        self.assertEqual(actions[-1][:4], ["release", "edit", "v0.1.0", "--draft=false"])
+        self.assertFalse(any(a[:2] in (["release", "create"], ["release", "upload"]) for a in actions))
+        draft.write_text("", encoding="utf-8")
+        (self.releases / "v0.1.0" / "get-echo.py").unlink()
+        before = len(self.release_actions())
+        r = self.p.run("versions", "publish", "0.1.0", head, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(draft.exists())
+        self.assertTrue((self.releases / "v0.1.0" / "get-echo.py").is_file())
+        actions = self.release_actions()[before:]
+        self.assertEqual([a[:2] for a in actions if a[:2] != ["release", "view"]],
+                         [["release", "upload"], ["release", "edit"]])
+        self.assertEqual([Path(x).name for x in actions[-2][3:]], ["get-echo.py"])
+
+    def test_a_draft_publication_failure_is_propagated(self):
+        env = self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog))
+        r = self.p.run("versions", "make", "--bump", "minor", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        head = self.p.git("rev-parse", "HEAD")
+        draft = self.releases / "v0.1.0.draft"
+        draft.write_text("", encoding="utf-8")
+        r = self.p.run("versions", "publish", "0.1.0", head,
+                       env={**env, "FAKE_GH_EDIT_ERROR": "draft edit timed out"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("versions:published failed", r.stderr)
+        self.assertIn("draft edit timed out", r.stderr)
+        self.assertTrue(draft.exists())
+
+    def test_a_failed_placeholder_is_replaced_selectively(self):
+        env = self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog))
+        r = self.p.run("versions", "make", "--bump", "minor", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        head = self.p.git("rev-parse", "HEAD")
+        release_dir = self.releases / "v0.1.0"
+        untouched = {p.name: p.read_bytes() for p in release_dir.iterdir() if p.name != "get-echo.py"}
+        (release_dir / "get-echo.py").write_bytes(b"")
+        before = len(self.release_actions())
+        r = self.p.run("versions", "publish", "0.1.0", head, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertGreater((release_dir / "get-echo.py").stat().st_size, 0)
+        self.assertEqual({p.name: p.read_bytes() for p in release_dir.iterdir() if p.name != "get-echo.py"},
+                         untouched)
+        actions = self.release_actions()[before:]
+        uploads = [a for a in actions if a[:2] == ["release", "upload"]]
+        self.assertEqual(len(uploads), 1, actions)
+        self.assertIn("--clobber", uploads[0])
+        self.assertEqual([Path(x).name for x in uploads[0][4:]], ["get-echo.py"])

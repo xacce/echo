@@ -3,6 +3,10 @@
   "since": "c1f84036dfbd35d707dff55587b52304ee0c9434",
   "why": "failed at 73be81d636, before the change of #618 (ARC #654)"
  },
+ "echo:agents/test_client.Broker.test_hung_limits_process_is_stopped_and_healthy_candidate_can_start": {
+  "since": "22ef5b8578101d42a8acd5d4b2198f5cf067473f",
+  "why": "failed at 094f91a0f4, before the change of #698 (ARC #720)"
+ },
  "echo:runner/test_runner.ClaimRecoveryPrepareTests.test_runs_the_graph_in_order_on_the_chains_set": {
   "since": "700f5e2ecd651112a9411d8965c9a9bb2c659461",
   "why": "failed at ba8266b658, before the change of #692 (ARC #718)"

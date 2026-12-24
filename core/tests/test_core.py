@@ -628,7 +628,7 @@ class GitHookTests(TestCase):
             with self.subTest(configure=configure):
                 p = self.project(units=[], local={
                     "contrib": {"core:git-pre-commit": [{"id": "no", "run": "no:veto"}]}, "configure": configure})
-                p.write("_echo/local/src/no.py", "def veto(api, payload):\n    return 'not today'\n")
+                p.write("_echo/local/src/no.py", "def veto(api, payload):\n    raise api.Refuse('not today')\n")
                 r = p.run("git-hook", "pre-commit")
                 self.assertEqual((r.returncode != 0, "not today" in r.stdout + r.stderr), (bool(code), bool(code)),
                                  r.stdout + r.stderr)

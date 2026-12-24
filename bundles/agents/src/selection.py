@@ -172,9 +172,14 @@ class Candidate:
         previous, current = session.get("account"), self.inst["_account"]
         if previous != current:
             self.problem = "session account changed or unavailable"
-            # Provider connections without an id cannot establish a change of login.
-            self.session_account_changed = all(
-                account.get("id") if isinstance(account, dict) else account for account in (previous, current))
+            if isinstance(previous, dict) or isinstance(current, dict):
+                # Another model's provider can be available while the session's provider is offline.
+                self.session_account_changed = bool(
+                    isinstance(previous, dict) and isinstance(current, dict)
+                    and previous.get("provider") == current.get("provider")
+                    and previous.get("id") and current.get("id") and previous["id"] != current["id"])
+            else:
+                self.session_account_changed = bool(previous and current)
 
     def facts(self):
         """Only client observations travel over the socket. Policy comes from the registry."""

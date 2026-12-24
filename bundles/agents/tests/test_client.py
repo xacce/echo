@@ -4604,6 +4604,22 @@ class FakeCLI(TestCase):
         self.assertEqual(result["outcome"], "done")
         self.assertIsNone(client.Machine(api).read()["limits"]["codex"]["account"])
 
+    def test_another_provider_does_not_prove_a_login_change_on_the_session_provider(self):
+        api = self.account("opencode", "test/native")
+        first = client.call(self.job, api=api)
+        self.assertEqual(first["outcome"], "done")
+        settings = self.p.home / "settings.json"
+        config = json.loads(settings.read_text(encoding="utf-8"))
+        config["agents"]["models"]["other"] = {
+            "tags": ["high"], "runs_on": {"opencode": {"model": "other/native", "effort": "high"}}}
+        settings.write_text(json.dumps(config), encoding="utf-8")
+        for connections, changed in (([], False), ([{"id": "replacement"}], True)):
+            providers = [{"id": "test", "connections": connections}, {"id": "other", "connections": [{"id": "b"}]}]
+            job = dict(self.job, session=first["session"], env={"FAKE_CONNECTIONS": json.dumps(providers)})
+            result = client.call(job, api=api)
+            self.assertEqual(result["outcome"], "no_candidate")
+            self.assertEqual(result.get("reason") == "session_account_changed", changed)
+
     def test_opencode_session_and_limit_belong_only_to_the_model_connection(self):
         api = self.account("opencode", "test/native")
         first = client.call(self.job, api=api)

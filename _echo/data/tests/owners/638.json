@@ -1,0 +1,8 @@
+{
+ "task": 638,
+ "chain": "chain/repair-631",
+ "areas": [],
+ "tests": [
+  "echo:agents/test_echo1.Echo1Test.test_echo_1_agent_files_leave_every_worktree"
+ ]
+}

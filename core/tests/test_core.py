@@ -69,6 +69,47 @@ class BuildTests(Tmp):
         self.assertEqual(build.verify(out), h)
         self.assertTrue((out / "py" / "echo_ext" / "x" / "m.py").is_file())
 
+    def _build_refused(self, times: int, meanwhile=None):
+        """Build a unit while the rename into place is refused `times` times (Windows: something holds a file of the
+        temp dir open for a moment); `meanwhile(src, dst)` runs at each refusal. Returns (build's result or the error
+        it raised, the refusals raised, the waits)."""
+        u = units.read(unit_dir(self.tmp, {"name": "x"}, {"src/m.py": "x = 1\n"}))
+        real, refusals, waits = build.os.replace, [], []
+
+        def replace(src, dst):
+            if len(refusals) == times:
+                return real(src, dst)
+            if meanwhile:
+                meanwhile(src, dst)
+            refusals.append(PermissionError(13, "Access is denied"))
+            raise refusals[-1]
+        with mock.patch.object(build.os, "replace", replace), mock.patch("time.sleep", waits.append):
+            try:
+                got = build.build(u, {"x": u}, set(), self.tmp / "store")
+            except PermissionError as e:
+                got = e
+        return got, refusals, waits
+
+    def test_a_build_waits_out_a_short_hold_on_its_temp_dir(self):
+        got, refusals, _ = self._build_refused(3)
+        self.assertEqual(len(refusals), 3)
+        h, out = got
+        self.assertEqual(build.verify(out), h)
+        self.assertEqual(list(out.parent.iterdir()), [out])
+
+    def test_a_lasting_refusal_is_raised_after_about_a_second_and_leaves_nothing(self):
+        got, refusals, waits = self._build_refused(1000)
+        self.assertIs(got, refusals[-1])
+        self.assertAlmostEqual(sum(waits), 1.0, delta=0.2)
+        self.assertEqual(list((self.tmp / "store" / "bundles" / "x").iterdir()), [])
+
+    def test_an_artifact_another_builder_put_in_place_is_taken_at_once(self):
+        got, refusals, waits = self._build_refused(1000, lambda src, dst: shutil.copytree(src, dst))
+        h, out = got
+        self.assertEqual((len(refusals), waits), (1, []))
+        self.assertEqual(build.verify(out), h)
+        self.assertEqual(list(out.parent.iterdir()), [out])
+
     def test_imports_of_a_unit_not_required_or_not_exported_are_refused(self):
         lib = units.read(unit_dir(self.tmp, {"name": "lib", "exports": {"modules": ["pub"]}},
                                   {"src/pub.py": "", "src/priv.py": ""}))

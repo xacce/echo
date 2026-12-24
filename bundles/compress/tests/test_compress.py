@@ -215,7 +215,7 @@ class CompressTests(TestCase):
     def test_a_set_is_compressed_then_keyed(self):
         self.echo("catalog", "set", "billing", "Amounts are int cents. Never float.", "--tag", "rules")
         [t] = self.tasks()
-        self.assertEqual(t["fields"], {"area": "billing", "tag": "rules", "worktree": str(self.p.root),
+        self.assertEqual(t["fields"], {"area": "billing", "tag": "rules", "worktree": str(self.p.root.resolve()),
                                        "file": KNOWLEDGE, "agent_tags": [], "model_tag": "text"})
         self.compressed(t["id"], "amounts are int cents")
         self.assertEqual(self.task(t["id"])["status"], "done")
@@ -339,7 +339,7 @@ class CompressTests(TestCase):
         self.reserve("rA")
         self.set_in(slot, "First text. Alpha.")
         [t] = self.tasks()
-        self.assertEqual((t["fields"]["worktree"], t["fields"]["reservation"]), (str(slot), "rA"))
+        self.assertEqual((t["fields"]["worktree"], t["fields"]["reservation"]), (str(slot.resolve()), "rA"))
         given = self.prepare(t["id"])
         self.reserve("rB", "200")
         self.set_in(slot, "Second text. Beta.")

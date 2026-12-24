@@ -80,7 +80,7 @@ class Tree:
     """The built tree: its units, the set, the tests' environment."""
 
     def __init__(self, tree: Path, common_dir: Path):
-        self.tree = tree
+        self.tree = tree = tree.resolve()  # list_unit names files, resolved, relative to it
         self.out = common_dir / "echo" / "build"
         self.set_path, self.found = tree_set(tree, self.out)
         core = self.found["core"]

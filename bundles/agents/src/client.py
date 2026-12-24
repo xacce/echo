@@ -366,7 +366,9 @@ class Invocation:
             return Admission(choice, answer, job, session.get("native") if session else None)
         self.wait_until = answer["free_at"]
         self.set_source(answer)
-        if session and job.get("model_tag") and session.get("filters") == selection.filters(job):
+        if session and answer.get("reason") == "session_account_changed":
+            self.result["reason"] = answer["reason"]
+        elif session and job.get("model_tag") and session.get("filters") == selection.filters(job):
             self.redirect = answer.get("redirect")
             self.skipped.add(session["instance"])
             self.earliest_wait(self.reserve(session["instance"], None))
@@ -500,7 +502,7 @@ def call(config, *, api=None):
     return invoke(config, api, api.unit.name)
 
 
-def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=False, deadline=None):
+def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=False, deadline=None, fits=None):
     pairs = [pair for pair in registry.candidates(job, session) if pair[0] not in exclude]
     names = dict.fromkeys(name for name, _ in pairs)
     binding_error = None
@@ -528,33 +530,49 @@ def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=F
         registry.poll_seconds = 0
     try:
         if deadline is not None:
-            prepared = polling.bounded(api, registry, pairs, previous, session, deadline)
+            prepared = polling.bounded(api, registry, pairs, previous, session, deadline, fits=fits)
         elif previous is not None:
-            prepared = polling.offline(api, registry, pairs, previous, session)
+            prepared = polling.offline(api, registry, pairs, previous, session, fits=fits)
         else:
-            prepared = polling.prepare(registry, pairs, None, session)
+            prepared = polling.prepare(registry, pairs, None, session, fits=fits)
     finally:
         registry.poll_seconds = interval
     prepared.choice.binding_error = binding_error or prepared.binding_error
     return prepared
 
 
+def ready_for(channel, job, reservation):
+    """Whether one of the candidates checked so far could take this call, judged as the decision will judge it."""
+    def fits(candidates):
+        state = Machine(channel.api).snapshot()
+        options = selection.choose(candidates, state, channel.info, selection.now(), reservation,
+                                   selection.filters(job))[0]
+        return any(not reservation or state["reservations"].get(name, {}).get("token") == reservation
+                   for name, _ in options)
+    return fits
+
+
 def decide(channel, job, *, source=None, key=None, session=None, reservation=None, exclude=(), redirect=None,
            checking=False, refresh=False):
     """Retry preparation only after an explicit refusal to commit stale policy."""
     op = "handoff" if key and source else "reserve" if source else "admit"
-    for _ in range(3):
+    fits, stale_policy = ready_for(channel, job, reservation), 0
+    while stale_policy < 3:
         if channel.deadline is not None and time.monotonic() >= channel.deadline:
             raise TimeoutError("call deadline exceeded")
         registry = Registry(channel.api)
         prepared = prepare(channel.api, registry, job, channel.snapshot(), session,
                            exclude=set(exclude) | ({source} if source else set()), refresh=bool(reservation) or refresh,
-                           deadline=channel.deadline)
+                           deadline=channel.deadline, fits=fits)
         answer = channel.decide(op, prepared, job, source=source, key=key, session=session, reservation=reservation,
                                 redirect=redirect, checking=checking)
-        if not answer.get("retry"):
+        if answer.get("retry"):
+            stale_policy += 1
+            channel.event("prepare_retry", reason="registry or broker changed")
+        elif fits and prepared.skipped and not answer.get("chosen") and "why" in answer:
+            fits = None  # The one which looked ready cannot take the call after all: wait for the slow ones.
+        else:
             return prepared.choice, answer
-        channel.event("prepare_retry", reason="registry or broker changed")
     raise Rejected("registry changed repeatedly during admission")
 
 

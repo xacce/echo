@@ -18,12 +18,12 @@ session = module("agents.session")
 
 # A stand-in agent (backend script): commands of the project's own unit.
 STAND = {"requires": {"agents": ">=1"}, "commands": {"job": "stand:job", "echo": "stand:echo"}}
-STAND_PY = """import os, sys
+STAND_PY = """import json, os, sys
 
 
 def job(api, argv):
     sys.stdin.read()
-    print(os.environ["ECHO_AGENT_JOB"], os.environ["ECHO_BUILD"], os.getcwd(), *argv)
+    print(json.dumps([os.environ["ECHO_AGENT_JOB"], os.environ["ECHO_BUILD"], os.getcwd(), *argv]))
 
 
 def echo(api, argv):
@@ -214,6 +214,8 @@ class UsageLimitTest(Tmp):
 
 
 class AgentJobTests(Tmp):
+    tags = ("cpu-low", "disk-low")
+
     def setUp(self):
         self.d = self.tmpdir()
         self.prompt = self.d / "p.md"
@@ -263,12 +265,16 @@ class AgentJobTests(Tmp):
 
     def test_the_agent_gets_its_job_and_stays_on_the_caller_s_set(self):
         api = self.api()
+        cwd = self.d / "job folder"
+        cwd.mkdir()
         for kind, want in ((None, "tool"), ("task", "task")):
             log = self.d / f"{kind}.log"
-            job = self.job(log=str(log),
+            job = self.job(log=str(log), cwd=str(cwd),
                            env={"ECHO_AGENT_JOB": "wrong", "ECHO_BUILD": "elsewhere"}, **({"job": kind} if kind else {}))
-            self.assertEqual(client.call(job, api=api)["code"], 0, log.read_text(encoding="utf-8"))
-            self.assertEqual(log.read_text(encoding="utf-8").split(), [want, str(api.set.path), str(self.d), "A1"])
+            result = client.call(job, api=api)
+            output = log.read_text(encoding="utf-8")
+            self.assertEqual(result["code"], 0, output)
+            self.assertEqual(json.loads(output), [want, str(api.set.path), str(cwd.resolve()), "A1"])
 
     def test_task_prompt_has_context_and_helpers_do_not(self):
         api = self.api("def give(api, payload):\n    return '# context of ' + payload['root']\n")

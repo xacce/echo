@@ -1,4 +1,8 @@
 {
+ "echo:agents/test_agents.AgentJobTests.test_the_agent_gets_its_job_and_stays_on_the_caller_s_set": {
+  "since": "c1f84036dfbd35d707dff55587b52304ee0c9434",
+  "why": "failed at 73be81d636, before the change of #618 (ARC #654)"
+ },
  "echo:agents/test_client.FakeCLI.test_auth_overrides_from_both_parent_and_call_are_removed": {
   "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
   "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"

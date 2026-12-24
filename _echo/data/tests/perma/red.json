@@ -1,4 +1,8 @@
 {
+ "echo:agents/test_agents.AgentJobTests.test_the_agent_gets_its_job_and_stays_on_the_caller_s_set": {
+  "since": "c1f84036dfbd35d707dff55587b52304ee0c9434",
+  "why": "failed at 73be81d636, before the change of #618 (ARC #654)"
+ },
  "echo:tests/test_machine_load.CloseTests.test_a_run_closes_it_when_psutil_is_importable": {
   "since": "d834f0c44dfde84375ae48dff5163de1b2d1d4dc",
   "why": "failed at 41cb1a680b, before the change of #963 (ARC #987) and failed at 1440c9c6c7, before the change of #970 (ARC #994, since 70c3002db3989adc3e45306a853a30ae8dc7b561) and before the change of #956 (ARC #995, since dac9fa9c2731936cc8bf5005a7009ffdcbcc3fad)"

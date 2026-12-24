@@ -426,7 +426,8 @@ class Machine:
         problems = {}
         if self.poller and registry.version == request["version"]:
             problems = self.poller.for_call(registry, request["facts"], state, when,
-                                            request.get("reservation"), request.get("deadline"), request.get("resume"))
+                                            request.get("reservation"), request.get("deadline"), request.get("resume"),
+                                            ready=lambda found: self.takes(request, registry, found))
         with self.store.lock():
             when = selection.now()
             state = self.load()
@@ -452,6 +453,15 @@ class Machine:
             if changed:
                 self.save(state)
             return answer
+
+    def takes(self, request, registry, problems):
+        """Whether a candidate can take the call now, so the decision need not wait for the other polls."""
+        state = self.snapshot()  # with what the finished polls have published
+        request = dict(request, filters=selection.filters(request["filters"]))
+        token = request.get("reservation")
+        options = selection.choose(list(self.candidates(state, request, registry, problems)), state, request["info"],
+                                   selection.now(), token, request["filters"])[0]
+        return any(not token or state["reservations"].get(name, {}).get("token") == token for name, _ in options)
 
     def candidates(self, state, request, registry, problems):
         info = request["info"]
@@ -482,15 +492,15 @@ class Machine:
                 problem = "remote host unavailable"
             priority = registry.priority(model, filters.get("model_tag")) if model else 0
             inst["_model"] = registry.models[model]["runs_on"][inst["type"]] if model else None
-            c = selection.Candidate(name, model, inst, problem, row["provider"], priority)
+            c = selection.Candidate(name, model, inst, problem, row["provider"], priority,
+                                    session_account_changed=row.get("session_account_changed", False))
             if model and not problem:
                 record = c.current(state)
                 if not selection.matches(record, inst):
                     c.problem = "account changed before launch"
                 else:
                     inst.setdefault("_account", record.get("account"))
-                    if session and inst["_account"] != session.get("account"):
-                        c.problem = "session account changed or unavailable"
+                    c.check_session_account(session)
             yield c
 
     def handoff_due(self, state, request, registry, when):
@@ -589,6 +599,9 @@ class Machine:
             answer["why"] = why
             answer["why_reasons"] = why_reasons
             if request.get("resume") and not reserve:
+                if any(c.session_account_changed for c in candidates):
+                    answer["reason"] = "session_account_changed"
+                    return answer
                 answer.update(redirect=key, generation=request["resume"], session=info["session"], call=info["call"])
                 # Only the store owner knows the account for a limits-only adapter.
                 prior = self.session(info["session"], owner_of(info))

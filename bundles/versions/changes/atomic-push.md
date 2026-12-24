@@ -1,0 +1,2 @@
+bump: patch
+`versions make` pushes the staging branch and the tag together (`git push --atomic`): a refused staging branch no longer leaves the tag on origin. An origin without atomic pushes gets the branch first, then the tag, also with git's `push.followTags`; the tag refused then, the message asks only for the tag's push. With git's `tag.gpgSign` the tag is signed with the version's name as its message, no editor opens; a tag that cannot be signed is not made.

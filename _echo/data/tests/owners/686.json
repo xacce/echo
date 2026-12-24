@@ -29,6 +29,7 @@
   "echo:script-gates/test_script_gates.RunTest.test_the_projects_settings_cover_exclude_switch_off_and_reach_the_script",
   "echo:script-gates/test_script_gates.RunTest.test_the_root_and_a_leading_dot_slash_are_spelled_in_paths_and_excludes",
   "echo:script-gates/test_script_gates.RunTest.test_two_files_of_the_project_are_a_validator",
+  "echo:script-gates/test_script_gates.RunTest.test_two_stars_and_a_slash_are_any_number_of_folders_none_too",
   "echo:script-gates/test_script_gates.RunTest.test_without_extensions_every_kind_of_file_is_given"
  ]
 }

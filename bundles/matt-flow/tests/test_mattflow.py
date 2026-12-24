@@ -1237,6 +1237,16 @@ class TestsStepTests(TestCase):
         self.step()
         self.assertEqual((self.suites, self.backs, self.prs), ([], [("", "chain/x moved on ... conflicts in: echo.py")], []))
 
+    def test_verified_work_returns_before_pr_if_sync_or_arc_changed_head(self):
+        self.work["fields"].update(matt_flow_verify_head=True, verified={"commit": "old"})
+        self.flow.git = lambda *args, **kw: "new"
+        self.step(0, 0)
+        self.assertIn("HEAD changed", self.backs[0][1])
+        self.assertEqual(self.prs, [])
+        self.work["fields"]["verified"]["commit"] = "new"
+        self.step(0, 0)
+        self.assertEqual(self.accepted, [7])
+
     def test_the_chain_moved_during_the_tests_they_run_again_and_no_pr(self):
         moves = []
         tasks = self.flow.tasks
@@ -1860,10 +1870,19 @@ class ArcStepTests(TestCase):
         return None
 
     def test_background_comparison_keeps_the_tests_priority(self):
-        self.shown[8]["fields"]["priority"] = -5
+        self.shown[8]["fields"].update(priority=-5, matt_flow_arc_priority=True)
         self.flow.to_arc(self.shown[8], self.shown[7], Path("slot7"),
                          self.flow.Arc(["fake:b1"], "out", "origin/chain/x", {}, {"fake:b1": "failed"}))
         self.assertIn("priority=-5", next(c for c in self.calls if c[0] == "spawn"))
+
+    def test_arc_priority_is_opt_in_and_normalized(self):
+        for enabled, priority, expected in [(False, -5, []), (False, 99, []), (True, 99, ["priority=0"])]:
+            self.calls.clear()
+            self.shown[8]["fields"].update(priority=priority, matt_flow_arc_priority=enabled)
+            self.flow.to_arc(self.shown[8], self.shown[7], Path("slot7"),
+                             self.flow.Arc(["fake:b1"], "out", "origin/chain/x", {}, {"fake:b1": "failed"}))
+            spawn = next(c for c in self.calls if c[0] == "spawn")
+            self.assertEqual(expected, [arg for arg in spawn if arg.startswith("priority=")])
 
     def test_wrapped_work_can_pick_tests_and_sync_its_branch(self):
         work = self.shown[7]

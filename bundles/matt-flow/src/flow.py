@@ -243,7 +243,7 @@ from echo_ext.pr import branches, gh as prgh, pr
 from echo_ext.slots import slots, state
 from echo_ext.tasks.exclusion import keys_of, keys_problem
 from echo_ext.tasks.runs import Runs
-from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_problem, selection
+from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_of, priority_problem, selection
 from echo_ext.tests import engine as tests_engine
 
 API = None  # the unit's api: every entry (a command, a handler) binds it first
@@ -1713,6 +1713,13 @@ def run_tests(tid: int) -> None:
         tasks("section", str(tid), "result", f"{work['fields']['chain']} moved during the tests: they run again on it")
         tasks("move", str(tid), "open")
         return
+    # A sync or an ARC comparison can commit after the work's finish.
+    if work["fields"].get("matt_flow_verify_head"):
+        verified = work["fields"].get("verified", {}).get("commit")
+        if verified != git("rev-parse", "HEAD", cwd=cwd):
+            back_to_work(task, work, check, "", "HEAD changed after validation. Run the validators again on "
+                         "the current commit and hand in the work again.")
+            return
     for old in ("tests", "other tests", "pick tests", "owner notes", "answer"):
         settled(work, old)
     why = open_pr(work, cwd, keep_slot=True, excused=excusal(task, work, cwd))
@@ -1758,8 +1765,8 @@ def to_arc(task: dict, work: dict, cwd: Path, arc: Arc) -> None:
     if bounds:
         data["bounds"] = bounds
     explicit = ["--field", "explicit=true"] if (arc_unit() or {}).get("explicit") else []
-    if task["fields"].get("priority"):
-        explicit += ["--field", f"priority={task['fields']['priority']}"]
+    if task["fields"].get("matt_flow_arc_priority"):
+        explicit += ["--field", f"priority={priority_of(task['fields'])}"]
     made = tasks("spawn", str(task["id"]), f"ARC: other tests of #{work['id']}", "--type", arc_type(), *labels,
                  "--field", f"chain={work['fields']['chain']}", "--field", "tests=" + json.dumps(arc.ids),
                  "--field", f"commit={clean}", "--field", "callback=" + json.dumps(ARC_CALLBACK),

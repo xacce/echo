@@ -1,0 +1,54 @@
+{
+ "name": "gates",
+ "description": "Runs every installed gate on given files and lines: one report, exit code 0 clean, 10 violations, 11 incomplete. Units contribute the kinds of gate, it holds none.",
+ "api": 1,
+ "exports": {"modules": ["gates"]},
+ "commands": {"run": "cli:run"},
+ "points": {
+  "kinds": {
+   "mode": "call",
+   "description": "A kind of gate: a handler that runs the gates (validators) it holds on `entries` and answers for them. It is called alone, with its own copy of the payload; what it raises makes the run incomplete and stops no other kind. `validators` in its answer: the name of every gate it holds (with `only`: of those it holds among them), also of one that had nothing to check here. A violation's `path` is spelled as in `files`; it may lie on a line outside the asked ones when the gate answers for them there (the head of a function): nothing is filtered. Violations equal in validator, path, line and kind become one, the gravest grade kept.",
+   "schema": {
+    "type": "object", "additionalProperties": false, "required": ["entries", "files", "only", "out"],
+    "properties": {
+     "entries": {"type": "array", "description": "what to check, by path, never empty",
+                 "items": {"type": "object", "additionalProperties": false, "required": ["path", "ranges"],
+                           "properties": {
+                            "path": {"type": "string", "description": "a file of `files`"},
+                            "ranges": {"type": ["array", "null"], "description": "null: the whole file; else [first, last] lines, from 1, both included, in order, apart from each other, inside the file",
+                                       "items": {"type": "array", "maxItems": 2, "items": {"type": "integer", "minimum": 1}}}
+                           }}},
+     "files": {"type": "array", "items": {"type": "string"}, "description": "every file of the project (tracked, or new and not ignored), from its root, with /"},
+     "only": {"type": ["array", "null"], "items": {"type": "string"}, "description": "null: every gate; else run only the gates with these names"},
+     "out": {"type": "string", "description": "a folder of this kind's own for logs, beside the report; not made yet"}
+    }
+   },
+   "result": {
+    "type": "object", "additionalProperties": false, "required": ["validators", "violations", "unchecked"],
+    "properties": {
+     "validators": {"type": "array", "items": {"type": "string", "minLength": 1}},
+     "violations": {"type": "array",
+                    "items": {"type": "object", "additionalProperties": false, "required": ["validator", "path", "kind", "grade", "why"],
+                              "properties": {
+                               "validator": {"type": "string", "minLength": 1, "description": "the name of the gate that found it"},
+                               "path": {"type": "string", "minLength": 1},
+                               "line": {"type": ["integer", "null"], "minimum": 1, "description": "none: the whole file"},
+                               "kind": {"type": "string", "minLength": 1, "description": "which rule is broken"},
+                               "grade": {"type": "string", "minLength": 1, "description": "A is the gravest, then B, C..."},
+                               "why": {"type": "string", "minLength": 1}
+                              }}},
+     "unchecked": {"type": "array", "description": "what could not be checked and why; any makes the run incomplete",
+                   "items": {"type": "object", "additionalProperties": false, "required": ["why"],
+                             "properties": {
+                              "why": {"type": "string", "minLength": 1},
+                              "path": {"type": ["string", "null"], "description": "the file it is about, when it is about one"},
+                              "validator": {"type": ["string", "null"], "description": "the gate it is about, when it is about one"}
+                             }}}
+    }
+   }
+  }
+ },
+ "data": {
+  "runs": {"scope": "clone", "kind": "scratch", "format": 1}
+ }
+}

@@ -18,12 +18,16 @@ def start(api, argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", help="UTF-8 JSON file, or - for stdin")
     parser.add_argument("--key")
+    parser.add_argument("--expected-commit", help="skip the scan if selected files differ from this commit")
     args = parser.parse_args(argv)
     try:
         pick = json.loads(sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8-sig"))
         if not isinstance(pick, dict):
             raise EchoError("expected an object with entries and validators")
-        tid = upkeep.start(api, pick.get("entries"), pick.get("validators"), key=args.key)
+        expected = pick.get("expected_commit", args.expected_commit)
+        if args.expected_commit is not None and expected != args.expected_commit:
+            raise EchoError("conflicting expected commits")
+        tid = upkeep.start(api, pick.get("entries"), pick.get("validators"), key=args.key, expected_commit=expected)
     except (ValueError, OSError, flow.FlowError) as e:
         raise EchoError(str(e)) from None
     print(json.dumps({"id": tid}))

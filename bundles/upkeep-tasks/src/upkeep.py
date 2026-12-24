@@ -1,6 +1,8 @@
-"""Public interface for pickers: start(api, entries, validators, key=...) -> scan id, result(api, id) -> dict."""
+"""Submit a selection with an optional expected commit and read its scan result."""
 import json
 import os
+import re
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -19,9 +21,14 @@ SCAN = "upkeep-scan"
 FIX = "upkeep-fix"
 
 
-def start(api, entries, validators, *, key=None):
+def start(api, entries, validators, *, key=None, expected_commit=None):
     """Submit one independent, low-priority scan. A picker's stable key makes submission retryable."""
     selection = checks.request(entries, validators)
+    if expected_commit is not None:
+        if not isinstance(expected_commit, str) or not re.fullmatch(
+                r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", expected_commit):
+            raise EchoError("expected_commit must be a full Git commit id")
+        selection["expected_commit"] = api.git("rev-parse", "--verify", expected_commit + "^{commit}")
     if not slots.Slots(api).tag_slots.get(TAG):
         raise EchoError(f"no slot has the tag {TAG}. Assign it in configure.slots.tags")
     flow.bind(api.of("matt-flow"))
@@ -77,6 +84,9 @@ def result(api, tid):
             additional = work["fields"].get("additional", [])
             unchecked = work["fields"].get("unchecked", [])
         doc = fields.get("scan")
+        if doc and doc.get("stale"):
+            answer.update(stale=True, commit=None)
+            doc = None
         if doc and additional:
             doc = {**doc, "violations": doc["violations"] + additional}
         answer["unchecked"] = (doc["unchecked"] if doc else []) + unchecked
@@ -170,6 +180,23 @@ def publish(task):
     flow.tasks("release", land)
 
 
+def stale(cwd, selection, head):
+    """Compare selected paths between the two committed trees, including mode and name changes."""
+    expected = selection.get("expected_commit")
+    if expected is None or expected == head:
+        return False
+    diff = subprocess.run(["git", "diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames",
+                           "-z", expected, head, "--"], cwd=cwd, capture_output=True)
+    if diff.returncode:
+        raise flow.FlowError(diff.stderr.decode("utf-8", "replace"))
+    changed = set(diff.stdout.split(b"\0"))
+    paths = {entry["path"] for entry in selection["entries"]}
+    if any(path.encode("utf-8") in changed for path in paths):
+        return True
+    # A caller can use a filesystem alias, for example different casing on Windows.
+    return any(path.encode("utf-8") in changed for path in gates.canonical(cwd, paths).values())
+
+
 def scan(api, tid):
     task = flow.tasks("show", str(tid))
     fields = task["fields"]
@@ -183,17 +210,21 @@ def scan(api, tid):
             if head != flow.git("rev-parse", dev, cwd=cwd):
                 flow.tasks("move", str(tid), "open", "--reason", "dev moved before validation")
                 return
-            doc = checks.run(api, cwd, fields["selection"])
-            previous = fields.get("scan")
-            if previous and previous.get("commit", fields.get("commit")) == head:
-                checks.retain(doc, previous)
-            doc["commit"] = head
-            flow.set_field_file(task, "scan", doc)
-            flow.set_field(task, "commit", head)
-            if doc["exit"] == gates.INCOMPLETE:
-                raise flow.FlowError("Incomplete validation: " + checks.reason(doc))
-            if doc["violations"]:
-                make_plan(task, doc, head)
+            if stale(cwd, fields["selection"], head):
+                # Replace any earlier attempt so a retry cannot expose its partial evidence.
+                flow.set_field_file(task, "scan", {"stale": True, "commit": head})
+            else:
+                doc = checks.run(api, cwd, fields["selection"])
+                previous = fields.get("scan")
+                if previous and not previous.get("stale") and previous.get("commit", fields.get("commit")) == head:
+                    checks.retain(doc, previous)
+                doc["commit"] = head
+                flow.set_field_file(task, "scan", doc)
+                flow.set_field(task, "commit", head)
+                if doc["exit"] == gates.INCOMPLETE:
+                    raise flow.FlowError("Incomplete validation: " + checks.reason(doc))
+                if doc["violations"]:
+                    make_plan(task, doc, head)
         finally:
             release(cwd, f"upkeep{tid}", scan_branch(task), head)
     else:
@@ -202,6 +233,8 @@ def scan(api, tid):
     if fields.get("plan"):
         publish(task)
         message = f"Findings at {fields['commit']}, see {fields['plan']['chain']} (land #{fields['plan']['land']})"
+    elif fields["scan"].get("stale"):
+        message = f"Stale selection at {head}. Selected files changed, nothing checked."
     else:
         rows = checks.outcomes(fields["selection"], fields["scan"], None, [])
         skipped = sum(row["outcome"] == "not checked" for row in rows)

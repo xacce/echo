@@ -744,7 +744,7 @@ def start(inst, model, call):
         result = client.call(dict(job, cwd=str(other.root)), api=api)
         self.assertEqual((result["outcome"], result["error"], result["hops"]), ("failed", "EchoError", []))
         event = next(e for e in self.events() if e["event"] == "worktree")
-        self.assertEqual((Path(event["root"]), event["in_git"]), (other.root, True))
+        self.assertEqual((Path(event["root"]).resolve(), event["in_git"]), (other.root.resolve(), True))
         self.assertIn("worktree of the calling clone", result["reason"])
         self.assertEqual(self.events()[-1]["result"]["reason"], result["reason"])
 
@@ -3937,7 +3937,8 @@ from pathlib import Path
 
 kind, *args = sys.argv[1:]
 home = Path(os.environ[{"codex": "CODEX_HOME", "opencode": "XDG_DATA_HOME", "claude": "CLAUDE_CONFIG_DIR"}[kind]])
-assert home == Path(__file__).parent.parent / ("account-" + kind)
+# The registry resolves the account home even when TEMP uses a Windows short name.
+assert home == Path(__file__).resolve().parent.parent / ("account-" + kind)
 if os.environ.get("CHECK_ACCOUNT"):
     for key in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
         assert key not in os.environ

@@ -43,9 +43,13 @@ def run(api, paths=None, *, lists=(), everything: bool = False, changed_from: st
     cwd = Path(cwd) if cwd is not None else root
     try:
         folder = _folder(api, cwd / out if out is not None else None)
+        with report.output(folder):
+            return _run(api, folder, root, cwd, paths, lists, everything, changed_from, only)
     except OSError as e:
-        raise EchoError(f"the report's folder cannot be made: {e}") from None
+        raise EchoError(f"cannot use the report folder: {e}") from None
 
+
+def _run(api, folder, root, cwd, paths, lists, everything, changed_from, only):
     kinds = api.point("gates:kinds").handlers()
     if not kinds:
         raise EchoError("no gate is installed: no unit contributes to gates:kinds (`explain gates:kinds`)")
@@ -67,10 +71,7 @@ def run(api, paths=None, *, lists=(), everything: bool = False, changed_from: st
     code = INCOMPLETE if unchecked else VIOLATIONS if violations else CLEAN
     doc = {"format": 1, "result": RESULTS[code], "exit": code, "only": only, "entries": asked,
            "validators": sorted(validators), "violations": violations, "unchecked": unchecked}
-    try:
-        md, js = report.write(folder, doc)
-    except OSError as e:
-        raise EchoError(f"the report cannot be written: {e}") from None
+    md, js = report.write(folder, doc)
     return {**doc, "report": str(md), "json": str(js)}
 
 
@@ -84,9 +85,7 @@ def _folder(api, out: Path | None) -> Path:
             except OSError:  # another run removes it too, or somebody reads it: the next run's
                 pass
         out = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=runs))
-    out = Path(out).resolve()
-    report.clear(out)
-    return out
+    return Path(out).resolve()
 
 
 def _unchecked(by: str, given: dict) -> dict:
@@ -97,9 +96,10 @@ def _run_kinds(kinds, asked: list[dict], files: list[str], only: list[str] | Non
                folder: Path) -> tuple[set[str], list[dict], list[dict]]:
     """(the names of the gates that ran, their violations, what was not checked). A kind that fails is a reason."""
     validators, found, unchecked = set(), [], []
+    logs = report.logs(folder)
     for cid, kind in kinds:
         payload = {"entries": copy.deepcopy(asked), "files": list(files), "only": None if only is None else list(only),
-                   "out": str(folder / cid.replace(":", "."))}
+                   "out": str(logs / cid.replace(":", "."))}
         try:
             answer = kind(payload)
             names, violations, missed = _answer(cid, answer)

@@ -1,7 +1,16 @@
 """One run's report: `report.md` for a person, `report.json` with the same content."""
+import hashlib
 import json
+import os
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
+from echo.api import EchoError
+
+RUNS = ".gates-runs"
+LOCK = "echo-gates.lock"
+MANIFEST = "reports.json"
 MD, JSON = "report.md", "report.json"
 
 
@@ -39,16 +48,81 @@ def markdown(doc: dict) -> str:
     return "\n".join(out) + "\n"
 
 
-def clear(folder: Path) -> None:
-    """The folder ready for a run: the report of an earlier one never stands for this one's."""
-    folder.mkdir(parents=True, exist_ok=True)
-    for name in (MD, JSON):
-        (folder / name).unlink(missing_ok=True)
+def _owned(folder: Path) -> set[str]:
+    """Only unmodified files from the last publication belong to gates."""
+    manifest = folder / RUNS / MANIFEST
+    if not manifest.is_file():
+        return set()
+    try:
+        hashes = json.loads(manifest.read_bytes())
+    except (ValueError, OSError):
+        return set()
+    if not isinstance(hashes, dict):
+        return set()
+    return {name for name in (MD, JSON) if (path := folder / name).is_file() and not path.is_symlink()
+            and hashes.get(name) == hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def inputs(root: Path, names: set[str]) -> set[str]:
+    """Exclude logs and reports from previous runs, even when this run writes elsewhere."""
+    folders = set()
+    for name in names:
+        parent, _, leaf = name.rpartition("/")
+        if leaf in (MD, JSON):
+            folders.add(parent)
+        if f"/{RUNS}/" in "/" + name:
+            folders.add(("/" + name).partition(f"/{RUNS}/")[0].lstrip("/"))
+    for parent in folders:
+        folder = root / parent
+        if not (folder / RUNS / LOCK).is_file():
+            continue
+        prefix = parent + "/" if parent else ""
+        names = {n for n in names if not n.startswith(prefix + RUNS + "/")}
+        names.difference_update(prefix + name for name in _owned(folder))
+    return names
+
+
+@contextmanager
+def output(folder: Path):
+    """Lock the destination itself, including when two different clones share it in CI."""
+    logs = folder / RUNS
+    if logs.is_symlink() or (logs / LOCK).is_symlink() or (logs.exists() and not (logs / LOCK).is_file()):
+        raise EchoError(f"refusing to use an unrelated folder: {logs}")
+    logs.mkdir(parents=True, exist_ok=True)
+    with (logs / LOCK).open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise EchoError(f"cannot lock the gates output folder {folder}: {e}") from None
+        # Check both names before removing either. Closing the handle releases the OS lock.
+        owned = _owned(folder)
+        for name in (MD, JSON):
+            if os.path.lexists(folder / name) and name not in owned:
+                raise EchoError(f"refusing to replace {folder / name}: choose another --out folder")
+        for name in owned:
+            (folder / name).unlink()
+        yield
+
+
+def logs(folder: Path) -> Path:
+    return Path(tempfile.mkdtemp(prefix="run-", dir=folder / RUNS))
 
 
 def write(folder: Path, doc: dict) -> tuple[Path, Path]:
     """Both files. A name that is not UTF-8 is written with its bytes escaped."""
     texts = {MD: markdown(doc), JSON: json.dumps(doc, ensure_ascii=False, indent=1) + "\n"}
+    hashes = {}
     for name, text in texts.items():
-        (folder / name).write_bytes(text.encode("utf-8", "backslashreplace"))
+        data = text.encode("utf-8", "backslashreplace")
+        with (folder / name).open("xb") as f:
+            f.write(data)
+        hashes[name] = hashlib.sha256(data).hexdigest()
+    with tempfile.NamedTemporaryFile(dir=folder / RUNS, delete=False) as f:
+        f.write(json.dumps(hashes).encode())
+    os.replace(f.name, folder / RUNS / MANIFEST)
     return folder / MD, folder / JSON

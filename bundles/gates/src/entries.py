@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import report
+
 LINES = re.compile(r"(?P<path>.+):(?P<ranges>[0-9]{1,9}-[0-9]{1,9}(?:,[0-9]{1,9}-[0-9]{1,9})*)", re.S)
 
 
@@ -46,7 +48,7 @@ def project_files(root: Path) -> list[str]:
     """Tracked files and new ones git does not ignore, as they lie in the worktree: a deleted file is out, a
     submodule and a nested repository are folders, not files."""
     names = set(_names(root, "ls-files", "--cached", "--others", "--exclude-standard"))
-    return sorted(n for n in names if os.path.isfile(root / n))
+    return sorted(n for n in report.inputs(root, names) if os.path.isfile(root / n))
 
 
 def changed_files(root: Path, base: str) -> set[str]:

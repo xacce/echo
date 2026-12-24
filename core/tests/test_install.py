@@ -29,6 +29,14 @@ def show(api, argv):
     print(api.store("n").path.joinpath("notes.txt").read_text(encoding="utf-8").strip())
     return 0
 '''
+AGENTS = {"name": "agents", "description": "agents stand-in.", "api": 1,
+          "contrib": {"core:sync": [{"id": "agent-files", "run": "session:sync"}]}}
+SESSION = '''def sync(api, payload):
+    hook = {"json": ["hooks", "SessionStart"], "value": [{"matcher": "startup", "hooks": []}]}
+    return {"files": [{"path": ".claude/skills/s/SKILL.md", "text": "skill"}],
+            "fragments": [{"path": f, "marker": "agents", "text": "line"} for f in ("CLAUDE.md", "AGENTS.md")]
+            + [{"path": f, **hook} for f in (".claude/settings.local.json", ".codex/hooks.json")]}
+'''
 UPPER = "def up(store):\n    p = store / 'notes.txt'\n    p.write_text(p.read_text(encoding='utf-8').upper(), encoding='utf-8')\n"
 
 
@@ -70,16 +78,19 @@ class InstallTests(testkit.TestCase):
         (d / "unit.json").write_text(json.dumps(data), encoding="utf-8")
         return d
 
-    def publish(self, version: str, notes: Path, core: units.Unit | None = None) -> None:
+    def publish(self, version: str, notes: Path, core: units.Unit | None = None, extra: tuple[Path, ...] = ()) -> None:
         """A signed release of `core` (default: the core under test) and `notes`, as `echo release` lays it out."""
         core = core or self.core
         out = self.tmp / "relbuild" / version
         u = units.read(notes)
         u.hash, _ = build.build(u, {"core": core, "notes": u}, set(), out)
+        others = [units.read(d) for d in extra]
+        for x in others:
+            x.hash, _ = build.build(x, {"core": core, x.name: x}, set(), out)
         core_dir = build.artifact_dir(out, core, core.hash)
         if not core_dir.is_dir():
             shutil.copytree(core.path, core_dir)
-        manifest = release.assets(version, "0" * 40, [core, u], out, self.releases / f"v{version}")
+        manifest = release.assets(version, "0" * 40, [core, u, *others], out, self.releases / f"v{version}")
         release.sign(manifest, self.key)
         tree = self.tmp / "release-tree"
         (tree / "core" / "src").mkdir(parents=True, exist_ok=True)
@@ -499,6 +510,130 @@ class InstallTests(testkit.TestCase):
         self.assertIn('exec python3 "$root/_echo/client/echo.py"', hook.read_text(encoding="utf-8"))
         self.assertEqual(self.pin()["core"]["from"], "release:2.0.0")
 
+
+    def agents(self) -> Path:
+        d = self.tmp / "src" / "agents"
+        (d / "src").mkdir(parents=True, exist_ok=True)
+        (d / "src" / "session.py").write_text(SESSION, encoding="utf-8", newline="\n")
+        (d / "unit.json").write_text(json.dumps(AGENTS), encoding="utf-8")
+        return d
+
+    def recording(self) -> tuple[install.Installer, list[str]]:
+        """An installer that says yes and keeps the lines of every plan it showed."""
+        seen: list[str] = []
+        return install.Installer(self.home, confirm=lambda lines: seen.extend(lines) or True,
+                                 releases=str(self.releases)), seen
+
+    def own_hooks(self, root: Path) -> dict:
+        """The project's own hooks, one of them under a name echo would rename it to; returns the hooks folder."""
+        hooks = root / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        for name in ("pre-commit", "post-checkout", "post-checkout.local"):
+            (hooks / name).write_text(f"#!/bin/sh\n# mine: {name}\n", encoding="utf-8", newline="\n")
+        return self.hooks_of(root)
+
+    @staticmethod
+    def hooks_of(root: Path) -> dict:
+        return {p.name: p.read_bytes() for p in (root / ".git" / "hooks").iterdir()}
+
+    def assert_no_agent_files(self, root: Path) -> None:
+        self.assertEqual((root / "CLAUDE.md").read_text(encoding="utf-8"), "mine\n")
+        for rel in ("AGENTS.md", ".claude", ".codex/hooks.json"):
+            self.assertFalse((root / rel).exists(), rel)
+
+    def test_a_light_init_stays_light_through_sync_attach_and_use(self):
+        self.publish("1.0.0", self.notes("a"), extra=(self.agents(),))
+        self.publish("2.0.0", self.notes("b", fmt=2, migrate={1: UPPER}), extra=(self.agents(),))
+        hooks = self.own_hooks(self.root)
+        (self.root / "CLAUDE.md").write_text("mine\n", encoding="utf-8", newline="\n")
+        (self.root / ".codex").mkdir()
+        inst, plan = self.recording()
+        inst.init(self.root, {"release": "1.0.0"}, ["notes", "agents"], light=True)
+        self.assertTrue([x for x in plan if x.startswith("  light: no git hook dispatcher")], plan)
+        local = json.loads((self.root / "_echo/local/unit.json").read_text(encoding="utf-8"))
+        self.assertEqual((local["configure"], local["disable"]),
+                         ({"core": {"git_hooks": False}}, ["agents:agent-files"]))
+        self.assertEqual(self.run_client("notes", "add", "hi").returncode, 0)
+        r = self.run_client("sync")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.hooks_of(self.root), hooks)
+        self.assert_no_agent_files(self.root)
+
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "--no-verify", "-m", "echo")
+        clone = self.tmp / "clone"
+        git(self.tmp, "clone", "-q", str(self.root), str(clone))
+        theirs = self.own_hooks(clone)
+        inst, plan = self.recording()
+        inst.attach(clone)  # a colleague's
+        self.assertTrue([x for x in plan if x.startswith("  light:")], plan)
+        self.assertEqual(self.hooks_of(clone), theirs)
+        self.assert_no_agent_files(clone)
+
+        inst, plan = self.recording()
+        inst.use(self.root, {"release": "2.0.0"})
+        self.assertTrue([x for x in plan if x.startswith("  light:")], plan)
+        self.assertEqual(self.pin()["units"]["notes"]["from"], "release:2.0.0")
+        self.assertEqual(self.hooks_of(self.root), hooks)
+        self.assert_no_agent_files(self.root)
+
+        inst, plan = self.recording()
+        inst.remove(self.root, data=False)
+        self.assertTrue([x for x in plan if "the hooks folder is not touched" in x], plan)
+        self.assertEqual(self.hooks_of(self.root), hooks)
+        self.assertFalse((self.root / "_echo/client").exists())
+
+    def test_git_hooks_off_in_the_projects_unit_keeps_the_hooks_folder_and_the_agent_files_are_written(self):
+        self.publish("1.0.0", self.notes("a"), extra=(self.agents(),))
+        hooks = self.own_hooks(self.root)
+        own = self.root / "_echo/local"
+        own.mkdir(parents=True)
+        (own / "unit.json").write_text(json.dumps({
+            "name": "local", "description": "mine.", "api": 1, "requires": {"notes": ">=1", "agents": ">=1"},
+            "configure": {"core": {"git_hooks": False}}}), encoding="utf-8")
+        inst, plan = self.recording()
+        inst.init(self.root, {"release": "1.0.0"}, None)
+        self.assertIn("  agent files (sync); git hooks are off (configure.core.git_hooks): the hooks folder is not "
+                      "touched", plan)
+        self.assertEqual(self.hooks_of(self.root), hooks)
+        self.assertIn("line", (self.root / "AGENTS.md").read_text(encoding="utf-8"))
+
+    def test_a_git_hooks_setting_that_is_no_boolean_is_refused_before_anything(self):
+        self.publish("1.0.0", self.notes("a"))
+        own = self.root / "_echo/local"
+        own.mkdir(parents=True)
+        (own / "unit.json").write_text(json.dumps({
+            "name": "local", "description": "mine.", "api": 1, "requires": {"notes": ">=1"},
+            "configure": {"core": {"git_hooks": "false"}}}), encoding="utf-8")
+        hooks = self.own_hooks(self.root)
+        with self.assertRaisesRegex(EchoError, "git_hooks is true or false"):
+            self.yes.init(self.root, {"release": "1.0.0"}, None)
+        self.assertEqual(self.hooks_of(self.root), hooks)
+        self.assertFalse((self.root / "_echo/client").exists())
+
+    def test_light_is_refused_for_an_echo_without_it(self):
+        src = self.tmp / "older-core"
+        shutil.copytree(self.core.path / "py" / "echo", src / "src")
+        data = json.loads((self.core.path / "unit.json").read_text(encoding="utf-8"))
+        del data["settings"]["schema"]["properties"]["git_hooks"]
+        (src / "unit.json").write_text(json.dumps(data), encoding="utf-8")
+        older = units.read(src)
+        older.hash, older.path = build.build(older, {"core": older}, set(), self.tmp / "older-store")
+        self.publish("1.0.0", self.notes("a"), core=older)
+        with self.assertRaisesRegex(EchoError, "has no light mode"):
+            self.yes.init(self.root, {"release": "1.0.0"}, ["notes"], light=True)
+        self.assertFalse((self.root / "_echo").exists())
+
+    def test_echo_install_init_takes_light(self):
+        self.publish("1.0.0", self.notes("a"))
+        self.run_get_echo("1.0.0")
+        hooks = self.own_hooks(self.root)
+        r = self.run_echo_install("init", "--light", "--release", "1.0.0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.hooks_of(self.root), hooks)
+        local = json.loads((self.root / "_echo/local/unit.json").read_text(encoding="utf-8"))
+        self.assertEqual(local["configure"], {"core": {"git_hooks": False}})
+        self.assertNotIn("disable", local)  # no agents in that set
 
 if __name__ == "__main__":
     unittest.main()

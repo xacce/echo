@@ -1,7 +1,7 @@
 {
   "name": "core",
   "description": "The runtime: build, store, pin, points, data, echo.api. Knows no bundle.",
-  "api": 1,
+  "api": 2,
   "python": {"version": ">=3.11"},
   "exports": {"modules": ["api", "testkit"]},
   "points": {
@@ -24,6 +24,8 @@
   "settings": {
     "schema": {"type": "object", "additionalProperties": false,
                "properties": {
+                 "git_hooks": {"type": "boolean", "default": true,
+                               "description": "echo-install puts its dispatcher into the clone's git hooks; false: it leaves the hooks folder alone, so echo's git-* points never run (`echo-install init --light`)"},
                  "release_key": {"type": "string", "default": "",
                                  "description": "the private key `echo release` signs with (its public key is in core/src/allowed_signers.txt)"}
                }},

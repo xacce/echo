@@ -23,13 +23,49 @@ REPO = "https://github.com/xacce/echo"
 CLIENT = Path(__file__).resolve().parent / "client.py"
 STUB_MARK = "# echo: hook dispatcher"
 OLD_STUB_MARK = "# echo: trigger stub"
+AGENT_FILES_ID = "agents:agent-files"  # what `init --light` puts into local's `disable` when agents is in the set
 USAGE = """usage: echo-install get <version>
-       echo-install init [--release V | --commit SHA [--repo URL]] [--units a,b,...]
+       echo-install init [--release V | --commit SHA [--repo URL]] [--units a,b,...] [--light]
        echo-install import [--release V | --commit SHA [--repo URL]] [--units a,b,...]   (once, an echo 1 project)
        echo-install attach
        echo-install use <version | commit SHA [--repo URL]>
        echo-install remove [--data]
        echo-install self <version>"""
+
+
+def local_unit(root: Path) -> dict:
+    """The project's own unit.json as written ({} when there is none). Read by the installer itself: what it says about
+    the hooks folder holds before the set's core runs."""
+    path = root / "_echo" / "local" / "unit.json"
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as e:
+        raise EchoError(f"{path}: {e}")
+    if not isinstance(doc, dict):
+        raise EchoError(f"{path}: not a JSON object")
+    return doc
+
+
+def git_hooks_wanted(doc: dict) -> bool:
+    """core's setting `git_hooks` as `doc` (a local unit) sets it; unset: true."""
+    configure = doc.get("configure")
+    core = configure.get("core") if isinstance(configure, dict) else None
+    value = core.get("git_hooks", True) if isinstance(core, dict) else True
+    if not isinstance(value, bool):
+        raise EchoError(f"_echo/local/unit.json: configure.core.git_hooks is true or false, not {json.dumps(value)}")
+    return value
+
+
+def side_line(doc: dict, pin_units: dict | None = None) -> str:
+    """The plan's line on what a command puts into the project beside `_echo/`; `pin_units`: the set's, when known."""
+    if git_hooks_wanted(doc):
+        return "  git hook dispatcher, agent files (sync)"
+    if AGENT_FILES_ID in doc.get("disable", []) or (pin_units is not None and "agents" not in pin_units):
+        return ("  light: no git hook dispatcher (the hooks folder is not touched), no echo line in CLAUDE.md / "
+                "AGENTS.md, no agent session hook, no agent skills")
+    return "  agent files (sync); git hooks are off (configure.core.git_hooks): the hooks folder is not touched"
 
 
 class Installer:
@@ -179,31 +215,52 @@ class Installer:
                 "units": {n: entries[n] for n in names if n != "core"}}
 
     def init(self, root: Path, source: dict, wanted: list[str] | None, asked: bool = False,
-             attach: bool = True) -> None:
+             attach: bool = True, light: bool = False) -> None:
         """asked: the person agreed to it already (import asks once for all of it); attach: False when import attaches
-        after the units took echo 1's data (its agent files among them, before sync writes echo 2's)."""
+        after the units took echo 1's data (its agent files among them, before sync writes echo 2's); light: no git
+        hooks and no agent files, said in local's unit.json so that every later command keeps it."""
         client = root / "_echo" / "client"
         if (client / "echo.pin").exists():
             raise EchoError(f"{root} already has echo: echo-install attach or use")
         offered = self.resolve(source)
         local = root / "_echo" / "local" / "unit.json"
-        if wanted is None and local.exists():  # the project ships its unit: it says what it requires
-            wanted = list(json.loads(local.read_text(encoding="utf-8")).get("requires", {}))
+        shipped = local.exists()
+        doc = local_unit(root)
+        if wanted is None and shipped:  # the project ships its unit: it says what it requires
+            wanted = list(doc.get("requires", {}))
         wanted = wanted if wanted is not None else list(offered["units"])
         pin = self.pin_for(offered, wanted)
+        if not shipped:
+            req = {n: f">={pin['units'][n]['api']}" for n in wanted}
+            doc = {"name": "local", "description": "This project's own unit.", "api": 1, "requires": req}
+        changed = self._lighten(doc, pin) if light else []
         plan = [f"init echo in {root}:", f"  {client / 'echo.py'}, {client / 'echo.pin'}",
                 f"  {root / '_echo/local/unit.json'} requiring {', '.join(wanted) or 'nothing'}",
-                "  git hook dispatcher, agent files (sync)"]
+                *(f"  {root / '_echo/local/unit.json'}: {c}" for c in changed),
+                side_line(doc, pin["units"])]
         if not asked:
             self.ask(plan)
         self._write_client(root, pin)
-        if not local.exists():
+        if not shipped or changed:
             local.parent.mkdir(parents=True, exist_ok=True)
-            req = {n: f">={pin['units'][n]['api']}" for n in wanted}
-            local.write_text(json.dumps({"name": "local", "description": "This project's own unit.", "api": 1,
-                                         "requires": req}, indent=2) + "\n", encoding="utf-8", newline="\n")
+            local.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
         if attach:
             self._attach(root, pin)
+
+    def _lighten(self, doc: dict, pin: dict) -> list[str]:
+        """Put the light choice into local's `doc`; returns what changed there."""
+        core = trees.installed("core", pin["core"], [self.store])
+        if "git_hooks" not in core.data.get("settings", {}).get("schema", {}).get("properties", {}):
+            raise EchoError("that echo has no light mode (its core has no setting git_hooks): take a newer one, or "
+                            "init without --light")
+        changed = []
+        if git_hooks_wanted(doc):
+            doc.setdefault("configure", {}).setdefault("core", {})["git_hooks"] = False
+            changed.append("configure.core.git_hooks = false")
+        if "agents" in pin["units"] and AGENT_FILES_ID not in doc.get("disable", []):
+            doc.setdefault("disable", []).append(AGENT_FILES_ID)
+            changed.append(f"disable {AGENT_FILES_ID}")
+        return changed
 
     def import_v1(self, root: Path, source: dict, wanted: list[str] | None) -> None:
         """Once: an echo 1 project to echo 2. Its `_echo/` moves out of the worktree (to the clone's
@@ -217,7 +274,7 @@ class Installer:
             raise EchoError(f"{old}: not an echo 1 _echo/ (no echo.py, or echo 2's client is there already)")
         moved = common_dir(root) / "echo" / "v1" / time.strftime("%Y%m%d-%H%M%S") / "_echo"
         self.ask([f"import echo 1 of {root} into echo 2:", f"  {old} moves to {moved} (kept, out of the worktree)",
-                  f"  {old / 'client'}, {old / 'local/unit.json'}, git hook dispatcher, agent files (sync)",
+                  f"  {old / 'client'}, {old / 'local/unit.json'}", side_line(local_unit(root)),
                   "  every unit takes its data and settings from the old _echo/; you commit the result"])
         moved.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(old), str(moved))
@@ -279,7 +336,7 @@ class Installer:
             raise EchoError(f"{root}: no _echo/client/echo.pin: echo-install init")
         missing = self._missing(pin)
         self.ask([f"attach {root} to echo:", *(f"  install {m}" for m in missing),
-                  "  git hook dispatcher, agent files (sync)"])
+                  side_line(local_unit(root), pin["units"])])
         for source in {self._source(pin[k] if k == "core" else pin["units"][k]) for k in missing}:
             self.resolve(json.loads(source))
         self._attach(root, pin)
@@ -304,7 +361,8 @@ class Installer:
     def _attach(self, root: Path, pin: dict) -> None:
         sets.write({"set": 1, "core": pin["core"], "units": pin["units"]}, self.store)
         self._env(pin)
-        self._hooks(root, pin)
+        if git_hooks_wanted(local_unit(root)):
+            self._hooks(root, pin)
         r = self._client(root, "sync")
         if r.returncode != 0:
             raise EchoError(f"sync failed:\n{r.stderr}")
@@ -367,6 +425,7 @@ class Installer:
         if not (local / "unit.json").is_file():
             raise EchoError(f"{local / 'unit.json'} is missing: it lists the bundles the project uses")
         new = self.pin_for(offered, sorted(units.read(local).requires))
+        doc = local_unit(root)
         common = common_dir(root)
         plan = self._migrations(root, common, old, new)
         was = {"core": old["core"], **old["units"]}
@@ -379,6 +438,7 @@ class Installer:
                     for n, e in {"core": new["core"], **new["units"]}.items()
                     if (was.get(n) or {}).get("hash") != e["hash"]),
                   *(f"  {n}: dropped" for n in was if n not in new["units"] and n != "core"),
+                  *([] if git_hooks_wanted(doc) else [side_line(doc, new["units"])]),
                   *(f"  migrate {s.id}: format {a} -> {b}" for s, a, b in plan)])
         work = common / "echo" / "use" / time.strftime("%Y%m%d%H%M%S")
         journal = work / "journal.json"
@@ -450,9 +510,15 @@ class Installer:
 
     def remove(self, root: Path, data: bool) -> None:
         targets = [root / "_echo" / "client"] + ([root / "_echo" / "data"] if data else [])
-        self.ask([f"remove echo from {root}:", *(f"  delete {t}" for t in targets), "  git hook dispatcher"])
+        try:
+            hooked = git_hooks_wanted(local_unit(root))
+        except EchoError:  # a broken local unit does not keep echo in the project: only echo's own stubs go
+            hooked = True
+        self.ask([f"remove echo from {root}:", *(f"  delete {t}" for t in targets),
+                  "  git hook dispatcher" if hooked else
+                  "  git hooks are off (configure.core.git_hooks): the hooks folder is not touched"])
         hooks = Path(git(root, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
-        for p in sorted(hooks.iterdir()) if hooks.is_dir() else []:
+        for p in sorted(hooks.iterdir()) if hooked and hooks.is_dir() else []:
             if p.is_file() and not p.name.endswith(".local") and STUB_MARK in p.read_text(encoding="utf-8",
                                                                                          errors="replace"):
                 p.unlink()
@@ -525,10 +591,13 @@ def main(home: Path, argv: list[str], confirm=owner_confirm) -> int:
         elif cmd == "init":
             repo, release, commit = _take(args, "--repo"), _take(args, "--release"), _take(args, "--commit")
             wanted = _take(args, "--units")
+            light = "--light" in args
+            if light:
+                args.remove("--light")
             source = {"release": release} if release else {"commit": commit, "repo": repo} if commit else None
             if source is None or args:
                 raise EchoError("init needs --release V or --commit SHA")
-            inst.init(root, source, wanted.split(",") if wanted is not None else None)
+            inst.init(root, source, wanted.split(",") if wanted is not None else None, light=light)
         elif cmd == "import":
             repo, release, commit = _take(args, "--repo"), _take(args, "--release"), _take(args, "--commit")
             wanted = _take(args, "--units")

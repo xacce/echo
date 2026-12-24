@@ -1,0 +1,2 @@
+bump: minor
+`echo-install init --light`: echo in a project without its git hooks, lines in CLAUDE.md / AGENTS.md, agent session hook and agent skills. The choice is in the project's `_echo/local/unit.json` (core setting `git_hooks: false`, `disable: ["agents:agent-files"]`), so `attach`, `use` and `sync` keep it. Every machine that attaches such a project needs `echo-install` of this release or later (`echo-install self <release>`).

@@ -1,0 +1,8 @@
+{
+ "task": 632,
+ "chain": "chain/repair-631",
+ "areas": [],
+ "tests": [
+  "echo:agents/test_agents.AgentJobTests.test_the_agent_gets_its_job_and_stays_on_the_caller_s_set"
+ ]
+}

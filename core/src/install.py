@@ -58,14 +58,15 @@ def git_hooks_wanted(doc: dict) -> bool:
     return value
 
 
-def beside(doc: dict, names) -> str:
-    """For a plan: what a command puts into the project beside `_echo/`; `names`: the units of the set."""
+def beside(doc: dict, pin_units: dict | None = None) -> str:
+    """Import asks before resolving the pin, so its plan cannot rule out indirect dependencies."""
     if git_hooks_wanted(doc):
         return "git hook dispatcher, agent files (sync)"
-    if AGENT_FILES_ID in doc.get("disable", []) or "agents" not in names:
+    if AGENT_FILES_ID in doc.get("disable", []) or (pin_units is not None and "agents" not in pin_units):
         return ("light: no git hook dispatcher (the hooks folder is not touched), no echo line in CLAUDE.md / "
                 "AGENTS.md, no agent session hook, no agent skills")
-    return "agent files (sync); git hooks are off (configure.core.git_hooks): the hooks folder is not touched"
+    files = "sync writes agent files if agents is in the set" if pin_units is None else "agent files (sync)"
+    return f"{files}; git hooks are off (configure.core.git_hooks): the hooks folder is not touched"
 
 
 class Installer:
@@ -274,9 +275,8 @@ class Installer:
             raise EchoError(f"{old}: not an echo 1 _echo/ (no echo.py, or echo 2's client is there already)")
         moved = common_dir(root) / "echo" / "v1" / time.strftime("%Y%m%d-%H%M%S") / "_echo"
         doc = local_unit(root)
-        names = wanted if wanted is not None else doc.get("requires", {})
         self.ask([f"import echo 1 of {root} into echo 2:", f"  {old} moves to {moved} (kept, out of the worktree)",
-                  f"  {old / 'client'}, {old / 'local/unit.json'}, {beside(doc, names)}",
+                  f"  {old / 'client'}, {old / 'local/unit.json'}, {beside(doc)}",
                   "  every unit takes its data and settings from the old _echo/; you commit the result"])
         moved.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(old), str(moved))

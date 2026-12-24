@@ -701,11 +701,34 @@ class InstallTests(testkit.TestCase):
                 paths = f"  {old / 'client'}, {old / 'local/unit.json'}, "
                 line = next(x for x in plan if x.startswith(paths))[len(paths):]
                 if off:
-                    self.assertTrue(line.startswith("light: no git hook dispatcher"), line)
+                    self.assertIn("git hooks are off", line)
+                    self.assertIn("sync writes agent files if agents is in the set", line)
                     self.assertEqual(self.hooks_of(root), hooks)
                 else:
                     self.assertEqual(line, "git hook dispatcher, agent files (sync)")
                     self.assertIn(install.STUB_MARK, (root / ".git/hooks/pre-commit").read_text(encoding="utf-8"))
+
+    def test_import_accounts_for_agents_required_indirectly(self):
+        notes = self.importing_notes("a") / "unit.json"
+        manifest = json.loads(notes.read_text(encoding="utf-8"))
+        manifest["requires"] = {"agents": ">=1"}
+        notes.write_text(json.dumps(manifest), encoding="utf-8")
+        self.publish("1.0.0", notes.parent, extra=(self.agents(),))
+        self.echo1()
+        local = self.root / "_echo/local"
+        local.mkdir()
+        doc = {"name": "local", "description": "mine.", "api": 1, "requires": {"notes": ">=1"},
+               "configure": {"core": {"git_hooks": False}}}
+        (local / "unit.json").write_text(json.dumps(doc), encoding="utf-8")
+        hooks = self.own_hooks(self.root)
+        inst, plan = self.recording()
+        inst.import_v1(self.root, {"release": "1.0.0"}, ["notes"])
+        self.assertIn("sync writes agent files if agents is in the set", plan[2])
+        self.assertNotIn("light:", plan[2])
+        self.assertTrue((self.root / "CLAUDE.md").is_file())
+        self.assertEqual(self.hooks_of(self.root), hooks)
+        doc["disable"] = ["agents:agent-files"]
+        self.assertTrue(install.beside(doc).startswith("light:"))
 
 
 if __name__ == "__main__":

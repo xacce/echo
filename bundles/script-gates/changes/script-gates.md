@@ -1,0 +1,4 @@
+bump: minor
+A new unit, `script-gates` (requires only `gates`): a validator that is a script runs in `gates run`. It needs no agents unit, CLI or login. A project that does not require it sees no change.
+A validator is two files right in `script-validators/` of a unit, the project's own in `_echo/local/script-validators/`: `<name>.json` (passport: `kinds`, `grades`, `description`, optional `extensions` and `exclude`) and `<name>.py`. Nothing is written in unit.json. `explain script-gates:validators` gives the script's input and output.
+The project's `configure.script-gates`: `validators.<name>` with `enabled`, `paths`, `exclude`, `settings` (handed to the script), and `timeout` (seconds one script may run, 600; null: no limit). `disable` and `override` work on the two files; disabling either turns the validator off.

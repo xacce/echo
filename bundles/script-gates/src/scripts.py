@@ -1,0 +1,234 @@
+"""The kind of gate `script-gates:scripts`: every script validator of the set, each a process of its own.
+
+The point `script-gates:validators` describes the two files of a validator and what its script reads and writes. A
+validator that cannot be run, or whose answer cannot be trusted, is never dropped: it comes back in `unchecked`.
+"""
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from pathlib import Path
+
+POINT = "script-gates:validators"
+PASSPORT, SCRIPT = ".json", ".py"
+REQUIRED = ("kinds", "grades", "description")
+OPTIONAL = ("extensions", "exclude")
+RECORD = ("path", "kind", "grade", "why")
+SHOWN = 5  # bad records and lines of stderr a reason quotes; all of both are in the run's logs
+
+
+@dataclass(frozen=True)
+class Validator:
+    name: str
+    passport: dict
+    script: Path
+
+
+class Broken(Exception):
+    """Why a validator cannot be run."""
+
+
+def run(api, payload) -> dict:
+    """The answer to `gates:kinds`."""
+    only, said = payload["only"], api.settings["validators"]
+    found = _validators(api)
+    held, violations, unchecked = [], [], []
+    for name in sorted(found.keys() | said.keys()):
+        if only is not None and name not in only:
+            continue
+        if name not in found:
+            unchecked.append({"validator": name, "why": "configure.script-gates.validators names it, no unit has a "
+                                                        "validator of this name"})
+            continue
+        own = said.get(name, {})
+        if not own.get("enabled", True):
+            continue
+        held.append(name)
+        try:
+            validator = _load(api, name, found[name])
+            if own.get("paths") == []:
+                raise Broken(f"configure.script-gates.validators.{name}.paths is empty: name what it covers, or set "
+                             f"enabled: false")
+        except Broken as e:
+            unchecked.append({"validator": name, "why": str(e)})
+            continue
+        entries = [e for e in payload["entries"] if _covers(validator.passport, own, e["path"])]
+        if not entries:
+            continue
+        given = {"root": str(api.project.root), "entries": entries, "all_files": payload["files"],
+                 "settings": own.get("settings", {})}
+        records, why = _execute(api, validator, given, Path(payload["out"]))
+        violations += records
+        if why:
+            unchecked.append({"validator": name, "why": why})
+    return {"validators": held, "violations": violations, "unchecked": unchecked}
+
+
+# what the set holds ------------------------------------------------------------------------------------------------
+
+def _validators(api) -> dict[str, dict[str, dict[str, tuple[str, Path]]]]:
+    """name -> unit -> {".json"/".py": (file id, file)}. A validator one of whose files the project disabled is off."""
+    found: dict = {}
+    for fid, path in api.point(POINT).files():
+        unit, _, rel = fid.partition(":")
+        rel = rel.partition("/")[2]
+        name, suffix = os.path.splitext(rel)
+        if "/" not in rel and suffix in (PASSPORT, SCRIPT):
+            found.setdefault(name, {}).setdefault(unit, {})[suffix] = (fid, path)
+    for name, units in list(found.items()):
+        for unit, files in list(units.items()):
+            # One half listed and the other beside it: `disable` left that one out.
+            if len(files) == 1 and next(iter(files.values()))[1].with_suffix(
+                    SCRIPT if PASSPORT in files else PASSPORT).is_file():
+                del units[unit]
+        if not units:
+            del found[name]
+    return found
+
+
+def _shown(api, fid: str, path: Path) -> str:
+    """The project's own file by its path, a unit's by its id."""
+    try:
+        return path.resolve().relative_to(Path(api.project.root).resolve()).as_posix()
+    except ValueError:
+        return fid
+
+
+def _load(api, name: str, units: dict) -> Validator:
+    if len(units) > 1:
+        files = ", ".join(_shown(api, *file) for unit in sorted(units) for _, file in sorted(units[unit].items()))
+        raise Broken(f"{len(units)} units give a validator of this name ({files}): a name is one unit's, disable the "
+                     f"others' files")
+    (files,) = units.values()
+    if len(files) == 1:
+        (suffix, file), = files.items()
+        missing = SCRIPT if suffix == PASSPORT else PASSPORT
+        raise Broken(f"{_shown(api, *file)} has no {name}{missing} beside it: a validator is both files")
+    where = _shown(api, *files[PASSPORT])
+    try:
+        passport = json.loads(files[PASSPORT][1].read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        raise Broken(f"{where}: {e}") from None
+    problems = _problems(passport)
+    if problems:
+        raise Broken(f"{where}: {'; '.join(problems)}")
+    return Validator(name, passport, files[SCRIPT][1])
+
+
+def _problems(passport) -> list[str]:
+    if not isinstance(passport, dict):
+        return ["a passport is a JSON object"]
+    out = [f"unknown key {key!r}" for key in passport if key not in REQUIRED + OPTIONAL]
+    out += [f"missing key {key!r}" for key in REQUIRED if key not in passport]
+    for key in ("kinds", "grades", "extensions", "exclude"):
+        if key not in passport:
+            continue
+        value = passport[key]
+        if not isinstance(value, list) or any(not isinstance(v, str) or not v for v in value):
+            out.append(f"{key!r} is a list of strings")
+        elif not value and key != "exclude":
+            out.append(f"{key!r} is empty")
+    if "description" in passport and not isinstance(passport["description"], str):
+        out.append("'description' is a string")
+    return out
+
+
+# what a validator is given -----------------------------------------------------------------------------------------
+
+def _matches(path: str, patterns: list[str]) -> bool:
+    """A pattern is a path, a folder or a glob from the root; `*` crosses folders, case counts on every system."""
+    return any(path == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") or fnmatchcase(path, p)
+               for p in patterns)
+
+
+def _covers(passport: dict, own: dict, path: str) -> bool:
+    extensions = passport.get("extensions")
+    if extensions is not None and not path.lower().endswith(tuple(e.lower() for e in extensions)):
+        return False
+    if "paths" in own and not _matches(path, own["paths"]):
+        return False
+    return not _matches(path, passport.get("exclude", []) + own.get("exclude", []))
+
+
+# the process -------------------------------------------------------------------------------------------------------
+
+def _environment(api) -> dict:
+    """UTF-8 whatever the machine's locale says, and the packages the set's units declare."""
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    packages = api.machine / "store" / "env"
+    deps = [p for p in sys.path if Path(p).parent == packages]
+    if deps:
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [*deps, env.get("PYTHONPATH")]))
+    return env
+
+
+def _execute(api, validator: Validator, given: dict, out: Path) -> tuple[list[dict], str | None]:
+    """(its valid violations, why they are not the whole answer). The three streams are files of the run's logs: a
+    process the script leaves behind cannot hold the run open."""
+    out.mkdir(parents=True, exist_ok=True)
+    stdin, stdout, stderr = (out / f"{validator.name}.{end}" for end in ("in.json", "out.jsonl", "log"))
+    stdin.write_text(json.dumps(given), encoding="utf-8")
+    timeout, late = api.settings["timeout"], False
+    try:
+        with stdin.open("rb") as i, stdout.open("wb") as o, stderr.open("wb") as e:
+            with subprocess.Popen([api.python(), str(validator.script)], cwd=api.project.root,
+                                  env=_environment(api), stdin=i, stdout=o, stderr=e) as process:
+                try:
+                    process.wait(timeout)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    late = True
+    except OSError as e:
+        return [], f"cannot be started: {e}"
+    records, bad = _records(validator, stdout.read_bytes(), set(given["all_files"]))
+    reasons = []
+    if late:
+        reasons.append(f"stopped after {timeout} seconds (configure.script-gates.timeout)")
+    elif process.returncode != 0:
+        said = stderr.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+        reasons.append("\n".join([f"exit code {process.returncode}", *said[-SHOWN:]]))
+    if bad:
+        count = f"{len(bad)} bad record{'s' if len(bad) > 1 else ''}"
+        reasons.append("\n".join([f"{count} in its output:", *bad[:SHOWN]]))
+    return records, "\n".join(reasons) or None
+
+
+def _records(validator: Validator, data: bytes, files: set[str]) -> tuple[list[dict], list[str]]:
+    records, bad = [], []
+    for number, raw in enumerate(data.removeprefix(b"\xef\xbb\xbf").split(b"\n"), 1):
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            bad.append(f"line {number}: not a line of UTF-8 JSON")
+            continue
+        wrong = _wrong(validator.passport, record, files)
+        if wrong:
+            bad.append(f"line {number}: {wrong}")
+        else:
+            records.append({"validator": validator.name, "line": record.get("line"),
+                            **{key: record[key] for key in RECORD}})
+    return records, bad
+
+
+def _wrong(passport: dict, record, files: set[str]) -> str | None:
+    if not isinstance(record, dict):
+        return "not an object"
+    unknown = sorted(record.keys() - {*RECORD, "line"})
+    if unknown:
+        return f"unknown key {', '.join(map(repr, unknown))}"
+    missing = [key for key in RECORD if not isinstance(record.get(key), str) or not record[key]]
+    if missing:
+        return f"{', '.join(map(repr, missing))}: a non-empty string is needed"
+    line = record.get("line")
+    if line is not None and (type(line) is not int or line < 1):
+        return f"line {line!r}: lines are numbers from 1"
+    if record["path"] not in files:
+        return f"{record['path']!r} is no file of the project, as all_files spells it"
+    for key, listed in (("kind", "kinds"), ("grade", "grades")):
+        if record[key] not in passport[listed]:
+            return f"unknown {key} {record[key]!r}: its passport has {', '.join(passport[listed])}"
+    return None

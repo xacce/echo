@@ -22,6 +22,7 @@ from urllib.parse import quote
 from echo.testkit import TestCase, environ, module
 
 server = module("studio.server")
+calls = module("studio.calls")
 beacon = module("studio.beacon")
 cli = module("studio.cli")
 sharing = module("studio.sharing")
@@ -189,6 +190,239 @@ class StudioServerTests(TestCase):
 
     def test_second_server_on_the_port_fails(self):
         self.assertEqual(server.serve(self.api), 1)
+
+
+# Fixture units of a slow project: a read writes a line per process into `began` and answers once `go` is there; a
+# runner whose start detaches a process of its own and, while `hang` is there, does not return.
+SLOW = {"tasks": ("list statuses log", '''import json, os, time
+from pathlib import Path
+
+
+def list(api, argv):
+    with open("began", "a") as f:
+        f.write(f"{os.getpid()}\\n")
+    while not Path("go").exists():
+        time.sleep(0.05)
+    print(json.dumps([{"pid": os.getpid()}]))
+
+
+def statuses(api, argv):
+    print(json.dumps({"statuses": []}))
+
+
+log = statuses
+'''), "runner": ("start stop", '''import os, sys, time
+from pathlib import Path
+
+CHILD = "import os, sys, time; open(sys.argv[1] + '.tmp', 'w').write(str(os.getpid())); " \\
+        "os.replace(sys.argv[1] + '.tmp', sys.argv[1]); time.sleep(300)"
+
+
+def start(api, argv):
+    Path("starter").write_text(str(os.getpid()))
+    print(api.detach([sys.executable, "-c", CHILD, str(Path("runner").resolve())]) or "started")
+    while Path("hang").exists():
+        time.sleep(0.05)
+    return 0
+
+
+def stop(api, argv):
+    print("asked")
+''')}
+
+
+def alive(pid: int) -> bool:
+    """The process runs: an ended one nobody waited for yet (a zombie) does not."""
+    if os.name == "nt":
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True,
+                           errors="replace")
+        return f'"{pid}"' in r.stdout
+    r = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True)
+    return bool(r.stdout.strip()) and not r.stdout.strip().startswith("Z")
+
+
+def until(fact, what: str, seconds: float = 60):
+    """What `fact` returns once it is true."""
+    end = time.time() + seconds
+    while not (got := fact()):
+        if time.time() > end:
+            raise AssertionError(f"never: {what}")
+        time.sleep(0.05)
+    return got
+
+
+def pid_in(file: Path) -> int:
+    return int(until(lambda: file.exists() and file.read_text().strip(), f"{file.name} written"))
+
+
+@tags("cpu-low")
+class SlowProjectTests(TestCase):
+    """A project slower than whoever asks: one process per distinct read, and none left behind by a timeout."""
+
+    def setUp(self):
+        tmp, units = self.temp_root(), []
+        for name, (commands, code) in SLOW.items():
+            u = tmp / name
+            (u / "src").mkdir(parents=True)
+            (u / "unit.json").write_text(json.dumps({
+                "name": name, "description": "a fixture: a slow project.", "api": 1,
+                "commands": {c: f"fx:{c}" for c in commands.split()}}), encoding="utf-8")
+            (u / "src" / "fx.py").write_text(code, encoding="utf-8")
+            units.append(u)
+        self.p = self.project(units=["studio"], extra=units)
+        self.port = free_port()
+        machine(self.p, port=self.port, autostart=False)
+        self.enterContext(environ({"ECHO_HOME": str(self.p.home)}))
+        api, self.root = self.p.api("studio"), self.p.root
+        t = threading.Thread(target=server.serve, args=(api,), daemon=True)
+        t.start()
+        self.addCleanup(stop_server, self.port, t)
+        self.assertTrue(beacon.wait(api, 10, up=True), "the server does not answer")
+        request(self.port, "POST", "/api/beat", {"root": str(self.root), "python": sys.executable})
+        self.r = server.DB(api.store("runners").path / "studio.db").get(str(self.root))
+        self.addCleanup((self.root / "go").touch)  # no read of a failed test waits on
+
+    def ask(self, answers: list) -> threading.Thread:
+        """/api/tasks asked in a thread of its own, its tasks added to `answers`."""
+        t = threading.Thread(target=lambda: answers.append(
+            request(self.port, "GET", "/api/tasks?root=" + quote(str(self.root)))[1]["tasks"]), daemon=True)
+        t.start()
+        self.addCleanup(t.join, 60)
+        return t
+
+    def began(self) -> int:
+        file = self.root / "began"
+        return len(file.read_text().splitlines()) if file.exists() else 0
+
+    def joined(self, n: int) -> None:
+        """`n` askers have come for the tasks list."""
+        until(lambda: self.asked.count("list") >= n, f"{n} askers")
+
+    def watch_askers(self) -> None:
+        self.asked, get = [], server.READS.get
+
+        def counted(root, args, run):
+            self.asked.append(args[3])
+            return get(root, args, run)
+        self.enterContext(mock.patch.object(server.READS, "get", counted))
+
+    def test_identical_reads_in_flight_share_one_process(self):
+        self.watch_askers()
+        answers = []
+        threads = [self.ask(answers) for _ in range(5)]
+        self.joined(5)
+        until(self.began, "the read began")
+        (self.root / "go").touch()
+        for t in threads:
+            t.join(60)
+        self.assertEqual((len(answers), self.began()), (5, 1), answers)
+        self.assertEqual(answers, [answers[0]] * 5)
+        self.ask(answers).join(60)  # answered: the next one asks the project again
+        self.assertEqual(self.began(), 2)
+
+    def test_a_read_asked_after_a_change_never_joins_one_begun_before(self):
+        answers, threads = [], []
+        for n, action in enumerate(("start", "stop", "forget"), 1):
+            threads.append(self.ask(answers))
+            until(lambda: self.began() == n, f"read {n} began, after the change before it")
+            code, body = request(self.port, "POST", f"/api/runners/{action}", {"root": str(self.root)})
+            self.assertEqual(code, 200, body)
+            if action == "start":
+                self.kill_later(pid_in(self.root / "runner"))
+        threads.append(self.ask(answers))
+        until(lambda: self.began() == 4, "the read after the forget began")
+        (self.root / "go").touch()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(len({a[0]["pid"] for a in answers}), 4, answers)  # each got its own process's answer
+
+    def kill_later(self, pid: int) -> None:
+        self.addCleanup(subprocess.run, ["taskkill", "/F", "/PID", str(pid)] if os.name == "nt"
+                        else ["kill", "-9", str(pid)], capture_output=True)
+
+    def timed_out(self, once) -> contextlib.AbstractContextManager:
+        """Calls whose time is up as soon as `once` returns: a real tree at the moment that matters, no guessed
+        seconds."""
+        def wait(tree, timeout):
+            once()
+            raise subprocess.TimeoutExpired(tree.p.args, timeout)
+        return mock.patch.object(calls.Tree, "wait", wait)
+
+    def test_a_timeout_leaves_no_process_of_the_read(self):
+        with self.timed_out(lambda: pid_in(self.root / "began")):
+            got = server.feed(self.r, "tasks", "list")
+        self.assertIn("timed out after 20 seconds", got["error"])
+        pid = pid_in(self.root / "began")  # the unit's command, a process under the client
+        until(lambda: not alive(pid), "the read's process ended", 10)
+
+    def test_a_started_runner_outlives_the_call_and_a_timeout_of_it(self):
+        file, starter = self.root / "runner", self.root / "starter"
+        code, body = request(self.port, "POST", "/api/runners/start", {"root": str(self.root)})
+        self.assertEqual((code, body["ok"]), (200, True), body)
+        first = pid_in(file)
+        self.kill_later(first)
+        for f in (file, starter):
+            f.unlink()
+        (self.root / "hang").touch()  # its starter lives on: the runner is still a child of the call
+        self.addCleanup((self.root / "hang").unlink, missing_ok=True)
+        with self.timed_out(lambda: pid_in(file)):
+            code, body = request(self.port, "POST", "/api/runners/start", {"root": str(self.root)})
+        self.assertEqual(code, 500, body)
+        second = pid_in(file)
+        self.kill_later(second)
+        until(lambda: not alive(pid_in(starter)), "the call's process ended", 10)
+        self.assertEqual((alive(first), alive(second)), (True, True))
+
+
+class CallTests(unittest.TestCase):
+    """calls.py alone, on plain processes."""
+
+    def test_its_output_and_code(self):
+        r = calls.run([sys.executable, "-c", "import sys; print('out'); sys.stderr.write('err'); "
+                                             "sys.exit(3)"], 60)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (3, "out\n", "err"))
+
+    def test_the_call_ends_with_its_client_whoever_still_holds_the_output(self):
+        """A child left behind with the output open: neither an end nor a timeout waits for it."""
+        child = "import time; time.sleep(8)"
+        leave = f"import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', {child!r}]).pid)"
+        began = time.monotonic()
+        r = calls.run([sys.executable, "-c", leave], 60)
+        self.assertLess(time.monotonic() - began, 8)
+        self.assertTrue(r.stdout.strip().isdigit(), r)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            calls.run([sys.executable, "-c", leave + "; import time; time.sleep(60)"], 1)
+        self.assertLess(time.monotonic() - began, 30)
+
+    def test_a_program_that_is_not_there_is_an_os_error(self):
+        with self.assertRaises(OSError):
+            calls.run([str(STATIC / "no-such-program")], 5)
+
+    def test_a_read_that_raises_reaches_every_asker_and_is_over(self):
+        reads, asking, go = calls.Reads(), threading.Event(), threading.Event()
+        got = []
+
+        def fail():
+            asking.set()
+            go.wait(30)
+            raise ValueError("broken")
+
+        def ask():
+            try:
+                reads.get("/p", ("list",), fail)
+            except ValueError as e:
+                got.append(str(e))
+        threads = [threading.Thread(target=ask) for _ in range(2)]
+        for t in threads:
+            t.start()
+        asking.wait(30)
+        self.assertEqual(reads.get("/p", ("other",), lambda: 1), 1)  # another read, another project: their own
+        self.assertEqual(reads.get("/q", ("list",), lambda: 2), 2)
+        go.set()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(got, ["broken", "broken"])
+        self.assertEqual(reads.get("/p", ("list",), lambda: 3), 3)
 
 
 class StartTests(TestCase):
@@ -460,7 +694,8 @@ class PipelineSourceTests(unittest.TestCase):
         self.assertIn('"pipeline", "overview"', studio)  # the first tab
         self.assertIn('url.get("tab") || "pipeline"', studio)  # and the page's first screen
         self.assertIn("/api/status", studio)
-        self.assertNotIn("setInterval(loadPipeline", studio)  # refreshed on load and on the button only
+        self.assertNotRegex(studio, r"every\(\d+, loadPipeline")  # refreshed on load and on the button only
+        self.assertIn("every(8000, loadTasks)", studio)  # how a poll is written
 
 
 @tags("cpu-low")
@@ -1078,11 +1313,32 @@ class PageTests(unittest.TestCase):
         self.assertEqual(got["removedNow"]["remotes"], [4])
         self.assertEqual((got["after"]["remotes"], got["after"]["stale"]), ([4], False))
 
-    def test_an_older_poll_answered_last_never_undoes_a_newer_one(self):
-        got = self.scenario("pollOrder")
-        self.assertEqual(got["asked"], [3, 4])
-        self.assertEqual((got["selected"], got["runnerOfB"], got["shown"]), ("/b2", "/b2", True))  # the pick stays
-        self.assertEqual(got["tasks"], [8])  # the newest tasks read, not 7 or 5 answered after it
+    def test_a_read_slower_than_its_poll_is_asked_once_at_a_time(self):
+        got = self.scenario("slow")
+        once = {"runners": 1, "runners/details": 1, "tasks": 1, "tests": 1}
+        self.assertEqual(got["waiting"], once)  # two minutes of polls, no answer
+        self.assertEqual((got["answered"], got["pause"]), (once, once))  # the next poll is timed from the answer
+        self.assertEqual(got["next"], {k: 2 for k in once})  # a failed read (tasks) goes on as well
+        self.assertEqual(got["most"], 1)
+
+    def test_another_runner_or_studio_is_asked_at_once_whatever_is_in_flight(self):
+        got = self.scenario("slow")
+        api = "/api/remote/3/"
+        self.assertEqual(sorted(got["picked"]), [api + "runners/details?root=%2Fb2", api + "tasks?root=%2Fb2",
+                                                 api + "tests?root=%2Fb2"])
+        self.assertEqual(got["back"], [x.replace("b2", "b") for x in got["picked"]])
+        self.assertEqual(got["studio"], ["/api/remote/4/runners"])
+        self.assertEqual((got["studio_shown"], got["tasks"]), ("4", 0))  # nothing of the reads left landed
+        self.assertGreaterEqual(got["polled"], 2)  # and polling goes on there
+
+    def test_reads_asked_before_a_stop_are_asked_anew_after_it(self):
+        got = self.scenario("change")
+        self.assertEqual((got["before"], got["after"]), ({"runners": 2, "details": 2}, {"runners": 3, "details": 3}))
+        self.assertEqual((got["alive"], got["busy"], got["output"]), (False, False, "stopped"))
+
+    def test_another_tasks_log_is_asked_at_once(self):
+        got = self.scenario("logs")
+        self.assertEqual((got["task"], got["log"]), (8, [{"event": "eight"}]))
 
     def test_every_failing_read_of_what_is_shown_is_in_the_summary_until_read_or_left(self):
         got = self.scenario("failures")

@@ -28,9 +28,11 @@ const REMOTES = [{id: 3, name: "B", url: "http://b:4747"}, {id: 4, name: "C", ur
 const RUNNERS = {"": [{root: "/a", name: "a", alive: true}], 3: [{root: "/b", name: "b", alive: true}],
                  4: [{root: "/c", name: "c", alive: true}]};
 
-// the page with `search` and `storage`; `routes(path, body)`: an answer, a promise of one, or a thrown error
+// the page with `search` and `storage`; `routes(path, body)`: an answer, a promise of one, or a thrown error. Its clock
+// stands still until the scenario moves it (`tick`); a fetch aborted rejects at once, as in a browser
 async function page({search = "", storage = {}, routes = () => undefined}) {
-  const store = {...storage}, calls = [];
+  const store = {...storage}, calls = [], timers = [];
+  let clock = 0;
   const ctx = {
     document: {getElementById: (() => { const els = {}; return (id) => (els[id] ||= element()); })(),
                querySelectorAll: () => [], querySelector: () => null, addEventListener() {}, hidden: false},
@@ -38,7 +40,8 @@ async function page({search = "", storage = {}, routes = () => undefined}) {
     history: {replaceState(a, b, u) { ctx.lastUrl = u; }},
     localStorage: {getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); },
                    removeItem: (k) => { delete store[k]; }},
-    URLSearchParams, console, confirm: () => true, setInterval: () => 0, setTimeout: () => 0,
+    URLSearchParams, AbortController, console, confirm: () => true,
+    setTimeout: (run, ms) => { timers.push({at: clock + ms, run}); return timers.length; },
     FormData: class { constructor(form) { this.values = form.values; } [Symbol.iterator]() { return Object.entries(this.values)[Symbol.iterator](); } },
     fetch: async (url, init) => {
       const body = init && init.body ? JSON.parse(init.body) : undefined;
@@ -51,7 +54,8 @@ async function page({search = "", storage = {}, routes = () => undefined}) {
         else if (remote) answer = RUNNERS[remote[1]] || [];
         else answer = {};
       }
-      const value = await answer;
+      const signal = init && init.signal;
+      const value = await Promise.race([answer, new Promise((_, no) => signal && signal.addEventListener("abort", () => no(new Error("aborted"))))]);
       if (value instanceof Error) throw value;
       return {json: async () => value};
     },
@@ -59,7 +63,19 @@ async function page({search = "", storage = {}, routes = () => undefined}) {
   vm.createContext(ctx);
   for (const f of FILES) vm.runInContext(fs.readFileSync(path.join(STATIC, f), "utf8"), ctx, {filename: f});
   await flush();
-  return {ctx, store, calls, run: (code) => vm.runInContext(code, ctx)};
+  async function tick(ms) {  // every timer due by then, in its order, each with what follows from it
+    const end = clock + ms;
+    for (;;) {
+      const next = timers.filter((t) => t.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!next) break;
+      timers.splice(timers.indexOf(next), 1);
+      clock = next.at;
+      next.run();
+      await flush();
+    }
+    clock = end;
+  }
+  return {ctx, store, calls, tick, run: (code) => vm.runInContext(code, ctx)};
 }
 
 const flush = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
@@ -223,38 +239,80 @@ const SCENARIOS = {
     return {removedNow, after: state(p)};
   },
 
-  // runners and tasks polls answered out of order: the older answer never undoes the newer one (a runner picked from
-  // it, the tasks it brought)
-  async pollOrder() {
-    const task = (id) => ({tasks: [{id, status: "open", deps: [], labels: [], areas: [], type: "t", title: "t" + id}]});
-    const oldList = gate(), tasks = [];
-    let lists = 0;
-    const p = await page({search: "?studio=3&tab=tasks", storage: {"runner@3": "/b"}, routes: (u) => {
-      if (u === "/api/remote/3/runners") {  // the page's own first, then an old poll held, then newer ones with /b2
-        lists += 1;
-        return lists === 1 ? [{root: "/b", alive: true}] : lists === 2 ? oldList.p : [{root: "/b", alive: true}, {root: "/b2", alive: true}];
-      }
-      if (u.startsWith("/api/remote/3/tasks?") && tasks.length < 4) {  // the first answered, the rest held
-        const g = gate();
-        tasks.push(g);
-        return tasks.length === 1 ? task(6) : g.p;
-      }
+  // every feed slower than its poll: one read of a kind in flight, the next only after the answer or the failure;
+  // another runner, Studio or the same runner again is asked at once and the reads left are let go
+  async slow() {
+    const FEEDS = ["runners", "runners/details", "tasks", "tests"];
+    const open = {}, most = {}, held = [];
+    let hold = false;
+    const p = await page({search: "?studio=3&tab=tests", storage: {"runner@3": "/b"}, routes: (u) => {
+      const [path, query] = u.split("?"), kind = path.replace(/^\/api\/(remote\/\d+\/)?/, "");
+      if (!hold || !FEEDS.includes(kind)) return kind === "runners" ? [{root: "/b", alive: true}, {root: "/b2", alive: true}] : undefined;
+      const g = gate(), key = u;
+      open[key] = (open[key] || 0) + 1;
+      most[key] = Math.max(most[key] || 0, open[key]);
+      held.push({kind, open: (v) => { open[key] -= 1; g.open(v); }});
+      return g.p;
+    }});
+    const count = () => Object.fromEntries(FEEDS.map((k) => [k, held.filter((h) => h.kind === k).length]));
+    const list = [{root: "/b", alive: true}, {root: "/b2", alive: true}];
+    hold = true;
+    await p.tick(120000);
+    const out = {waiting: count()};
+    for (const h of held.slice()) h.open(h.kind === "runners" ? list : h.kind === "tasks" ? new Error("down") : {});
+    await flush();
+    out.answered = count();  // the answers alone ask nothing
+    await p.tick(2999);
+    out.pause = count();
+    await p.tick(60000);
+    out.next = count();
+    out.most = Math.max(...Object.values(most));
+    p.calls.length = 0;
+    p.run('select("/b2")');
+    out.picked = p.calls.slice();
+    p.calls.length = 0;
+    p.run('select("/b")');  // back again, the first reads of /b still held by their Studio
+    out.back = p.calls.slice();
+    p.calls.length = 0;
+    p.run('switchStudio("4")');
+    out.studio = p.calls.slice();
+    p.calls.length = 0;
+    hold = false;
+    for (const h of held) h.open(h.kind === "runners" ? [] : {tasks: [{id: 1}]});  // too late for all of them
+    await p.tick(8000);
+    return {...out, studio_shown: state(p).studio, tasks: p.run("everyTask().length"), polled: asked(p, "/api/remote/4/runners")};
+  },
+
+  // reads asked before a stop was done never land after it: they are asked anew, though the old ones never answered
+  async change() {
+    let n = 0, alive = true;
+    const p = await page({search: "?studio=3&tab=overview", storage: {"runner@3": "/b"}, routes: (u) => {
+      if (u === "/api/remote/3/runners/stop") { alive = false; return {ok: true, output: "stopped"}; }
+      if (u === "/api/remote/3/runners") return ++n === 2 ? gate().p : [{root: "/b", alive}];
+      if (u.startsWith("/api/remote/3/runners/details?") && alive && n > 1) return gate().p;
       return undefined;
     }});
-    p.run("loadList(); loadList()");  // the first held, the second answers with /b2
+    await p.tick(6000);  // both polls are on their way
+    const before = {runners: asked(p, "/api/remote/3/runners"), details: asked(p, "/api/remote/3/runners/details")};
+    p.run('act("stop")');
     await flush();
-    p.run('select("/b2")');
+    await p.tick(1500);
+    return {before, after: {runners: asked(p, "/api/remote/3/runners"), details: asked(p, "/api/remote/3/runners/details")},
+            alive: p.run("S.runners[0].alive"), ...state(p)};
+  },
+
+  // another task's log is asked at once, the one left never shows under it
+  async logs() {
+    const old = gate();
+    const p = await page({search: "?studio=3", storage: {"runner@3": "/b"}, routes: (u) => (
+      u.includes("/tasks/log?id=7&") ? old.p : u.includes("/tasks/log?id=8&") ? [{event: "eight"}] : undefined)});
+    p.run("openTask(7); loadLog()");
     await flush();
-    oldList.open([{root: "/b", alive: true}]);  // the old poll: no /b2 in it
+    p.run("openTask(8); loadLog()");
     await flush();
-    p.run("loadTasks(); loadTasks()");
+    old.open([{event: "seven"}]);
     await flush();
-    tasks[3].open(task(8));  // the newest first, then the two asked before it
-    await flush();
-    tasks[2].open(task(7));
-    tasks[1].open(task(5));
-    await flush();
-    return {...state(p), tasks: p.run("everyTask().map((t) => t.id)"), runnerOfB: p.store["runner@3"], asked: [lists, tasks.length]};
+    return {task: p.run("S.task"), log: p.run("S.log")};
   },
 
   // every read of what the page shows that fails is in the summary, named, until it is read again or left

@@ -8,11 +8,11 @@ const url = new URLSearchParams(location.search);
 const firstStudio = studioFromUrl(url.get("studio"), localStorage.getItem("studio"));  // null: this machine's
 
 const S = {
-  studio: firstStudio, studioGen: 0, remotes: [], remotesStale: false, adding: null, note: "", listText: "",
+  studio: firstStudio, remotes: [], remotesStale: false, adding: null, note: "", listText: "",
   runners: [], selected: url.get("root") || localStorage.getItem(runnerKey(firstStudio)), tab: url.get("tab") || "pipeline",
   task: Number(url.get("task")) || null, busy: false, output: "", gen: 0, shell: -1, errors: {},
   detail: null, data: null, dataKey: "", running: new Map(), log: null, scale: null, tests: null, testSort: null,
-  pipeline: null, pipelineLoading: false,
+  pipeline: null,
   f: {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false},
 };
 
@@ -48,30 +48,42 @@ function dur(sec) {
 const runnerState = (r) => r.missing ? ["gone", "folder gone"] : r.alive ? ["on", "running"] : ["", "not running"];
 
 // This Studio's own API (its remotes); `api`: the API of the Studio shown, a remote one's through the proxy
-async function here(path, body) {
-  const r = await fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {});
+async function here(path, body, signal) {
+  const r = await fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {signal});
   return r.json();
 }
-const api = (path, body) => here(apiPath(path, S.studio), body);
-const q = (path) => api(path + (path.includes("?") ? "&" : "?") + "root=" + encodeURIComponent(S.selected));
+const api = (path, body, signal) => here(apiPath(path, S.studio), body, signal);
+const q = (path, signal) => api(path + (path.includes("?") ? "&" : "?") + "root=" + encodeURIComponent(S.selected), undefined, signal);
 const NO_ANSWER = "Studio does not answer";  // this one: a remote's answers come through it
 
-// Every reset (another runner or Studio shown, even the same one again) is a new generation (S.gen). Every read by
-// kind: an answer counts only when it is newer than the last one of its kind applied and was asked in
-// the scope still shown (the runner view's generation; the Studio's for its runners): a slow answer (the proxy waits
-// up to 90 s while the page polls) never undoes a newer one. undefined: dropped. A failure is an answer ({error}).
-const SEQ = {asked: {}, applied: {}};
-const inView = () => S.gen, inStudio = () => S.studioGen, always = () => 0;
-async function fresh(kind, scope, ask) {
-  const n = SEQ.asked[kind] = (SEQ.asked[kind] || 0) + 1, at = scope();
+// The reads in flight, one of a kind at most: asked again meanwhile, a kind asks nothing, its answer is on the way (a
+// slow machine is never asked twice at once). `drop` where its answer would no longer be true of what is shown:
+// another runner, Studio or task picked, a change made. The next read of the kind is asked at once, the one dropped
+// never lands, and its connection is freed (a browser keeps six to a host, and a remote's read may take 90 s).
+const READING = new Map();
+// undefined: dropped, or one of the kind is in flight. A failure is an answer ({error}).
+async function readOne(kind, ask) {
+  if (READING.has(kind)) return undefined;
+  const mine = new AbortController();
+  READING.set(kind, mine);
   let d;
-  try { d = await ask(); } catch { d = {error: NO_ANSWER}; }
-  if (scope() !== at || n <= (SEQ.applied[kind] || 0)) return undefined;
-  SEQ.applied[kind] = n;
+  try { d = await ask(mine.signal); } catch { d = {error: NO_ANSWER}; }
+  if (READING.get(kind) !== mine) return undefined;
+  READING.delete(kind);
   return d;
 }
-// a change made (a remote added, removed): every read of that kind asked before it is dropped
-const invalidate = (kind) => { SEQ.applied[kind] = SEQ.asked[kind] || 0; };
+function drop(...kinds) {
+  for (const k of kinds) {
+    const r = READING.get(k);
+    READING.delete(k);
+    if (r) r.abort();
+  }
+}
+// Polling: the next turn is timed from the end of the last one, so a slow machine gets its pause however long a read
+// takes.
+function every(ms, load) {
+  setTimeout(async () => { try { await load(); } finally { every(ms, load); } }, ms);
+}
 // why an answer is no read: its error, or the error of its one part that matters (`inner`: the runner's command
 // failed, e.g. tasks timed out); "" for a read
 function failure(d, inner) {
@@ -126,7 +138,7 @@ function saveUrl() {
 // did not answer at first) draws and reads it
 async function loadList() {
   if (document.hidden && S.runners.length) return;
-  const list = await fresh("runners", inStudio, () => api("/api/runners"));
+  const list = await readOne("runners", (signal) => api("/api/runners", undefined, signal));
   if (list === undefined) return;
   if (!Array.isArray(list)) {
     S.listText = named(failure(list) || NO_ANSWER);
@@ -152,10 +164,11 @@ async function loadList() {
   renderHead();
 }
 
-// the runner shown, everything read of the one before dropped
+// the runner shown, everything read of the one before dropped (S.gen: every reset is a new one, the same runner's too)
 function reset(root) {
+  drop("details", "tasks", "status", "tests", "log");
   Object.assign(S, {selected: root, gen: S.gen + 1, output: "", busy: false, errors: {}, detail: null, data: null, dataKey: "", task: null, log: null,
-                    scale: null, tests: null, testSort: null, pipeline: null, pipelineLoading: false, running: new Map()});
+                    scale: null, tests: null, testSort: null, pipeline: null, running: new Map()});
   S.f = {text: "", statuses: new Set(), type: "", label: "", area: "", ready: false};
 }
 
@@ -182,9 +195,12 @@ function openRunner() {
 // another one is shown meanwhile (reset clears busy)
 async function act(action) {
   if (action === "forget" && !confirm("Forget this runner? It comes back when it starts again.")) return;
+  const at = S.gen;
   S.busy = true; renderHead();
-  const r = await fresh("action", inView, () => api("/api/runners/" + action, {root: S.selected}));
-  if (r === undefined) return;
+  let r;
+  try { r = await api("/api/runners/" + action, {root: S.selected}); } catch { r = {error: NO_ANSWER}; }
+  if (S.gen !== at) return;
+  drop("runners", "details");  // asked before it was done
   S.busy = false;
   S.output = r.output || (r.error ? named(r.error) : "");
   setError("action", failure(r));
@@ -245,7 +261,7 @@ function renderHead() {
 
 async function loadDetail() {
   if (!S.selected || document.hidden && S.detail) return;
-  const d = await fresh("details", inView, () => q("/api/runners/details"));
+  const d = await readOne("details", (signal) => q("/api/runners/details", signal));
   if (d === undefined) return;
   const failed = failure(d), changed = setError("details", failed), before = [...S.running.keys()].join();
   if (!failed) {
@@ -261,7 +277,7 @@ async function loadDetail() {
 // replaces the last tasks read
 async function loadTasks() {
   if (!S.selected || document.hidden && S.data) return;
-  const d = await fresh("tasks", inView, () => q("/api/tasks"));
+  const d = await readOne("tasks", (signal) => q("/api/tasks", signal));
   if (d === undefined) return;
   const failed = failure(d, "tasks"), key = failed ? S.dataKey : JSON.stringify(d);
   if (!setError("tasks", failed) && key === S.dataKey) return;
@@ -335,11 +351,9 @@ function renderBody(full) {
 // --- pipeline: `versions status --json` in its three blocks; a load when the tab opens and on Refresh, no polling ---
 
 async function loadPipeline() {
-  if (!S.selected || S.pipelineLoading) return;
-  S.pipelineLoading = true;
-  const d = await fresh("status", inView, () => q("/api/status"));
+  if (!S.selected) return;
+  const d = await readOne("status", (signal) => q("/api/status", signal));
   if (d === undefined) return;
-  S.pipelineLoading = false;
   const failed = failure(d);
   setError("status", failed);
   if (!failed) S.pipeline = d;
@@ -585,6 +599,7 @@ function renderGraph() {
 // --- a task's card ---
 
 function openTask(id) {
+  drop("log");
   S.task = id; S.log = null;
   setError("log", "");
   saveUrl();
@@ -592,6 +607,7 @@ function openTask(id) {
 }
 
 function closeTask() {
+  drop("log");
   S.task = null;
   setError("log", "");
   $("drawer").hidden = true;
@@ -602,8 +618,8 @@ async function loadLog() {
   const id = S.task;
   S.log = "loading";
   renderTask();
-  const log = await fresh("log", inView, () => q("/api/tasks/log?id=" + id));
-  if (log === undefined || S.task !== id) return;
+  const log = await readOne("log", (signal) => q("/api/tasks/log?id=" + id, signal));
+  if (log === undefined) return;
   const failed = failure(log);
   S.log = failed ? {error: named(failed)} : log;
   setError("log", failed);
@@ -665,7 +681,7 @@ function renderTask() {
 
 async function loadTests() {
   if (!S.selected || S.tab !== "tests" || document.hidden && S.tests) return;
-  const d = await fresh("tests", inView, () => q("/api/tests"));
+  const d = await readOne("tests", (signal) => q("/api/tests", signal));
   if (d === undefined) return;
   const failed = failure(d, "tests");
   setError("tests", failed);
@@ -693,8 +709,8 @@ function renderTests(body) {
 // the saved remotes; false when this Studio did not answer (the list kept, never taken for empty, read again every
 // 3 s until it is)
 async function loadRemotes() {
-  const list = await fresh("remotes", always, () => here("/api/remotes"));
-  if (list === undefined) return undefined;  // a newer list (or a change) came first
+  const list = await readOne("remotes", (signal) => here("/api/remotes", undefined, signal));
+  if (list === undefined) return undefined;  // on its way already, or a change came first
   const read = Array.isArray(list);
   if (read) S.remotes = list;
   S.remotesStale = !read;
@@ -737,7 +753,7 @@ async function addStudio(form) {
   let r;
   try { r = await here("/api/remotes/add", typed); } catch { r = {error: NO_ANSWER}; }
   const ok = r && !r.error && r.id;
-  if (ok) invalidate("remotes");  // a list asked before the add would leave it out
+  if (ok) drop("remotes");  // a list asked before the add would leave it out
   if (ok && !(await loadRemotes()) && !S.remotes.some((x) => x.id === r.id)) {
     S.remotes = [...S.remotes, {id: r.id, name: r.name, url: r.url}];  // saved: shown under its own name anyway
   }
@@ -755,7 +771,7 @@ async function removeStudio(id) {
   try { r = await here("/api/remotes/remove", {id: Number(id)}); } catch { r = {error: NO_ANSWER}; }
   if (!r || r.error) { S.note = `${name} was not removed: ${(r && r.error) || NO_ANSWER}`; return renderStudios(); }
   localStorage.removeItem(runnerKey(id));  // removed (or gone already): nothing of it stays, listed or not
-  invalidate("remotes");  // a list asked before the removal would bring it back
+  drop("remotes");  // a list asked before the removal would bring it back
   S.remotes = S.remotes.filter((x) => String(x.id) !== String(id));
   if (String(S.studio) === String(id)) switchStudio(null);
   await loadRemotes();
@@ -765,7 +781,7 @@ async function removeStudio(id) {
 function switchStudio(id) {
   if (String(id || "") === String(S.studio || "")) return;
   S.studio = id || null;
-  S.studioGen++;
+  drop("runners");
   S.studio ? localStorage.setItem("studio", S.studio) : localStorage.removeItem("studio");
   S.adding = null;  // an add under way is the Studio left's: its answer moves nothing now
   closeTask();
@@ -782,8 +798,8 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) 
 
 // an unread list proves nothing: the Studio shown stays until a list read says it is gone
 loadRemotes().then((read) => { if (!(read && dropUnknown())) { saveUrl(); loadList(); } });
-setInterval(() => { if (S.remotesStale) loadRemotes().then((read) => read && dropUnknown()); }, 3000);
-setInterval(loadList, 3000);
-setInterval(loadDetail, 5000);
-setInterval(loadTasks, 8000);
-setInterval(loadTests, 30000);
+every(3000, () => S.remotesStale && loadRemotes().then((read) => read && dropUnknown()));
+every(3000, loadList);
+every(5000, loadDetail);
+every(8000, loadTasks);
+every(30000, loadTests);

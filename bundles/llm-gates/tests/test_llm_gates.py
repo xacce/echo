@@ -1,5 +1,6 @@
 """Exercise the installed kind through gates run, with only a local script for a model."""
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -169,6 +170,14 @@ def run(api, payload):
         doc = self.gates(FILE, code=11)
         self.assertEqual(["check"], [u["validator"] for u in doc["unchecked"]])
         self.assertIn("configure.llm-gates.validators.check.paths is empty", doc["unchecked"][0]["why"])
+
+    def test_builtin_exclusions_follow_analysis_platform_case_rules(self):
+        mixed = ["Test/A.cs", "src/Obj/A.cs", "src/a.Test.ts"]
+        files = mixed + ["src/app.cs", "obj/b.cs", "src/b.test.ts"]
+        self.start(files={path: "one" for path in files})
+        doc = self.gates(*files)
+        expected = ["src/app.cs"] if os.name == "nt" else ["src/app.cs", *mixed]
+        self.assertCountEqual(expected, [v["path"] for v in doc["violations"]])
 
     def test_explicit_patterns_match_from_the_root_with_case_preserved(self):
         patterns = ["*/Tests/*", "src/foo.cs"]

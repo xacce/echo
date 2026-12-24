@@ -40,17 +40,22 @@ def _module_of(root: Path, rel: str) -> str:
         d = d.parent
 
 
+def _excluded(path, profile):
+    if "exclude" in profile:
+        return _matches(path, profile["exclude"])
+    # Copied analysis profiles retain the platform's case rules for built-in patterns.
+    return any(fnmatch.fnmatch("/" + path, pattern) for pattern in DEFAULT_EXCLUDE)
+
+
 def select(entries, profile, settings):
     extensions = tuple(ext.lower() for ext in profile.get("extensions", SOURCE_EXT))
-    exclude = profile.get("exclude", DEFAULT_EXCLUDE)
     for entry in entries:
         path = entry["path"]
         if not path.lower().endswith(extensions):
             continue
         if not _matches(path, settings.get("paths", ["*"])):
             continue
-        if (_matches(path, exclude) or ("exclude" not in profile and _matches("/" + path, DEFAULT_EXCLUDE))
-                or _matches(path, settings.get("exclude", ()))):
+        if _excluded(path, profile) or _matches(path, settings.get("exclude", ())):
             continue
         yield entry
 

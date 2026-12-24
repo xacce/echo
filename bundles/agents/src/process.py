@@ -205,15 +205,15 @@ def stop(proc):
 
 def guarded_json(api, argv, payload, timeout, deadline, cancel=None):
     """Run a bounded request and refuse results delivered after the caller's deadline."""
-    end = time.monotonic() + timeout
+    until = time.monotonic() + timeout
     if deadline is not None:
-        end = min(end, deadline)
+        until = min(until, deadline)
     with tempfile.TemporaryFile() as output:
-        if time.monotonic() >= end:
+        if time.monotonic() >= until:
             raise TimeoutError("agent operation expired")
         # Only stdout carries the JSON response. A probe or hook may write
         # private diagnostics to stderr even when it succeeds.
-        proc = spawn(guarded(argv, end), api.project.root, output, api.env(), json.dumps(payload),
+        proc = spawn(guarded(argv, until), api.project.root, output, api.env(), json.dumps(payload),
                      stderr=subprocess.DEVNULL)
         while cancel and proc.poll() is None:
             if cancel.wait(.05):
@@ -225,7 +225,7 @@ def guarded_json(api, argv, payload, timeout, deadline, cancel=None):
                     proc.wait()
                 raise TimeoutError("agent operation abandoned")
         code = proc.wait()
-        if code == TIMEOUT_CODE or time.monotonic() >= end:
+        if code == TIMEOUT_CODE or time.monotonic() >= until:
             raise TimeoutError("agent operation timed out")
         if code:
             raise RuntimeError("agent operation failed")

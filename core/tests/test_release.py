@@ -349,7 +349,7 @@ class RepoPublishTests(TestCase):
 
     def test_versions_make_publishes_the_version_with_every_asset(self):
         with environ({"ECHO_OWNER": None}):
-            r = self.p.run("versions", "make", "--bump", "patch", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+            r = self.p.run("versions", "make", "--bump", "minor", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         head = self.p.git("rev-parse", "HEAD")
         self.assertEqual(self.on_origin("v0.1.0"), head)
@@ -371,7 +371,7 @@ class RepoPublishTests(TestCase):
 
     def test_published_already_succeeds_and_missing_assets_are_uploaded(self):
         env = self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog))
-        r = self.p.run("versions", "make", "--bump", "patch", env=env)
+        r = self.p.run("versions", "make", "--bump", "minor", env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         head = self.p.git("rev-parse", "HEAD")
         before = self.release_actions()
@@ -391,7 +391,7 @@ class RepoPublishTests(TestCase):
                          sum(1 for a in before if a[:2] == ["release", "create"]))
 
     def test_a_plain_release_is_still_refused_without_a_terminal_or_echo_owner(self):
-        r = self.p.run("versions", "make", "--bump", "patch", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        r = self.p.run("versions", "make", "--bump", "minor", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         before = self.release_actions()
         with environ({"ECHO_OWNER": None}):
@@ -403,7 +403,7 @@ class RepoPublishTests(TestCase):
                          [a[:2] for a in before if a[:2] != ["release", "view"]])
 
     def test_a_gh_failure_keeps_its_cause_without_the_token(self):
-        r = self.p.run("versions", "make", "--bump", "patch",
+        r = self.p.run("versions", "make", "--bump", "minor",
                        env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog), FAKE_GH_FAIL="1", FAKE_GH_LEAK="1"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("versions:published failed", r.stderr)
@@ -414,7 +414,7 @@ class RepoPublishTests(TestCase):
 
     def test_no_release_key_fails_the_handler_with_its_cause(self):
         (self.p.home / "settings.json").write_text("{}", encoding="utf-8")
-        r = self.p.run("versions", "make", "--bump", "patch", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        r = self.p.run("versions", "make", "--bump", "minor", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
         self.assertEqual(r.returncode, 1)
         self.assertIn("versions:published failed", r.stderr)
         self.assertIn("no release key", r.stderr)

@@ -4718,32 +4718,51 @@ class SlowCLI(TestCase):
         result = client.call(job, api=api)
         return result, time.monotonic() - began
 
-    def test_a_check_which_answers_after_more_than_ten_seconds_is_healthy(self):
+    def test_a_check_which_answers_after_more_than_the_old_ten_seconds_is_healthy(self):
         api = self.account("opencode")
-        result = client.call(dict(self.job, env={"FAKE_SLOW_OPENCODE": "11"}), api=api)
+        budget = adapters.common.budget
+        # Every time limit of a check at a tenth: the old 10 s is 1 s here, and this CLI takes 1.5 s.
+        with mock.patch.object(adapters.common, "budget", lambda inst, limit: budget(inst, limit / 10)):
+            result = client.call(dict(self.job, env={"FAKE_SLOW_OPENCODE": "1.5"}), api=api)
         self.assertEqual((result["outcome"], result["instance"]), ("done", "opencode"), result)
 
     def test_a_hung_cli_is_refused_and_its_whole_tree_stopped(self):
         api = self.account("opencode")
-        with mock.patch.object(adapters.common, "CLI_SECONDS", 3):
+        with mock.patch.object(adapters.common, "CLI_SECONDS", 2):
             result, took = self.timed(dict(self.job, env={"FAKE_HANG": "opencode"}), api)
         self.assertEqual(result["outcome"], "no_candidate", result)
         self.assertIn("health: opencode", result["why"])
-        self.assertLess(took, 9)
+        self.assertLess(took, 8)
         self.assert_hung_cli_stopped()
 
     def test_a_hung_model_list_refuses_the_instance_and_does_not_fail_the_call(self):
         api = self.account("opencode", "go/native")
-        with mock.patch.object(adapters.common, "CLI_SECONDS", 3):
+        with mock.patch.object(adapters.common, "CLI_SECONDS", 2):
             result = client.call(dict(self.job, env={"FAKE_HANG": "models"}), api=api)
         self.assertEqual(result["outcome"], "no_candidate", result)
         self.assertIn("health: opencode", result["why"])
 
     def test_a_hung_instance_does_not_delay_a_ready_one(self):
         api = self.both()
-        result, took = self.timed(dict(self.job, env={"FAKE_HANG": "opencode"}), api)
+        with mock.patch.object(client.polling, "PATIENCE_SECONDS", 1.5):
+            result, took = self.timed(dict(self.job, env={"FAKE_HANG": "opencode"}), api)
         self.assertEqual((result["outcome"], result["instance"]), ("done", "claude"), result)
-        self.assertLess(took, 15)
+        self.assertLess(took, 12)
+        self.assert_hung_cli_stopped()
+
+    def test_a_short_caller_deadline_ends_the_check_of_a_hung_cli(self):
+        api = self.account("opencode")
+        began = time.monotonic()
+        with self.assertRaises((client.Rejected, TimeoutError)):
+            client.call(dict(self.job, timeout=2, env={"FAKE_HANG": "opencode"}), api=api)
+        self.assertLess(time.monotonic() - began, 8)
+        self.assert_hung_cli_stopped()
+
+    def test_a_hung_instance_leaves_a_short_deadline_to_the_ready_one(self):
+        api = self.both()
+        with mock.patch.object(client.polling, "PATIENCE_SECONDS", 60):
+            result = client.call(dict(self.job, timeout=6, env={"FAKE_HANG": "opencode"}), api=api)
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "claude"), result)
         self.assert_hung_cli_stopped()
 
     def test_a_slow_instance_is_awaited_when_the_ready_one_is_limited(self):
@@ -4752,5 +4771,5 @@ class SlowCLI(TestCase):
                           api=api)
         self.assertEqual(hit["instance"], "claude", hit)
         with mock.patch.object(client.polling, "PATIENCE_SECONDS", .5):
-            result = client.call(dict(self.job, env={"FAKE_SLOW_OPENCODE": "3"}), api=api)
+            result = client.call(dict(self.job, env={"FAKE_SLOW_OPENCODE": "1.5"}), api=api)
         self.assertEqual((result["outcome"], result["instance"]), ("done", "opencode"), result)

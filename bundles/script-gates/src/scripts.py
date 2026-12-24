@@ -34,6 +34,9 @@ def run(api, payload) -> dict:
     """The answer to `gates:kinds`."""
     only, said = payload["only"], api.settings["validators"]
     found, off = _validators(api)
+    if not payload["entries"]:  # only the names are asked for: nothing of a validator is read or judged
+        held = [name for name in sorted(found) if said.get(name, {}).get("enabled", True)]
+        return {"validators": held, "violations": [], "unchecked": []}
     held, violations, unchecked = [], [], []
     for name in sorted(found.keys() | said.keys()):
         if only is not None and name not in only:
@@ -146,9 +149,19 @@ def _problems(passport) -> list[str]:
 # what a validator is given -----------------------------------------------------------------------------------------
 
 def _matches(path: str, patterns: list[str]) -> bool:
-    """A pattern is a path, a folder or a glob from the root; `*` crosses folders, case counts on every system."""
-    return any(path == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") or fnmatchcase(path, p)
-               for p in patterns)
+    """A pattern is a path, a folder or a glob from the root (`.`: the root itself, a leading `./` changes nothing);
+    `*` crosses folders, case counts on every system."""
+    return any(_match(path, pattern) for pattern in patterns)
+
+
+def _match(path: str, pattern: str) -> bool:
+    p = pattern
+    while p.startswith("./"):
+        p = p[2:].lstrip("/")
+    if p == "." or (pattern and not p):
+        return True
+    folder = p.rstrip("/")
+    return path == folder or path.startswith(folder + "/") or fnmatchcase(path, p)
 
 
 def _covers(passport: dict, own: dict, path: str) -> bool:
@@ -163,12 +176,16 @@ def _covers(passport: dict, own: dict, path: str) -> bool:
 # the process -------------------------------------------------------------------------------------------------------
 
 def _environment(api) -> dict:
-    """UTF-8 whatever the machine's locale says, and the packages the set's units declare."""
-    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    """A child of this set (without the owner's permission, which is for one command), UTF-8 whatever the machine's
+    locale says, with the packages the set's units declare and not echo's own."""
+    env = {**api.env(), "PYTHONUTF8": "1"}
     packages = api.machine / "store" / "env"
     deps = [p for p in sys.path if Path(p).parent == packages]
-    if deps:
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, [*deps, env.get("PYTHONPATH")]))
+    path = os.pathsep.join(filter(None, [*deps, os.environ.get("PYTHONPATH")]))
+    if path:
+        env["PYTHONPATH"] = path
+    else:
+        env.pop("PYTHONPATH", None)
     return env
 
 

@@ -4614,7 +4614,7 @@ class FakeCLI(TestCase):
     def test_another_provider_does_not_prove_a_login_change_on_the_session_provider(self):
         api = self.account("opencode", "test/native")
         first = client.call(self.job, api=api)
-        self.assertEqual(first["outcome"], "done")
+        self.assertEqual(first["outcome"], "done", client.Machine(api).journal(None, None, 1))
         settings = self.p.home / "settings.json"
         config = json.loads(settings.read_text(encoding="utf-8"))
         config["agents"]["models"]["other"] = {

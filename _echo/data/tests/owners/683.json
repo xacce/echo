@@ -1,0 +1,30 @@
+{
+ "task": 683,
+ "chain": "chain/gates-upkeep",
+ "areas": [],
+ "tests": [
+  "echo:gates/alone",
+  "echo:gates/test_gates.GateChoiceTest.test_equal_violations_are_one_and_different_ones_on_a_line_stay",
+  "echo:gates/test_gates.GateChoiceTest.test_no_gate_installed_is_an_error",
+  "echo:gates/test_gates.GateChoiceTest.test_only_runs_the_named_gates_and_an_unknown_name_is_incomplete",
+  "echo:gates/test_gates.GateChoiceTest.test_what_two_kinds_of_gate_find_on_one_line_both_stays",
+  "echo:gates/test_gates.IncompleteTest.test_a_failing_kind_stops_no_other",
+  "echo:gates/test_gates.IncompleteTest.test_a_missing_path_is_incomplete_when_nothing_else_is_wrong_or_asked",
+  "echo:gates/test_gates.IncompleteTest.test_git_failures_are_incomplete",
+  "echo:gates/test_gates.IncompleteTest.test_what_cannot_be_checked_wins_over_the_violations_and_both_are_listed",
+  "echo:gates/test_gates.InputTest.test_a_full_path_with_spaces_and_cyrillic_is_read_the_same_from_everywhere",
+  "echo:gates/test_gates.InputTest.test_a_name_that_is_not_utf8_is_incomplete_only_when_asked",
+  "echo:gates/test_gates.InputTest.test_a_name_with_a_colon_is_the_file_when_there_is_one",
+  "echo:gates/test_gates.InputTest.test_all_is_every_project_file_whatever_its_name",
+  "echo:gates/test_gates.InputTest.test_changed_from_is_what_differs_since_the_shared_commit",
+  "echo:gates/test_gates.InputTest.test_nothing_asked_is_a_usage_error",
+  "echo:gates/test_gates.InputTest.test_nothing_changed_is_clean",
+  "echo:gates/test_gates.InputTest.test_ranges_folders_and_lists_are_one_selection",
+  "echo:gates/test_gates.InputTest.test_windows_spelling_finds_the_file_git_knows",
+  "echo:gates/test_gates.ReportTest.test_a_unit_above_gets_the_result_as_data",
+  "echo:gates/test_gates.ReportTest.test_an_earlier_report_never_stands_for_a_run_that_made_none",
+  "echo:gates/test_gates.ReportTest.test_an_old_run_of_the_clone_is_removed_and_a_recent_one_kept",
+  "echo:gates/test_gates.ReportTest.test_the_asked_lines_are_checked_and_both_reports_hold_what_was_found",
+  "echo:gates/test_gates.ReportTest.test_the_command_prints_where_the_reports_are"
+ ]
+}

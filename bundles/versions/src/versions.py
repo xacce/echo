@@ -131,8 +131,10 @@ def _push_failed(r: subprocess.CompletedProcess, staging: str, tag: str, version
     said = "\n".join(x for x in (r.stdout.strip(), r.stderr.strip()) if x)
     head = f"{tag} is tagged at {commit[:12]} but the push failed:\n{said}\n"
     # `--porcelain`: a refused ref is `!\t<src>:<dst>\t[rejected] (<reason>)`; non-fast-forward or fetch first
-    # means origin's staging moved since the fetch (another clone pushed): this commit can never go there
-    if any(line.startswith("!") and f":refs/heads/{staging}\t[rejected]" in line for line in r.stdout.splitlines()):
+    # means origin's staging moved since the fetch (another clone pushed): this commit can never go there. "atomic push
+    # failed" there: the tag was the one refused
+    if any(line.startswith("!") and f":refs/heads/{staging}\t[rejected]" in line and "atomic push failed" not in line
+           for line in r.stdout.splitlines()):
         return (head + f"origin/{staging} moved since the fetch (another clone pushed), so this version cannot be "
                 f"pushed. Drop it and make it again on the new {staging}: `git tag -d {tag} && git reset --hard {base} "
                 f"&& git pull --ff-only origin {staging}`, then `{CLIENT} versions make` again")
@@ -167,7 +169,7 @@ def make(api, bump: str | None = None, today: date | None = None) -> tuple[str, 
     2. Asks `versions:new-version` {version, base}: its handlers prepare the version and may commit on top, and must
        commit what they write. A refusal or a failure, or uncommitted changes or new files left: nothing is tagged,
        the message gives the commands that drop what they left.
-    3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin. A failed push says
+    3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin, both or none. A failed push says
        how to push and publish by hand; refused as non-fast-forward (origin moved since the fetch), how to drop the
        version and make it again.
     4. Calls `versions:published` {version, commit}."""
@@ -212,7 +214,7 @@ def make(api, bump: str | None = None, today: date | None = None) -> tuple[str, 
     commit = api.git("rev-parse", "HEAD")
     api.git("tag", tag, commit)
     if origin:
-        r = subprocess.run(["git", "-C", str(api.project.root), "push", "--porcelain", "origin", staging,
+        r = subprocess.run(["git", "-C", str(api.project.root), "push", "--atomic", "--porcelain", "origin", staging,
                             f"refs/tags/{tag}"], capture_output=True, text=True)
         if r.returncode != 0:
             raise api.EchoError(_push_failed(r, staging, tag, version, base, commit))

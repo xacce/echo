@@ -4838,6 +4838,109 @@ class ReleaseGitTests(TestCase):
         self.assertEqual(subprocess.run(["git", "-C", str(self.main), "branch", "--list", "release/5"],
                                         capture_output=True, text=True).stdout.strip(), "")
 
+    def failing_publish(self):
+        """`version_cmd` as versions does it: make refuses a head with a version; the first publishing fails."""
+        self.fail_publish = True
+
+        def cmd(where, *args):
+            self.made.append((where, args))
+            code, err = 0, ""
+            if args[0] == "make" and git(where, "tag", "--points-at", "HEAD"):
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="HEAD is already "
+                                             + git(where, "tag", "--points-at", "HEAD"))
+            if args[0] == "make":
+                version = f"1.{len(git(where, 'tag').split()) + 1}.0"
+                self.commit(where, "VERSION", version + "\n")
+                git(where, "tag", "v" + version)
+            if self.fail_publish:
+                code, err = 1, "v is made; versions:published failed:\nno network\nrun it again when fixed: `x`"
+            return types.SimpleNamespace(returncode=code, stdout="", stderr=err)
+        self.flow.version_cmd = cmd
+
+    def commands(self) -> list[tuple]:
+        return [args for _, args in self.made]
+
+    def test_a_version_not_published_in_the_slot_is_published_again_there(self):
+        git(self.main, "switch", "-q", "--detach")  # no folder holds main: the slot does the staging step
+        self.failing_publish()
+        with self.assertRaisesRegex(self.flow.FlowError, "(?s)^v1.1.0 is tagged at .*finish-release 5`.*no network$"):
+            self.stage()
+        self.assertEqual(self.branch(self.slot), "release/5")
+        made = self.rev(self.main, "v1.1.0")
+        self.fail_publish = False
+        self.stage()
+        self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
+        self.assertEqual(self.rev(self.main, "main"), made)
+        self.assertTrue(self.contains(self.main, "dev", made))
+        self.assertIn(("field", "5", "version", '"v1.1.0"'), self.calls)
+
+    def test_a_finish_stopped_inside_version_make_takes_its_version_up(self):
+        self.failing_publish()
+        with self.assertRaises(self.flow.FlowError):
+            self.stage()
+        made = self.rev(self.main, "main")
+        for name in ("tag", "at"):  # stopped before the failure was written down
+            del self.task["fields"]["making"][name]
+        self.fail_publish = False
+        self.stage()
+        self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
+
+    def test_another_release_s_version_at_staging_s_head_is_not_taken_up(self):
+        self.failing_publish()
+        git(self.main, "merge", "-q", "--ff-only", "release/5")
+        git(self.main, "tag", "v1.0.0")  # another release's, on the very commit this one tested
+        with self.assertRaisesRegex(self.flow.FlowError, "HEAD is already v1.0.0"):
+            self.stage()
+        with self.assertRaisesRegex(self.flow.FlowError, "HEAD is already v1.0.0"):
+            self.stage()  # the finish again: the same answer
+        self.assertEqual(self.commands(), [("make",), ("make",)])
+
+    def test_a_stopped_finish_leaves_the_version_another_release_made_on_top(self):
+        tested, before = self.rev(self.slot, "HEAD"), self.rev(self.main, "main")
+        git(self.main, "merge", "-q", "--ff-only", tested)
+        self.task["fields"]["making"] = {"tested": tested, "before": before, "base": tested}  # stopped before the tag
+        git(self.main, "switch", "-q", "dev")
+        git(self.main, "merge", "-q", "--ff-only", tested)
+        self.commit(self.main, "theirs.txt", "x\n")
+        git(self.main, "switch", "-q", "main")
+        git(self.main, "merge", "-q", "--ff-only", "dev")
+        git(self.main, "tag", "v2.0.0")
+        self.failing_publish()
+        with self.assertRaisesRegex(self.flow.FlowError, "HEAD is already v2.0.0"):
+            self.stage()
+        self.assertEqual(self.commands(), [("make",)])
+
+    def test_a_version_origin_can_never_take_is_dropped_by_the_commands_said_and_made_again(self):
+        origin, other = self.main.parent / "origin.git", self.main.parent / "other"
+        git(self.main, "clone", "-q", "--bare", str(self.main), str(origin))
+        git(self.main, "remote", "add", "origin", str(origin))
+        git(self.slot, "push", "-q", "origin", "HEAD:dev")
+        self.failing_publish()  # nothing pushed: the stand-in's make stops after the tag
+        git(self.main, "clone", "-q", str(origin), str(other))
+        git(other, "config", "user.email", "t@t")
+        git(other, "config", "user.name", "t")
+
+        def make_while_origin_moves(where, *args, cmd=self.flow.version_cmd):
+            self.commit(other, "hotfix.txt", "x\n")
+            git(other, "push", "-q", "origin", "HEAD:main")
+            self.flow.version_cmd = cmd
+            return cmd(where, *args)
+        self.flow.version_cmd = make_while_origin_moves
+        with self.assertRaisesRegex(self.flow.FlowError, "cannot be pushed: origin/main moved on") as e:
+            self.stage()
+        with self.assertRaisesRegex(self.flow.FlowError, "cannot be pushed: origin/main moved on"):
+            self.stage()  # nothing was dropped yet: nothing is made or published
+        self.assertEqual(self.commands(), [("make",)])
+        said = str(e.exception).split("`")[1::2]
+        self.assertIn("finish-release 5", said.pop())
+        for line in said:
+            subprocess.run(line, shell=True, check=True, capture_output=True)
+        self.fail_publish = False
+        self.stage()
+        self.assertEqual(self.commands(), [("make",), ("make",)])
+        self.assertTrue(self.contains(self.main, "main", self.rev(other, "HEAD")))
+        self.assertEqual(git(self.main, "tag"), "v1.1.0")
+
 
 # The project's own versions handlers: new-version commits the version's file, published logs what it was given and
 # fails while the file `fail` stands beside the log.
@@ -4881,7 +4984,7 @@ class ReleasePublishTests(EndToEnd):
         git(self.repo, "merge", "-q", "--no-edit", "main")
         git(self.repo, "push", "-q", "origin", "main", self.DEV)
         git(self.repo, "switch", "-q", "main")
-        self.log, self.fail = self.tmp / "published.log", self.tmp / "fail"
+        self.log, self.broken = self.tmp / "published.log", self.tmp / "fail"
         self.tid = int(self.run_echo("tasks", "add", "Release", "--type", "release").strip())
         self.run_echo("tasks", "release", str(self.tid))
         self.slot = Path(self.step("prepare", self.tid)["cwd"])
@@ -4919,7 +5022,7 @@ class ReleasePublishTests(EndToEnd):
         self.assertNotIn("making", task["fields"])
 
     def test_a_version_whose_publishing_failed_is_published_again(self):
-        self.fail.touch()
+        self.broken.touch()
         self.hand_in(self.tid)
         commit = git(self.origin, "rev-parse", "v1^{commit}")
         why = self.blocked()
@@ -4930,7 +5033,7 @@ class ReleasePublishTests(EndToEnd):
         self.assertFalse(self.ancestor(self.origin, self.DEV, commit))
         self.finish_again()  # not fixed yet: blocked with the same cause, nothing made
         self.assertIn("the package registry is down", self.blocked())
-        self.fail.unlink()
+        self.broken.unlink()
         self.finish_again()
         self.assert_released(commit)
         self.assertEqual(self.published(), [f"1 {commit}"] * 3)

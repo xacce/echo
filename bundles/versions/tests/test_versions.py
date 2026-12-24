@@ -455,6 +455,8 @@ class MakeTests(TestCase):
         self.assertIn("origin/main moved since the fetch", r.stderr)
         self.assertIn(f"`git tag -d v1 && git reset --hard {base} && git pull --ff-only origin main`", r.stderr)
         self.assertNotIn("push by hand", r.stderr)
+        pushed = subprocess.run(["git", "-C", str(moved), "tag"], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(pushed, "")  # the tag neither: a dropped version is not on origin
 
     def test_a_failed_publish_says_how_to_run_it_again(self):
         self.flag("fail-pub")

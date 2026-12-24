@@ -2,7 +2,7 @@
 
   plan FILE.json                the plan as a chain of tasks (its knowledge, area tasks.plan, says how to write one)
   pick TASK ID [ID ...]         the tests a work task's agent chose to run after its hand-in
-  finish-release TASK           the release's finish again, after a person merged dev into staging by hand
+  finish-release TASK           a blocked release's finish again, its cause fixed (a version made is only published)
   merged-dev CHAIN COMMIT       the handlers of matt-flow:merged-dev again (after one failed)
 
 The runner calls the rest: `step prepare|finish` (a task of matt-flow's types, JSON on stdin; a prepare refused by

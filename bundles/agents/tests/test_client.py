@@ -3754,6 +3754,7 @@ def limits(inst):
         (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
         poller = self.machine.poller = broker.Poller(self.api, self.machine, Event())
         waiting = []
+        self.gate.touch()  # the agent may answer as soon as it starts
 
         def exchange(address, request):
             reply = self.machine.dispatch(request, broker=123)

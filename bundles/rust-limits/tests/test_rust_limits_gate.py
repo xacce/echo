@@ -29,6 +29,7 @@ class RustLimitsGateTests(TestCase):
         self.assertEqual(("big/Cargo.toml", None), (v["path"], v["line"]))
         self.assertEqual("crate big: 16 lines in src/, limit 15", v["why"].split("\n")[0])
         self.assertIn("A crate is an area of responsibility", v["why"])
+        self.assertIn(v["why"].split("\n")[0], self.p.run("check", "rust-limits").stderr)
         self.assertEqual(1, len(self.gates("big/Cargo.toml", code=10)))
         self.assertEqual(1, len(self.gates("--all", code=10)))
 

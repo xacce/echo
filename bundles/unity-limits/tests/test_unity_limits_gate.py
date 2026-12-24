@@ -39,6 +39,10 @@ class UnityLimitsGateTests(TestCase):
         self.assertEqual(core, self.gates("Game/Assets/Ext/D.cs", code=10))  # an .asmref folder's file is its own
         self.assertEqual(core, self.gates("Game/Assets/Core/Core.asmdef", code=10))
 
+    def test_many_entries_inside_an_assembly_report_it_once(self):
+        found = self.gates("Game/Assets/Core", "Game/Assets/Core/A.cs:2-3", "Game/Assets/Ext/D.cs", code=10)
+        self.assertEqual(["Game/Assets/Core/Core.asmdef"], [path for path, _, _ in found])
+
     def test_an_assembly_with_no_asmdef_in_the_project_is_reported_at_a_file_of_its_own(self):
         self.assertEqual([("Game/Assets/Pkg/Pkg.asmref", None,
                            "assembly Unity.Elsewhere (Game/Assets/Pkg): 20 lines of C#, limit 15")],

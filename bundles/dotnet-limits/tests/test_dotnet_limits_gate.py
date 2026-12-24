@@ -28,6 +28,7 @@ class DotnetLimitsGateTests(TestCase):
         self.assertEqual(("app/App.csproj", None), (v["path"], v["line"]))
         self.assertEqual("project app/App.csproj: 16 lines of C#, limit 15", v["why"].split("\n")[0])
         self.assertIn("A project is an area of responsibility", v["why"])
+        self.assertIn(v["why"].split("\n")[0], self.p.run("check", "dotnet-limits").stderr)
         self.assertEqual(1, len(self.gates("app/App.csproj", code=10)))
 
     def test_files_the_project_does_not_count_do_not_report_it(self):

@@ -89,6 +89,7 @@ class UpgradeTest(TestCase):
         self.gh.write_text(FAKE_GH, encoding="utf-8")
         self.origin(p)
         before = self.observe(p, builtin, refuses)
+        old_pin = trees.read_pin(p.root)["units"]["analysis"]["hash"]
 
         # Supply the built artifacts locally in place of downloading a release.
         shutil.copytree(current.home / "store", p.home / "store", dirs_exist_ok=True)
@@ -97,6 +98,7 @@ class UpgradeTest(TestCase):
         with patch.object(installer, "resolve", return_value=offered):
             installer.use(p.root, {"release": "0.0.0"})
         self.assertEqual("", p.git("status", "--porcelain", "--", "_echo/local"))
+        self.assertNotEqual(old_pin, trees.read_pin(p.root)["units"]["analysis"]["hash"])  # it did move
         p.set_path = installer.store / "sets" / (sets.set_hash(trees.read_pin(p.root)) + ".json")
         with environ({"ECHO_HOME": str(p.home)}):  # Git hooks installed by use
             p.git("add", "-A")
@@ -104,6 +106,7 @@ class UpgradeTest(TestCase):
             p.git("push", "-q", "origin", "main")
             after = self.observe(p, builtin, refuses)
         self.assertEqual(list(before), list(after))
+        self.assertIn("custom/report.md", after["run"][3])
         for name in before:
             self.assertEqual(before[name], after[name], name)
         check = p.run("check")

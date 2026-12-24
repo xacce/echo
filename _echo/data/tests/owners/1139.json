@@ -1,0 +1,15 @@
+{
+ "task": 1139,
+ "chain": "chain/release-publish",
+ "areas": [],
+ "tests": [
+  "echo:matt-flow/test_mattflow.ReleaseGitTests.test_a_finish_stopped_inside_version_make_takes_its_version_up",
+  "echo:matt-flow/test_mattflow.ReleaseGitTests.test_a_stopped_finish_leaves_the_version_another_release_made_on_top",
+  "echo:matt-flow/test_mattflow.ReleaseGitTests.test_a_version_made_after_a_failed_attempt_is_dropped_to_staging_before_the_first",
+  "echo:matt-flow/test_mattflow.ReleaseGitTests.test_a_version_not_published_in_the_slot_is_published_again_there",
+  "echo:matt-flow/test_mattflow.ReleaseGitTests.test_a_version_origin_can_never_take_is_dropped_by_the_commands_said_and_made_again",
+  "echo:matt-flow/test_mattflow.ReleaseGitTests.test_another_release_s_version_at_staging_s_head_is_not_taken_up",
+  "echo:matt-flow/test_mattflow.ReleasePublishTests.test_a_version_whose_publishing_failed_is_published_again",
+  "echo:matt-flow/test_mattflow.ReleasePublishTests.test_a_version_whose_push_failed_is_pushed_then_published"
+ ]
+}

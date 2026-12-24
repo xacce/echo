@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 from pathlib import Path
 
 from . import units
@@ -183,6 +184,20 @@ def artifact_dir(root: Path, unit: units.Unit, h: str) -> Path:
     return root / "core" / h if unit.name == "core" else root / "bundles" / unit.name / h
 
 
+def _publish(tmp: Path, dest: Path) -> None:
+    # Windows can briefly deny a directory rename while a reader has a new file open.
+    for retries_left in reversed(range(10)):
+        try:
+            os.replace(tmp, dest)
+            return
+        except OSError as e:
+            if dest.is_dir():  # another builder won the race with the same contents
+                return
+            if not retries_left or getattr(e, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(0.05)
+
+
 def build(unit: units.Unit, deps: dict[str, units.Unit], dirs: set[str], root: Path) -> tuple[str, Path]:
     """Build `unit` into the store layout at `root`; returns (hash, artifact dir). An artifact already there is kept:
     the same hash is the same contents."""
@@ -199,11 +214,7 @@ def build(unit: units.Unit, deps: dict[str, units.Unit], dirs: set[str], root: P
             out = tmp / rel
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(data)
-        try:
-            os.replace(tmp, dest)
-        except OSError:
-            if not dest.is_dir():  # another builder won the race with the same contents
-                raise
+        _publish(tmp, dest)
     finally:
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)

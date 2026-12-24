@@ -39,6 +39,19 @@ class UnityLimitsGateTests(TestCase):
         self.assertEqual(core, self.gates("Game/Assets/Ext/D.cs", code=10))  # an .asmref folder's file is its own
         self.assertEqual(core, self.gates("Game/Assets/Core/Core.asmdef", code=10))
 
+    def test_an_asmref_into_an_assembly_reports_it(self):
+        # Pointing a folder at an assembly can put it over the limit with no .cs file changed.
+        core = [("Game/Assets/Core/Core.asmdef", None, "assembly Game.Core (Game/Assets/Core): 16 lines of C#, "
+                                                       "limit 15")]
+        self.assertEqual(core, self.gates("Game/Assets/Ext/Ext.asmref", code=10))
+        self.assertEqual(core, self.gates("Game/Assets/Ext/Ext.asmref", "Game/Assets/Ext/D.cs", code=10))
+
+    def test_the_reported_path_run_again_reports_the_same(self):
+        found = self.gates("--all", code=10)
+        self.assertEqual(3, len(found))
+        for violation in found:
+            self.assertEqual([violation], self.gates(violation[0], code=10))
+
     def test_many_entries_inside_an_assembly_report_it_once(self):
         found = self.gates("Game/Assets/Core", "Game/Assets/Core/A.cs:2-3", "Game/Assets/Ext/D.cs", code=10)
         self.assertEqual(["Game/Assets/Core/Core.asmdef"], [path for path, _, _ in found])

@@ -19,7 +19,13 @@ The units a project runs are those of `_echo/client/echo.pin`, and only `echo-in
 
 Every installed validator runs, also one with no settings (on every source file): give it `paths`, or `"off": true`.
 
-5. Apply: `~/.echo/bin/echo-install use X.Y.Z` in the project, with the version it is on (`from` in `echo.pin`; `use --commit SHA` for one installed from a commit), and commit what it changed.
+5. Apply: run `echo-install use` in the project with the version it is already on, and commit what it changed. The `from` entries of `echo.pin` name that version:
+
+| `from` | command |
+|---|---|
+| `release:X.Y.Z` | `~/.echo/bin/echo-install use X.Y.Z` |
+| `git:URL@SHA` (installed from a commit) | `~/.echo/bin/echo-install use commit SHA --repo URL` |
+
 6. Commands:
 
 | `analysis` | `gates` |
@@ -32,11 +38,11 @@ Every installed validator runs, also one with no settings (on every source file)
 
 `gates run` runs every kind of gate that is installed. It exits 0 (clean), 10 (violations) or 11 (incomplete), where `analysis run` exits 0 also with problems and 1 when the run is not trusted. Its report does not print `guidance`; findings and keeps stay in the outputs of the jobs. Problems are one when validator, file, line and kind are equal (`analysis`: file and line).
 
-7. Leave `analysis`: remove it from `requires`, with `configure.analysis` and every `disable` and `override` of its ids, and run `echo-install use X.Y.Z` again. Until then both gates and both commands work side by side. What came only with `analysis`, `pr` and `catalog` among it, leaves with it: require what you still use.
+7. Leave `analysis`: remove it from `requires`, with `configure.analysis` and every `disable` and `override` of its ids, and run the command of step 5 again. Until then both gates and both commands work side by side. What came only with `analysis`, `pr` and `catalog` among it, leaves with it: require what you still use.
 
 ## A gate on `pr:before` is not provided
 
-Nothing of `gates` or `llm-gates` refuses a PR. To have that, the project writes its own on the exported module `gates`, then runs `echo-install use X.Y.Z` as in step 5. In `_echo/local/unit.json`:
+Nothing of `gates` or `llm-gates` refuses a PR. To have that, the project writes its own on the exported module `gates`, then runs the command of step 5. In `_echo/local/unit.json`:
 
 ```json
 "requires": {"defensive-checks": ">=1", "gates": ">=1", "pr": ">=1"},

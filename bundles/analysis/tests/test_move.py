@@ -1,6 +1,8 @@
 """A project moves off `analysis` by the steps of the deprecation note, with the note's own gate on pr:before."""
 import json
+import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -32,12 +34,23 @@ class Move(TestCase):
             **{f"_echo/local/analysis-profiles/mine{ext}": text for ext, text in profile.items()}})
         stand_registry(p, {"review": "local stand agent"})
         shutil.copytree(offer.home / "store", p.home / "store", dirs_exist_ok=True)
-        installer = install.Installer(p.home, confirm=lambda lines: True)
 
-        def use():
+        # The note's own commands, through the installer's command line: one for a release, one for a commit.
+        sha, url = "a" * 40, "https://example.test/echo.git"
+        release, commit = (shlex.split(c.replace("X.Y.Z", "0.0.0").replace("SHA", sha).replace("URL", url))
+                           for c in re.findall(r"`~/\.echo/bin/echo-install (use [^`]+)`",
+                                               NOTE.read_text(encoding="utf-8")))
+
+        def use(argv, source):
             offered = json.loads(offer.set_path.read_text(encoding="utf-8"))
-            with patch.object(installer, "resolve", return_value=offered):
-                installer.use(p.root, {"release": "0.0.0"})
+            here = os.getcwd()
+            os.chdir(p.root)
+            try:
+                with patch.object(install.Installer, "resolve", return_value=offered) as resolve:
+                    self.assertEqual(0, install.main(p.home, argv, confirm=lambda lines: True), argv)
+            finally:
+                os.chdir(here)
+            resolve.assert_called_once_with(source)
             return trees.read_pin(p.root)["units"]
 
         def ok(*argv, code=0):
@@ -54,7 +67,7 @@ class Move(TestCase):
             p.write(f"_echo/local/llm-gates/mine{ext}", text)
         ok("check", code=1)
         # Step 5: both work side by side.
-        self.assertIn("llm-gates", use())
+        self.assertIn("llm-gates", use(release, {"release": "0.0.0"}))
         ok("analysis", "run")
         ok("gates", "run", "--all", code=10)
         # Step 7 and the gate of the note.
@@ -65,7 +78,7 @@ class Move(TestCase):
         local["configure"]["llm-gates"] = cfg
         p.local(local)
         p.write("_echo/local/src/review.py", block("python"))
-        self.assertNotIn("analysis", use())
+        self.assertNotIn("analysis", use(commit, {"commit": sha, "repo": url}))
         self.check_gate(p)
 
     def check_gate(self, p):

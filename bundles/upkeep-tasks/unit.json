@@ -2,7 +2,7 @@
  "name": "upkeep-tasks",
  "description": "Check selected entries at dev and repair every finding in a matt-flow chain.",
  "api": 1,
- "requires": {"gates": ">=1", "matt-flow": ">=5", "tasks": ">=4", "slots": ">=4", "pr": ">=1"},
+ "requires": {"gates": ">=2", "matt-flow": ">=5", "tasks": ">=4", "slots": ">=4", "pr": ">=1"},
  "exports": {"modules": ["upkeep"]},
  "commands": {"start": "cli:start", "result": "cli:result", "step": "cli:step", "session": "cli:session",
               "check": "cli:check"},

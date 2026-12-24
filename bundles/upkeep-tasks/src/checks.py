@@ -36,8 +36,23 @@ def spec(entry):
     return entry["path"] + (":" + lines if lines else "")
 
 
-def run(api, cwd: Path, selection, base=None):
+def attempt(api, cwd, paths, validators, base):
+    with closing(api.scope(cwd)) as scope:
+        try:
+            return gates.run(Api(scope, "gates"), paths, only=validators, changed_from=base)
+        except EchoError as e:
+            return {"exit": gates.INCOMPLETE, "unchecked": [{"why": str(e)}], "violations": [],
+                    "entries": [], "validators": [], "coverage": {}}
+
+
+def run(api, cwd: Path, selection, base=None, aliases=None):
     """Keep the original ranges on untouched files. Recheck changed files in full, even outside the pick."""
+    head = flow.git("rev-parse", "HEAD", cwd=cwd)
+    branch = flow.branch_of(cwd)
+    if flow.dirty(cwd):
+        raise flow.FlowError("the validator input has uncommitted changes")
+    if aliases is None:
+        aliases = gates.canonical(cwd, [e["path"] for e in selection["entries"]])
     names = set()
     if base:
         diff = subprocess.run(["git", "diff", "--name-only", "-z", "--no-renames", base, "--"],
@@ -47,21 +62,45 @@ def run(api, cwd: Path, selection, base=None):
         names = set(diff.stdout.decode("utf-8", "surrogateescape").split("\0"))
     paths = []
     for entry in selection["entries"]:
-        path = entry["path"]
+        path = aliases.get(entry["path"], entry["path"])
         if path in names:
             continue
         if (cwd / path).is_dir():
             raise flow.FlowError(f"{path} is a directory, expected one file")
-        paths.append(spec(entry))
-    with closing(api.scope(cwd)) as scope:
-        for _ in range(2):
-            try:
-                doc = gates.run(Api(scope, "gates"), paths, only=selection["validators"], changed_from=base)
-            except EchoError as e:
-                doc = {"exit": gates.INCOMPLETE, "unchecked": [{"why": str(e)}], "violations": [],
-                       "entries": [], "validators": []}
-            if doc["exit"] != gates.INCOMPLETE:
+        paths.append(spec({**entry, "path": path}))
+    validators = selection["validators"]
+    first = None
+    for index in range(2):
+        doc = attempt(api, cwd, paths, validators, base)
+        moved = flow.branch_of(cwd) != branch or flow.git("rev-parse", "HEAD", cwd=cwd) != head
+        if moved or flow.dirty(cwd):
+            # Only the disposable scan checkout can be restored. Never reset a repair agent's branch.
+            doc["unchecked"].append({"why": f"validator changed the checkout at {head}"})
+            doc.update(exit=gates.INCOMPLETE, result="incomplete")
+            doc["coverage"] = {}
+            if moved or base or index:
                 break
+            flow.git("restore", "--source", head, "--staged", "--worktree", "--", ".", cwd=cwd)
+            if flow.dirty(cwd):
+                doc["unchecked"].append({"why": "could not restore the clean scan input"})
+                break
+            first = doc
+            continue
+        if doc["exit"] != gates.INCOMPLETE or index:
+            break
+        first = doc
+        missing = {u.get("validator") for u in doc["unchecked"]}
+        if missing and missing <= set(validators):
+            validators = sorted(missing)
+    if first:
+        doc["violations"] = gates.merged(first["violations"] + doc["violations"])
+        doc["validators"] = sorted(set(first["validators"]) | set(doc["validators"]))
+        doc["coverage"] = {**{k: v for k, v in first["coverage"].items() if k not in validators},
+                           **doc["coverage"]}
+        if doc["violations"] and not doc["unchecked"]:
+            doc.update(exit=gates.VIOLATIONS, result="violations")
+    doc["reports"] = [run["report"] for run in (first, doc) if run and "report" in run]
+    doc["aliases"] = aliases
     return doc
 
 
@@ -88,6 +127,9 @@ def outcomes(selection, initial, proof, unchecked):
     """An unchecked pair or one still awaiting a fix never advances a caller's coverage."""
     rows = []
     checked = {e["path"] for e in initial["entries"]} if initial else set()
+    coverage = {name: set(paths) for name, paths in (initial or {}).get("coverage", {}).items()}
+    if initial and "coverage" not in initial:
+        coverage = dict.fromkeys(initial["validators"], checked)
     for entry in selection["entries"]:
         for name in selection["validators"]:
             path = entry["path"]
@@ -95,18 +137,20 @@ def outcomes(selection, initial, proof, unchecked):
             rows.append(row)
             if not initial:
                 continue
+            path = initial.get("aliases", {}).get(path, path)
             missed = [u for u in unchecked if u.get("validator") in (None, name)
-                      and u.get("path") in (None, path, spec(entry))]
+                      and u.get("path") in (None, path, spec({**entry, "path": path}))]
             if missed:
                 row["why"] = [u["why"] for u in missed]
                 continue
-            if name not in initial["validators"] or path not in checked:
-                continue
             found = [v for v in initial["violations"] if (v["path"], v["validator"]) == (path, name)]
-            if not found:
-                row["outcome"] = "clean"
-            elif proof:
-                false = [v for v in proof["false"] if (v["path"], v["validator"]) == (path, name)]
+            false = [v for v in proof["false"] if (v["path"], v["validator"]) == (path, name)] if proof else []
+            if false:
                 row["false"] = false
-                row["outcome"] = "false" if len(false) == len(found) else "fixed"
+            if found and proof and set(map(identity, found)) - set(map(identity, false)):
+                row["outcome"] = "fixed"
+            elif false:
+                row["outcome"] = "false"
+            elif not found and path in coverage.get(name, ()):
+                row["outcome"] = "clean"
     return rows

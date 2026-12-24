@@ -57,6 +57,8 @@ def result(api, tid):
             if work["status"] == "done":
                 proof = work["fields"].get("verified")
             answer["result"] = flow.section(work, "result")
+            if proof:
+                answer["false"] = proof["false"]
             unchecked = work["fields"].get("unchecked", [])
         doc = fields.get("scan")
         answer["unchecked"] = (doc["unchecked"] if doc else []) + unchecked
@@ -121,6 +123,7 @@ def make_plan(task, doc, commit):
         path.unlink(missing_ok=True)
     work = str(made["tasks"]["fix"]["work"])
     flow.tasks("edit", work, "--type", FIX)
+    flow.tasks("field", work, "matt_flow_role", "work")
     flow.tasks("field", work, "scan", str(tid))
     flow.set_field_file(task, "plan", made)
 
@@ -164,7 +167,7 @@ def scan(api, tid):
             flow.set_field(task, "commit", head)
             flow.set_field_file(task, "scan", doc)
             if doc["exit"] == gates.INCOMPLETE:
-                raise flow.FlowError("Incomplete after retry: " + checks.reason(doc))
+                raise flow.FlowError("Incomplete validation: " + checks.reason(doc))
             if doc["violations"]:
                 make_plan(task, doc, head)
         finally:
@@ -172,10 +175,14 @@ def scan(api, tid):
     else:
         # A session interrupted between persisting the plan and returning the scan slot.
         release(fields["slot"], f"upkeep{tid}", scan_branch(task), fields["commit"])
-    message = f"Clean at {fields['commit']}"
     if fields.get("plan"):
         publish(task)
         message = f"Findings at {fields['commit']}, see {fields['plan']['chain']} (land #{fields['plan']['land']})"
+    else:
+        rows = checks.outcomes(fields["selection"], fields["scan"], None, [])
+        skipped = sum(row["outcome"] == "not checked" for row in rows)
+        message = (f"{skipped} file/validator pairs not checked at {fields['commit']}" if skipped
+                   else f"Clean at {fields['commit']}")
     flow.tasks("section", str(tid), "result", message)
     flow.tasks("move", str(tid), "done")
 
@@ -192,14 +199,7 @@ def verify(api, work, source):
     initial = source["scan"]["violations"]
     findings = initial + work["fields"].get("additional", [])
     reasons = checks.exceptions(work, findings)
-    doc = checks.run(api, cwd, source["selection"], source["commit"])
-    if doc["exit"] == gates.INCOMPLETE:
-        flow.set_field_file(work, "unchecked", doc["unchecked"])
-        why = "Incomplete after retry: " + checks.reason(doc)
-        flow.tasks("move", tid, "blocked", "--reason", why[:1500])
-        return why
-    if "unchecked" in work["fields"]:
-        flow.tasks("field", tid, "unchecked", "--remove")
+    doc = checks.run(api, cwd, source["selection"], source["commit"], source["scan"].get("aliases"))
     numbers = {checks.identity(v): n for n, v in enumerate(findings, 1)}
     left = []
     for v in doc["violations"]:
@@ -211,17 +211,25 @@ def verify(api, work, source):
             left.append(f"{numbers[key]}. {json.dumps(v, ensure_ascii=False)}")
     if len(findings) > len(initial) + len(work["fields"].get("additional", [])):
         flow.set_field_file(work, "additional", findings[len(initial):])
+    if doc["exit"] == gates.INCOMPLETE:
+        flow.set_field_file(work, "unchecked", doc["unchecked"])
+        why = "Incomplete validation: " + checks.reason(doc)
+        flow.tasks("move", tid, "blocked", "--reason", why[:1500])
+        return why
+    if "unchecked" in work["fields"]:
+        flow.tasks("field", tid, "unchecked", "--remove")
     if left:
-        return f"Fix the remaining findings ({doc['report']}):\n" + "\n".join(left)
+        return f"Fix the remaining findings ({', '.join(doc['reports'])}):\n" + "\n".join(left)
     if commit != flow.git("rev-parse", "HEAD", cwd=cwd) or flow.dirty(cwd):
         return "The work changed during validation. Commit and check it again."
-    false = [{**v, "reason": reasons[checks.identity(v)]} for v in initial if checks.identity(v) in reasons]
+    false = [{**v, "number": n, "reason": reasons[checks.identity(v)]}
+             for n, v in enumerate(findings, 1) if checks.identity(v) in reasons]
     unchanged = flow.git("rev-parse", "HEAD^{tree}", cwd=cwd) == flow.git(
         "rev-parse", source["commit"] + "^{tree}", cwd=cwd)
-    if unchanged and len(false) != len(initial):
+    if unchanged and any(checks.identity(v) not in reasons for v in initial):
         return "No fix committed. Explain each false positive in the result."
     flow.set_field_file(work, "verified", {"commit": commit, "false": false, "report": doc["report"],
-                                           "unchanged": unchanged,
+                                           "unchanged": unchanged, "reports": doc["reports"],
                                            "result": flow.section(work, "result")})
     return ""
 
@@ -239,6 +247,10 @@ def finish(api, data):
         raise flow.FlowError("the assigned slot no longer holds the work branch")
     if not flow.uncommitted(work, cwd):
         return
+    # Owner recording may commit catalog and perma changes. Verify the actual review head.
+    if flow.git("rev-parse", "HEAD^{tree}", cwd=cwd) != flow.git(
+            "rev-parse", source["commit"] + "^{tree}", cwd=cwd):
+        flow.finish_work(data)
     proof = fields.get("verified", {})
     if (proof.get("commit") != flow.git("rev-parse", "HEAD", cwd=cwd)
             or proof.get("result") != flow.section(work, "result")):
@@ -249,7 +261,6 @@ def finish(api, data):
             return
     flow.settled(work, "validators")
     if not fields["verified"]["unchanged"]:
-        flow.finish_work(data)
         return
     flow.set_field(work, "retiring", True)
     retire(work, source)

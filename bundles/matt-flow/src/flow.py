@@ -248,6 +248,7 @@ from echo_ext.tasks.exclusion import keys_of, keys_problem
 from echo_ext.tasks.runs import Runs
 from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_problem, selection
 from echo_ext.tests import engine as tests_engine
+from echo_ext.versions import versions
 
 API = None  # the unit's api: every entry (a command, a handler) binds it first
 CLIENT = "python _echo/client/echo.py"
@@ -3920,14 +3921,17 @@ def made_version(task: dict, where: Path, staging: str, key: str) -> tuple[str, 
     if has_origin(where):
         try:
             on_origin = origin_refs(where, staging, tag)[1]
+            if on_origin == at and not here:
+                git("fetch", "-q", "origin", f"refs/tags/{tag}:refs/tags/{tag}", cwd=where)
+                here = git("rev-parse", f"refs/tags/{tag}^{{commit}}", cwd=where)
+                if here != at:
+                    raise FlowError(f"origin's {tag} moved to {here[:12]} while it was fetched")
+                return made
         except FlowError as e:
             raise unpublished(task, where, staging, tag, at, e)
         if on_origin == at:
-            if here:
-                raise FlowError(f"{tag} here is not the version this release made: origin's {tag} at {at[:12]} is. "
-                                f"Drop the one here, `git tag -d {tag}`, then `{FINISH} {task['id']}` publishes it")
-            git("fetch", "-q", "origin", f"refs/tags/{tag}:refs/tags/{tag}", cwd=where)
-            return made
+            raise FlowError(f"{tag} here is not the version this release made: origin's {tag} at {at[:12]} is. "
+                            f"Drop the one here, `git tag -d {tag}`, then `{FINISH} {task['id']}` publishes it")
     version_cmd(where, "made", key, "--forget")
     return None
 
@@ -3943,9 +3947,8 @@ def publish_again(task: dict, where: Path, dev: str, staging: str, commit: str, 
             raise unpublished(task, where, staging, tag, at, e)
         if never:
             raise FlowError(reconcile(task, where, staging, tag, at, never))
-        if lacks:  # both or none
-            r = subprocess.run(["git", "push", "-q", "--atomic", "origin", *lacks], cwd=where, capture_output=True,
-                               text=True, encoding="utf-8", env={**os.environ, **push_env()})
+        if lacks:
+            r, _ = versions.push(where, lacks, "-q", env={**os.environ, **push_env()})
             if r.returncode != 0:
                 raise unpublished(task, where, staging, tag, at, r)
     r = version_cmd(where, "publish", tag[1:], at)
@@ -3966,17 +3969,17 @@ def origin_refs(where: Path, staging: str, tag: str) -> tuple[str | None, str | 
 
 
 def origin_lacks(where: Path, staging: str, tag: str, at: str) -> tuple[list[str], str, str]:
-    """What to push for origin to have the version (refspecs), staging's commit origin has then, and why origin cannot
-    take it as it is (empty: it can). Staging goes as the version's commit; when origin moved on and a person merged
-    that into staging here, as that merge."""
+    """What to push for origin to have the version (refspecs: staging before the tag), staging's commit origin has
+    then, and why origin cannot take it as it is (empty: it can). Staging goes as the version's commit; when origin
+    moved on and a person merged that into staging here, as that merge."""
     head, tagged = origin_refs(where, staging, tag)
     if tagged and tagged != at:
         return [], at, f"origin has another {tag}"
     lacks = [] if tagged else [f"refs/tags/{tag}"]
     if head:
         git("fetch", "-q", "origin", staging, cwd=where)
-        if is_ancestor(at, head, where):
-            return lacks, at, ""
+        if is_ancestor(at, head, where):  # maybe with more on top, e.g. the merge an earlier try pushed
+            return lacks, head, ""
     for new in (at, git("rev-parse", f"refs/heads/{staging}", cwd=where)):
         if is_ancestor(at, new, where) and (not head or is_ancestor(head, new, where)):
             return [f"{new}:refs/heads/{staging}", *lacks], new, ""

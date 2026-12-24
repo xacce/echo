@@ -4915,6 +4915,31 @@ class ReleaseGitTests(TestCase):
         self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
         self.assertEqual(self.rev(self.main, "v1.1.0"), made)
 
+    def test_a_tag_that_cannot_be_fetched_back_keeps_the_tag_the_command_and_the_cause(self):
+        self.with_origin()
+        made, real = self.unpublished(), self.flow.git
+        git(self.main, "push", "-q", "origin", "main", "v1.1.0")
+        git(self.main, "tag", "-d", "v1.1.0")
+
+        def reset(*args, **kw):
+            if args[0] == "fetch" and "refs/tags/v1.1.0" in args[-1]:
+                raise self.flow.FlowError("git fetch: connection reset")
+            return real(*args, **kw)
+        self.flow.git = reset
+        with self.assertRaisesRegex(self.flow.FlowError, rf"(?s)^v1.1.0 is tagged at {made[:12]} .*"
+                                    "finish-release 5`.*connection reset$"):
+            self.stage()
+        self.flow.git = real
+        self.stage()
+        self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
+
+    def test_an_origin_without_atomic_pushes_gets_the_version(self):
+        self.with_origin()
+        git(self.origin, "config", "receive.advertiseAtomic", "false")
+        made = self.unpublished()
+        self.stage()
+        self.assertEqual((self.rev(self.origin, "main"), self.rev(self.origin, "v1.1.0")), (made, made))
+
     def test_a_tag_dropped_everywhere_is_made_again(self):
         self.with_origin()
         self.unpublished()
@@ -4948,8 +4973,10 @@ class ReleaseGitTests(TestCase):
         self.assertIn("finish-release 5", finish)
         self.assertIn(f'-C "{self.main}"', pull)
         subprocess.run(pull, shell=True, check=True, capture_output=True)
+        self.unpublished()  # the merge and the tag go to origin, publishing fails once more
+        self.assertEqual(self.rev(self.origin, "main"), self.rev(self.main, "main"))
         self.stage()
-        self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
+        self.assertEqual(self.commands(), [("make",)] + [("publish", "1.1.0", made)] * 2)
         self.assertEqual(self.rev(self.origin, "v1.1.0"), made)
         for commit in (made, hotfix, self.rev(other, "HEAD")):
             self.assertTrue(self.contains(self.origin, "main", commit))

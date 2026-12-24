@@ -56,15 +56,16 @@ def _run(api, folder, root, cwd, paths, lists, everything, changed_from, only):
     asked, files, missed = entries.select(root, cwd, paths or (), lists, everything, changed_from)
     unchecked = [_unchecked(BASE, m) for m in missed]
     validators, found, failed = _run_kinds(kinds, asked, files, only if asked else None, folder)
-    installed = validators
-    if asked and only and not validators and not failed:
-        # A filter matching nothing can hide an installation with no validators at all.
-        installed, _, failed = _run_kinds(kinds, [], files, None, folder)
-    if not installed and not failed:
-        raise EchoError(f"no gate is installed: {', '.join(cid for cid, _ in kinds)} hold none")
+    if not validators and not failed:
+        # Discovery can prove something is installed, but cannot substitute for a missing answer.
+        installed = set()
+        if asked and only:
+            installed, _, failed = _run_kinds(kinds, [], files, None, folder)
+        if not installed and not failed:
+            raise EchoError(f"no gate is installed: {', '.join(cid for cid, _ in kinds)} hold none")
     unchecked += failed
     unchecked += [_unchecked(BASE, {"validator": name, "why": "no gate with this name answered"})
-                  for name in only or () if name not in installed]
+                  for name in only or () if name not in validators]
     if not asked:
         validators = set()
     violations = _merged(found)

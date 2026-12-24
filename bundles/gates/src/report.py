@@ -88,6 +88,8 @@ def output(folder: Path):
     logs = folder / RUNS
     if logs.is_symlink() or (logs / LOCK).is_symlink() or (logs.exists() and not (logs / LOCK).is_file()):
         raise EchoError(f"refusing to use an unrelated folder: {logs}")
+    if not logs.exists() and any(os.path.lexists(folder / name) for name in (MD, JSON)):
+        raise EchoError(f"refusing to replace existing reports in {folder}: choose another --out folder")
     logs.mkdir(parents=True, exist_ok=True)
     with (logs / LOCK).open("a+b") as lock:
         try:
@@ -106,6 +108,8 @@ def output(folder: Path):
                 raise EchoError(f"refusing to replace {folder / name}: choose another --out folder")
         for name in owned:
             (folder / name).unlink()
+        if owned:
+            (logs / MANIFEST).unlink()
         yield
 
 

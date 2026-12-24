@@ -84,11 +84,13 @@ def read_limits(inst):
 
 
 def account_limits(exe, inst):
-    with subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    with subprocess.Popen(process.contained_argv([exe, "app-server"]), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, env=env(inst), cwd=inst.get("_call", {}).get("cwd"), encoding="utf-8",
                           start_new_session=os.name != "nt") as proc:
-        timer = threading.Timer(common.budget(inst, 15), process.stop, (proc,))
-        timer.start()
+        done = threading.Event()
+        watcher = threading.Thread(target=common.stop_late, args=(inst, proc, common.CLI_SECONDS, done.is_set),
+                                 daemon=True)
+        watcher.start()
         try:
             request(proc, "initialize", 0, clientInfo={"name": "echo", "title": "echo", "version": "1"})
             request(proc, "initialized")
@@ -107,12 +109,13 @@ def account_limits(exe, inst):
                     if not (data.get("rateLimits") or data.get("rateLimitsByLimitId")):
                         raise ValueError("missing quota response")
         finally:
-            timer.cancel()
+            done.set()
+            watcher.join()
             proc.stdin.close()
             try:
                 proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                process.stop(proc)
+                process.end(proc)
     return account, data
 
 

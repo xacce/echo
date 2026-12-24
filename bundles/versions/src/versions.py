@@ -7,7 +7,11 @@ from 1), `counter` (1, 2, 3 ...).
 `make` (on the staging branch, a pr setting, current with origin) asks `versions:new-version` {version, base} (its
 handlers prepare the version and may commit on top), tags the resulting HEAD, pushes the staging branch and the tag,
 then calls `versions:published` {version, commit} (its handlers publish: a GitHub release, a package). Every failure
-says the state and the way back."""
+says the state and the way back.
+
+A caller that may be stopped or fail halfway gives `make` a key of its own: the ref `refs/echo/versions/<key>/<tag>` is
+made in one transaction with the tag, so `made` answers which version that caller made, and only that: never a tag
+that was there already or came from another clone. The refs are the clone's own, never pushed."""
 import re
 import shlex
 import subprocess
@@ -21,7 +25,9 @@ SCHEMES = {"semver": re.compile(r"^(\d+)\.(\d+)\.(\d+)$"), "calver": re.compile(
 NEW_VERSION = "versions:new-version"
 PUBLISHED = "versions:published"
 NOTES = "versions:notes"
-NOTHING_EXIT = 3  # `next` and `make` when there is nothing to release
+NOTHING_EXIT = 3  # `next` and `make` when there is nothing to release, `made` when the key made no version
+MADE = "refs/echo/versions"  # /<key>/<tag> -> the tagged commit: the version `make --key` made
+KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*$")
 CLIENT = "python _echo/client/echo.py"
 
 
@@ -89,6 +95,43 @@ def next_version(api, bump: str | None = None, ref: str = "HEAD", today: date | 
         if bump is None:
             raise NothingToRelease(f"nothing to release: {NOTES} names nothing at {ref}")
     return next_after(s, tagged(api, s, ref), bump, today)
+
+
+def _made_refs(api, key: str) -> dict[str, str]:
+    """The refs that say what `key` made: ref -> commit."""
+    if not KEY.match(key):
+        raise api.EchoError(f"a key is letters, digits, - and _, not {key!r}")
+    out = api.git("for-each-ref", "--format=%(refname) %(objectname)", f"{MADE}/{key}/")
+    return dict(line.split() for line in out.splitlines())
+
+
+def made(api, key: str) -> tuple[str, str] | None:
+    """The version `make` tagged for `key`: (version, the commit tagged). It says what was made, not that the tag is
+    still there."""
+    return next(((ref.rsplit("/", 1)[1][1:], commit) for ref, commit in _made_refs(api, key).items()), None)
+
+
+def _update_refs(api, lines: list[str]) -> None:
+    """The ref changes in one transaction: all or none."""
+    r = subprocess.run(["git", "-C", str(api.project.root), "update-ref", "--stdin"], capture_output=True, text=True,
+                       input="".join(f"{line}\n" for line in lines))
+    if r.returncode != 0:
+        raise api.EchoError(f"git update-ref: {r.stderr.strip()}")
+
+
+def forget(api, key: str) -> None:
+    """What `key` made is not asked for any more."""
+    _update_refs(api, [f"delete {ref}" for ref in _made_refs(api, key)])
+
+
+def _tag(api, tag: str, commit: str, key: str | None) -> None:
+    """The new tag, together with what says that `key` made it (in place of what it made before)."""
+    if key is None:
+        api.git("tag", tag, commit)
+        return
+    mine = f"{MADE}/{key}/{tag}"
+    _update_refs(api, [f"create refs/tags/{tag} {commit}", f"update {mine} {commit}",
+                       *(f"delete {ref}" for ref in _made_refs(api, key) if ref != mine)])
 
 
 def _untracked(api) -> set[str]:
@@ -161,8 +204,9 @@ def publish(api, version: str, commit: str, made: str = "") -> None:
                             f"run it again when fixed: {_publish(version, commit)}") from None
 
 
-def make(api, bump: str | None = None, today: date | None = None) -> tuple[str, str]:
-    """Makes the next version on the staging branch; returns (version, the tagged commit).
+def make(api, bump: str | None = None, today: date | None = None, key: str | None = None) -> tuple[str, str]:
+    """Makes the next version on the staging branch; returns (version, the tagged commit). `key`: the caller's, `made`
+    answers with this version from the tag on, whatever fails after it.
 
     1. Refuses off the staging branch, with uncommitted changes, when HEAD already has a version, and (with an
        origin) when the staging branch is behind origin's after `git fetch --tags`: nothing is touched.
@@ -173,6 +217,8 @@ def make(api, bump: str | None = None, today: date | None = None) -> tuple[str, 
        push says how to push and publish by hand; refused as non-fast-forward (origin moved since the fetch), how to
        drop the version and make it again.
     4. Calls `versions:published` {version, commit}."""
+    if key is not None:
+        _made_refs(api, key)  # a bad key is refused before anything is done
     staging, branch = branches.role(api, "staging"), api.git("branch", "--show-current")
     if branch != staging:
         raise api.EchoError(f"a version is made on the staging branch {staging!r} (pr setting staging), not on "
@@ -212,7 +258,7 @@ def make(api, bump: str | None = None, today: date | None = None) -> tuple[str, 
         raise api.EchoError(f"{tag}: the {NEW_VERSION} handlers left uncommitted changes or new files; nothing is "
                             f"tagged, commit them in the handler\n{_undo(api, base, before)}")
     commit = api.git("rev-parse", "HEAD")
-    api.git("tag", tag, commit)
+    _tag(api, tag, commit, key)
     if origin:
         r = subprocess.run(["git", "-C", str(api.project.root), "push", "--atomic", "--porcelain", "origin", staging,
                             f"refs/tags/{tag}"], capture_output=True, text=True)

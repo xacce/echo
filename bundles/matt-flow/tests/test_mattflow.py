@@ -4701,7 +4701,7 @@ class ReleaseGitTests(TestCase):
         git(main, "worktree", "add", "-q", "-b", "release/5", str(self.slot), "dev")
         self.commit(self.slot, "dev.txt", "dev\n")
         self.flow = f = load_flow()
-        self.calls, self.made, self.make_code = [], [], 0
+        self.calls, self.made, self.make_code, self.keys, self.fail_publish = [], [], 0, {}, False
         self.task = {"id": 5, "fields": {"slot": str(self.slot)}, "sections": []}
         f.tasks = lambda *a: self.calls.append(a)
         f.root = lambda: main
@@ -4716,13 +4716,26 @@ class ReleaseGitTests(TestCase):
         git(where, "commit", "-q", "-m", name)
 
     def version_make(self, where, *args):
-        """Core's `version make` as echo's own new-version does it: a commit on the staging branch."""
-        self.made.append((where, args))
-        if self.make_code == 0:
-            self.commit(where, "VERSION", "1.1.0\n")
-            git(where, "tag", "v1.1.0")
-        return types.SimpleNamespace(returncode=self.make_code, stdout="made 1.1.0" if not self.make_code else "",
-                                     stderr="" if not self.make_code else "nothing to release")
+        """versions' commands: `make` as echo's own new-version does it, a commit on the staging branch, and what
+        `make --key` made answered by `made`. The calls but `made` are kept in self.made, without the key."""
+        if args[0] == "made":
+            found = self.keys.pop(args[1], None) if "--forget" in args else self.keys.get(args[1])
+            said = json.dumps({"version": found[0], "commit": found[1]}) if found else ""
+            return types.SimpleNamespace(returncode=0 if found or "--forget" in args else 3, stdout=said, stderr="")
+        key = args[args.index("--key") + 1] if "--key" in args else None
+        self.made.append((where, args[:args.index("--key")] if key else args))
+        code, out, err = self.make_code, "", "nothing to release" if self.make_code else ""
+        if args[0] == "make" and not code:
+            tagged = git(where, "tag", "--points-at", "HEAD").split()
+            if tagged:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr=f"HEAD is already {tagged[0]}")
+            version = f"1.{len(git(where, 'tag').split()) + 1}.0"
+            self.commit(where, "VERSION", version + "\n")
+            git(where, "tag", "v" + version)
+            self.keys[key], out = (version, self.rev(where, "HEAD")), f"made {version}"
+        if self.fail_publish and not code:
+            code, err = 1, "v is made; versions:published failed:\nno network\nrun it again when fixed: `x`"
+        return types.SimpleNamespace(returncode=code, stdout=out, stderr=err)
 
     def stage(self):
         self.flow.to_staging(self.task, self.slot, "dev", self.rev(self.slot, "HEAD"))
@@ -4745,6 +4758,7 @@ class ReleaseGitTests(TestCase):
         self.assertTrue(self.contains(self.main, "main", tested))
         self.assertTrue(self.contains(self.main, "dev", self.rev(self.main, "main")))  # merged back
         self.assertEqual((self.main / "VERSION").read_text(encoding="utf-8"), "1.1.0\n")
+        self.assertEqual(self.keys, {})  # released: nothing is left to take up
         self.assertIn(("field", "5", "released", "true"), self.calls)
         self.assertIn(("field", "5", "version", '"v1.1.0"'), self.calls)  # the tag's, not what core printed
         self.assertIn(("echo", "slots", "release", "--force"), self.calls)
@@ -4789,7 +4803,6 @@ class ReleaseGitTests(TestCase):
         self.assertIn("no version", note[3])
         self.assertNotIn("version", [c[2] for c in self.calls if c[0] == "field"])
         self.assertIn(("field", "5", "released", "true"), self.calls)
-        self.assertNotIn("making", self.task["fields"])  # no version is left to take up
         self.assertEqual(self.made, [(self.main, ("make",))])  # nothing is published
         self.assertTrue(self.contains(self.main, "dev", self.rev(self.main, "main")))  # merged back
         self.assertEqual(git(self.main, "tag"), "")
@@ -4843,121 +4856,113 @@ class ReleaseGitTests(TestCase):
         self.assertEqual(subprocess.run(["git", "-C", str(self.main), "branch", "--list", "release/5"],
                                         capture_output=True, text=True).stdout.strip(), "")
 
-    def failing_publish(self):
-        """`version_cmd` as versions does it: make refuses a head with a version; the first publishing fails."""
-        self.fail_publish = True
-
-        def cmd(where, *args):
-            self.made.append((where, args))
-            code, err = 0, ""
-            if args[0] == "make" and git(where, "tag", "--points-at", "HEAD"):
-                return types.SimpleNamespace(returncode=1, stdout="", stderr="HEAD is already "
-                                             + git(where, "tag", "--points-at", "HEAD"))
-            if args[0] == "make":
-                version = f"1.{len(git(where, 'tag').split()) + 1}.0"
-                self.commit(where, "VERSION", version + "\n")
-                git(where, "tag", "v" + version)
-            if self.fail_publish:
-                code, err = 1, "v is made; versions:published failed:\nno network\nrun it again when fixed: `x`"
-            return types.SimpleNamespace(returncode=code, stdout="", stderr=err)
-        self.flow.version_cmd = cmd
-
     def commands(self) -> list[tuple]:
         return [args for _, args in self.made]
 
-    def test_a_version_not_published_in_the_slot_is_published_again_there(self):
-        git(self.main, "switch", "-q", "--detach")  # no folder holds main: the slot does the staging step
-        self.failing_publish()
+    def unpublished(self) -> str:
+        """The staging step whose publishing fails: the version is made. -> its commit."""
+        self.fail_publish = True
         with self.assertRaisesRegex(self.flow.FlowError, "(?s)^v1.1.0 is tagged at .*finish-release 5`.*no network$"):
             self.stage()
-        self.assertEqual(self.branch(self.slot), "release/5")
-        made = self.rev(self.main, "v1.1.0")
         self.fail_publish = False
+        return self.rev(self.main, "v1.1.0")
+
+    def with_origin(self) -> Path:
+        """An origin with main and dev as they are, and another clone of it."""
+        self.origin, other = self.main.parent / "origin.git", self.main.parent / "other"
+        git(self.main, "clone", "-q", "--bare", str(self.main), str(self.origin))
+        git(self.main, "remote", "add", "origin", str(self.origin))
+        git(self.slot, "push", "-q", "origin", "HEAD:dev")
+        git(self.main, "clone", "-q", str(self.origin), str(other))
+        with open(other / ".git/config", "a", encoding="utf-8") as cfg:
+            cfg.write("[user]\n\temail = t@t\n\tname = t\n")
+        return other
+
+    def test_a_version_not_published_in_the_slot_is_published_again_there(self):
+        git(self.main, "switch", "-q", "--detach")  # no folder holds main: the slot does the staging step
+        made = self.unpublished()
+        self.assertEqual(self.branch(self.slot), "release/5")
         self.stage()
         self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
         self.assertEqual(self.rev(self.main, "main"), made)
         self.assertTrue(self.contains(self.main, "dev", made))
         self.assertIn(("field", "5", "version", '"v1.1.0"'), self.calls)
+        self.assertEqual(self.keys, {})
 
-    def test_a_version_made_after_a_failed_attempt_is_dropped_to_staging_before_the_first(self):
-        self.commit(self.slot, "more.txt", "x\n")
-        self.commit(self.main, "hotfix.txt", "x\n")  # staging has its own commit: dev comes in with a merge
-        before = self.rev(self.main, "main")
-        self.make_code = 1
-        with self.assertRaises(self.flow.FlowError):
-            self.stage()  # no version made, the merge stays in staging
-        self.assertNotEqual(self.rev(self.main, "main"), before)
-        self.failing_publish()
-        with self.assertRaises(self.flow.FlowError):
-            self.stage()
-        self.assertEqual(self.task["fields"]["making"]["before"], before)
+    def test_a_tag_the_release_s_key_did_not_make_is_never_taken_up(self):
+        # a finish stopped before its tag, then a release by hand on the very commit; or another clone's tag that
+        # `versions make` fetched: staging's head has a version, the key has none
+        git(self.main, "merge", "-q", "--ff-only", "release/5")
+        git(self.main, "tag", "v1.0.0")
+        for _ in range(2):  # the finish again: the same answer
+            with self.assertRaisesRegex(self.flow.FlowError, "HEAD is already v1.0.0"):
+                self.stage()
+        self.assertEqual(self.commands(), [("make",), ("make",)])
 
-    def test_a_finish_stopped_inside_version_make_takes_its_version_up(self):
-        self.failing_publish()
-        with self.assertRaises(self.flow.FlowError):
-            self.stage()
-        made = self.rev(self.main, "main")
-        for name in ("tag", "at"):  # stopped before the failure was written down
-            del self.task["fields"]["making"][name]
-        self.fail_publish = False
+    def test_the_version_of_another_tested_commit_is_not_taken_up(self):
+        self.unpublished()
+        self.commit(self.slot, "more.txt", "x\n")  # the release's gate ran again on another commit
+        self.stage()
+        self.assertEqual(self.commands(), [("make",), ("make",)])
+        self.assertIn(("field", "5", "version", '"v1.2.0"'), self.calls)
+
+    def test_a_tag_deleted_here_comes_back_from_origin(self):
+        self.with_origin()
+        made = self.unpublished()
+        git(self.main, "push", "-q", "origin", "main", "v1.1.0")
+        git(self.main, "tag", "-d", "v1.1.0")
         self.stage()
         self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
+        self.assertEqual(self.rev(self.main, "v1.1.0"), made)
 
-    def test_another_release_s_version_at_staging_s_head_is_not_taken_up(self):
-        self.failing_publish()
-        git(self.main, "merge", "-q", "--ff-only", "release/5")
-        git(self.main, "tag", "v1.0.0")  # another release's, on the very commit this one tested
-        with self.assertRaisesRegex(self.flow.FlowError, "HEAD is already v1.0.0"):
-            self.stage()
-        with self.assertRaisesRegex(self.flow.FlowError, "HEAD is already v1.0.0"):
-            self.stage()  # the finish again: the same answer
-        self.assertEqual(self.commands(), [("make",), ("make",)])
-
-    def test_a_stopped_finish_leaves_the_version_another_release_made_on_top(self):
-        tested, before = self.rev(self.slot, "HEAD"), self.rev(self.main, "main")
-        git(self.main, "merge", "-q", "--ff-only", tested)
-        self.task["fields"]["making"] = {"tested": tested, "before": before, "base": tested}  # stopped before the tag
-        git(self.main, "switch", "-q", "dev")
-        git(self.main, "merge", "-q", "--ff-only", tested)
-        self.commit(self.main, "theirs.txt", "x\n")
-        git(self.main, "switch", "-q", "main")
-        git(self.main, "merge", "-q", "--ff-only", "dev")
-        git(self.main, "tag", "v2.0.0")
-        self.failing_publish()
-        with self.assertRaisesRegex(self.flow.FlowError, "HEAD is already v2.0.0"):
-            self.stage()
-        self.assertEqual(self.commands(), [("make",)])
-
-    def test_a_version_origin_can_never_take_is_dropped_by_the_commands_said_and_made_again(self):
-        origin, other = self.main.parent / "origin.git", self.main.parent / "other"
-        git(self.main, "clone", "-q", "--bare", str(self.main), str(origin))
-        git(self.main, "remote", "add", "origin", str(origin))
-        git(self.slot, "push", "-q", "origin", "HEAD:dev")
-        self.failing_publish()  # nothing pushed: the stand-in's make stops after the tag
-        git(self.main, "clone", "-q", str(origin), str(other))
-        git(other, "config", "user.email", "t@t")
-        git(other, "config", "user.name", "t")
-
-        def make_while_origin_moves(where, *args, cmd=self.flow.version_cmd):
-            self.commit(other, "hotfix.txt", "x\n")
-            git(other, "push", "-q", "origin", "HEAD:main")
-            self.flow.version_cmd = cmd
-            return cmd(where, *args)
-        self.flow.version_cmd = make_while_origin_moves
-        with self.assertRaisesRegex(self.flow.FlowError, "cannot be pushed: origin/main moved on") as e:
-            self.stage()
-        with self.assertRaisesRegex(self.flow.FlowError, "cannot be pushed: origin/main moved on"):
-            self.stage()  # nothing was dropped yet: nothing is made or published
-        self.assertEqual(self.commands(), [("make",)])
-        said = str(e.exception).split("`")[1::2]
-        self.assertIn("finish-release 5", said.pop())
-        for line in said:
-            subprocess.run(line, shell=True, check=True, capture_output=True)
-        self.fail_publish = False
+    def test_a_tag_dropped_everywhere_is_made_again(self):
+        self.with_origin()
+        self.unpublished()
+        git(self.main, "tag", "-d", "v1.1.0")
         self.stage()
         self.assertEqual(self.commands(), [("make",), ("make",)])
-        self.assertTrue(self.contains(self.main, "main", self.rev(other, "HEAD")))
-        self.assertEqual(git(self.main, "tag"), "v1.1.0")
+
+    def test_origin_offline_on_the_retry_keeps_the_tag_the_command_and_the_cause(self):
+        self.with_origin()
+        made = self.unpublished()
+        git(self.main, "remote", "set-url", "origin", str(self.main.parent / "gone.git"))
+        with self.assertRaisesRegex(self.flow.FlowError, rf"(?s)^v1.1.0 is tagged at {made[:12]} \(pushed or not: "
+                                    r"unknown\): `.*finish-release 5`.*gone.git"):
+            self.stage()
+        git(self.main, "tag", "-d", "v1.1.0")  # and with the tag gone: nobody can say it was dropped
+        with self.assertRaisesRegex(self.flow.FlowError, "(?s)^v1.1.0 is tagged at .*unknown.*finish-release 5`"):
+            self.stage()
+        self.assertEqual((self.commands(), len(self.keys)), ([("make",)], 1))
+
+    def test_origin_that_moved_on_is_merged_by_a_person_and_no_commit_is_lost(self):
+        other = self.with_origin()
+        made = self.unpublished()  # the stand-in pushes nothing
+        self.commit(other, "theirs.txt", "x\n")
+        git(other, "push", "-q", "origin", "HEAD:main")
+        self.commit(self.main, "hotfix.txt", "x\n")  # a person's, on staging here
+        hotfix = self.rev(self.main, "HEAD")
+        with self.assertRaisesRegex(self.flow.FlowError, "not pushed: origin/main moved on without it") as e:
+            self.stage()
+        self.assertNotIn("reset", str(e.exception))
+        pull, finish = str(e.exception).split("`")[1::2]
+        self.assertIn("finish-release 5", finish)
+        self.assertIn(f'-C "{self.main}"', pull)
+        subprocess.run(pull, shell=True, check=True, capture_output=True)
+        self.stage()
+        self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
+        self.assertEqual(self.rev(self.origin, "v1.1.0"), made)
+        for commit in (made, hotfix, self.rev(other, "HEAD")):
+            self.assertTrue(self.contains(self.origin, "main", commit))
+            self.assertTrue(self.contains(self.origin, "dev", commit))
+
+    def test_a_local_commit_on_top_of_the_version_is_not_pushed_with_it(self):
+        self.with_origin()
+        made = self.unpublished()
+        self.commit(self.main, "hotfix.txt", "x\n")
+        self.stage()
+        self.assertEqual((self.rev(self.origin, "main"), self.rev(self.origin, "v1.1.0")), (made, made))
+        self.assertTrue(self.contains(self.origin, "dev", made))
+        self.assertTrue((self.main / "hotfix.txt").exists())
 
 
 # The project's own versions handlers: new-version commits the version's file, published logs what it was given and
@@ -5037,7 +5042,7 @@ class ReleasePublishTests(EndToEnd):
         self.assertEqual(git(self.origin, "rev-parse", "v1^{commit}"), commit)
         self.assertEqual(git(self.origin, "rev-parse", "main"), commit)  # no commit added
         self.assertTrue(self.ancestor(self.origin, self.DEV, commit))  # merged back
-        self.assertNotIn("making", task["fields"])
+        self.assertEqual(git(self.repo, "for-each-ref", "refs/echo"), "")  # nothing is left to take up
 
     def test_a_version_whose_publishing_failed_is_published_again(self):
         self.broken.touch()
@@ -5049,18 +5054,25 @@ class ReleasePublishTests(EndToEnd):
         self.assertIn(f"`python _echo/client/echo.py matt-flow finish-release {self.tid}`", why)
         self.assertNotIn("versions publish", why)  # one command, not two
         self.assertFalse(self.ancestor(self.origin, self.DEV, commit))
-        refs, fields = git(self.origin, "show-ref"), self.task(self.tid)["fields"]
+        refs = git(self.origin, "show-ref")
         self.finish_again()  # not fixed yet: blocked again for the same reason, in the same state
         self.assertEqual(self.blocked(), why)
         self.assertEqual(git(self.origin, "show-ref"), refs)  # no commit, no tag, dev as it was
         self.assertEqual((git(self.repo, "tag"), git(self.repo, "rev-parse", "main")), ("v1", commit))
-        again = self.task(self.tid)["fields"]
-        self.assertEqual(again["making"], fields["making"])
-        self.assertFalse({"version", "released"} & set(again))
+        self.assertFalse({"version", "released"} & set(self.task(self.tid)["fields"]))
         self.broken.unlink()
         self.finish_again()
         self.assert_released(commit)
         self.assertEqual(self.published(), [f"1 {commit}"] * 3)
+
+    def test_a_version_another_clone_made_of_the_tested_commit_is_left_alone(self):
+        tested = git(self.slot, "rev-parse", "HEAD")
+        git(self.slot, "push", "-q", "origin", "HEAD:main", "HEAD:refs/tags/v1")  # the tag is not here yet
+        self.hand_in(self.tid)
+        self.assertIn("HEAD is already v1", self.blocked())
+        self.finish_again()  # the tag is here now, `versions make` fetched it
+        self.assertIn("HEAD is already v1", self.blocked())
+        self.assertEqual((self.published(), git(self.origin, "rev-parse", "main", "v1").split()), ([], [tested] * 2))
 
     def test_a_version_whose_push_failed_is_pushed_then_published(self):
         git(self.repo, "remote", "set-url", "--push", "origin", str(self.tmp / "missing.git"))

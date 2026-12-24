@@ -470,3 +470,46 @@ class MakeTests(TestCase):
         r = self.versions("publish", "1", head)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.fired()[-1], f"pub 1 {head}")
+
+    def made(self, key: str):
+        r = self.versions("made", key)
+        return json.loads(r.stdout) if r.returncode == 0 else r.returncode
+
+    def test_a_key_answers_with_the_version_made_for_it_whatever_failed_after_the_tag(self):
+        self.flag("commit-a")
+        self.flag("fail-pub")
+        self.assertEqual(self.versions("make", "--key", "mine").returncode, 1)
+        head = self.head()
+        self.assertEqual(self.made("mine"), {"version": "1", "commit": head})
+        self.assertEqual(self.made("other"), 3)
+        self.assertIn("HEAD is already v1", self.versions("make", "--key", "other").stderr)
+        self.assertEqual(self.made("other"), 3)  # a refusal claims nothing
+        self.p.git("commit", "-q", "--allow-empty", "-m", "more")
+        self.versions("make", "--key", "mine")
+        self.assertEqual(self.made("mine")["version"], "2")  # the last one made for it
+        self.assertEqual(self.versions("made", "mine", "--forget").returncode, 0)
+        self.assertEqual((self.made("mine"), self.tags()), (3, ["v1", "v2"]))
+        self.assertEqual(self.p.git("for-each-ref", "refs/echo"), "")
+
+    def test_a_key_claims_no_tag_that_make_fetched_or_a_person_made(self):
+        self.bare_origin()
+        self.p.git("push", "-q", "origin", "main", "HEAD:refs/tags/v1")  # another clone's; not here before make
+        self.assertEqual(self.tags(), [])
+        self.assertIn("HEAD is already v1", self.versions("make", "--key", "mine").stderr)
+        self.assertEqual((self.tags(), self.made("mine")), (["v1"], 3))
+        self.p.git("commit", "-q", "--allow-empty", "-m", "more")
+        self.flag("fail-a")  # stopped before the tag; then a person tags the very commit
+        self.assertEqual(self.versions("make", "--key", "mine").returncode, 1)
+        self.p.git("tag", "v2")
+        self.assertEqual(self.made("mine"), 3)
+
+    def test_a_key_names_the_scheme_s_version_beside_another_tag(self):
+        self.config("semver")
+        self.p.git("tag", "v1.0")  # no version of the scheme
+        self.assertEqual(self.versions("make", "--bump", "major", "--key", "mine").returncode, 0)
+        self.assertEqual(self.made("mine"), {"version": "1.0.0", "commit": self.head()})
+
+    def test_a_bad_key_is_refused_before_anything_is_done(self):
+        for key in ("a/b", "../x", ""):
+            self.assertIn("a key is", self.versions("make", "--key", key).stderr)
+        self.assertEqual((self.tags(), self.fired()), ([], []))

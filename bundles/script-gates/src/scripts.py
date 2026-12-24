@@ -39,8 +39,8 @@ def run(api, payload) -> dict:
         if only is not None and name not in only:
             continue
         if name not in found:
-            unchecked.append({"validator": name, "why": "configure.script-gates.validators names it, no unit has a "
-                                                        "validator of this name"})
+            unchecked.append({"validator": name, "why": f"configure.script-gates.validators.{name}: no validator of "
+                                                        f"this name"})
             continue
         own = said.get(name, {})
         if not own.get("enabled", True):

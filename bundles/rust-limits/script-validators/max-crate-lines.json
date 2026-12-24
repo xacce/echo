@@ -1,0 +1,13 @@
+{
+ "kinds": [
+  "crate-lines"
+ ],
+ "grades": [
+  "B"
+ ],
+ "description": "A Rust crate has at most max_lines lines in src/ (the unit's setting).",
+ "extensions": [
+  ".rs",
+  "Cargo.toml"
+ ]
+}

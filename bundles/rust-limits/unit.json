@@ -1,8 +1,9 @@
 {
  "name": "rust-limits",
  "description": "File limits plus: a Rust crate has at most max_lines lines in src/.",
- "api": 1,
- "requires": {"file-limits": ">=1"},
+ "api": 2,
+ "requires": {"file-limits": ">=2", "script-gates": ">=1"},
+ "commands": {"gate": "gate:run"},
  "settings": {"schema": {"type": "object", "additionalProperties": false,
                          "properties": {"max_lines": {"type": "integer", "minimum": 1, "default": 10000}}}},
  "contrib": {

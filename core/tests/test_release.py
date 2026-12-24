@@ -26,7 +26,8 @@ if args[:2] == ["auth", "token"]:
         sys.exit("not logged in")
     print(os.environ.get("FAKE_GH_TOKEN", "token-" + args[-1]))
     sys.exit(0)
-if os.environ.get("FAKE_GH_FAIL"):
+fail = os.environ.get("FAKE_GH_FAIL")
+if fail == "1" or (fail == "create" and args[:2] in (["release", "create"], ["release", "upload"])):
     message = "gh is down"
     if os.environ.get("FAKE_GH_LEAK"):
         message += " token=" + (os.environ.get("GH_TOKEN") or "")
@@ -198,7 +199,7 @@ class ReleaseTests(TestCase):
         with self.assertRaisesRegex(EchoError, "the push of v0.1.0 failed"):
             self.release()
         self.p.git("config", "--unset", "remote.origin.pushurl")
-        with environ({"FAKE_GH_FAIL": "1"}):
+        with environ({"FAKE_GH_FAIL": "create"}):
             with self.assertRaisesRegex(EchoError, "v0.1.0 is on origin, the GitHub Release failed"):
                 self.release()
         self.assertTrue(self.on_origin("v0.1.0"))
@@ -206,7 +207,17 @@ class ReleaseTests(TestCase):
         (self.releases / "v0.1.0" / "get-echo.py").unlink()  # an upload that stopped half way
         self.assertEqual(self.release("0.1.0"), 0)
         self.assertTrue((self.releases / "v0.1.0" / "get-echo.py").is_file())
-        self.assertEqual(self.gh_calls()[-1], ["release", "upload"])
+        upload = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(upload[:3], ["release", "upload", "v0.1.0"])
+        self.assertEqual([Path(x).name for x in upload[3:]], ["get-echo.py"])
+
+    def test_a_failed_lookup_is_not_a_missing_release(self):
+        self.tag("0.1.0")
+        with environ({"FAKE_GH_FAIL": "1"}):
+            with self.assertRaisesRegex(EchoError, "cannot read GitHub Release v0.1.0: gh is down"):
+                self.release()
+        self.assertFalse(self.on_origin("v0.1.0"))
+        self.assertFalse(any(a == ["release", "create"] for a in self.gh_calls()))
 
     def test_no_tag_or_no_yes_nothing_is_published(self):
         with self.assertRaisesRegex(EchoError, "no version tag in HEAD: a version is made by `versions make`"):
@@ -404,7 +415,9 @@ class RepoPublishTests(TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((self.releases / "v0.1.0" / "get-echo.py").is_file())
         actions = self.release_actions()
-        self.assertEqual(actions[-1][:2], ["release", "upload"])
+        self.assertEqual(actions[-1][:3], ["release", "upload", "v0.1.0"])
+        self.assertNotIn("--clobber", actions[-1])
+        self.assertEqual([Path(x).name for x in actions[-1][3:]], ["get-echo.py"])
         self.assertEqual(sum(1 for a in actions if a[:2] == ["release", "create"]),
                          sum(1 for a in before if a[:2] == ["release", "create"]))
 
@@ -457,3 +470,35 @@ class RepoPublishTests(TestCase):
         r = self.p.run("versions", "make", "--bump", "minor", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((self.releases / "v0.1.0" / "manifest.json").is_file())
+
+    def test_a_remote_tag_at_another_commit_is_refused(self):
+        head = self.p.git("rev-parse", "HEAD")
+        self.p.git("commit", "-q", "--allow-empty", "-m", "another release")
+        other = self.p.git("rev-parse", "HEAD")
+        self.p.git("tag", "-a", "v0.1.0", "-m", "remote release", other)
+        self.p.git("push", "-q", "origin", "refs/tags/v0.1.0")
+        self.p.git("reset", "-q", "--hard", head)
+        self.p.git("tag", "-d", "v0.1.0")
+        self.p.git("tag", "v0.1.0", head)
+        r = self.p.run("versions", "publish", "0.1.0", head, env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"origin has v0.1.0 at {other[:12]}, not {head[:12]}", r.stderr)
+        self.assertFalse((self.releases / "v0.1.0").exists())
+        self.assertFalse(any(a[:2] in (["release", "create"], ["release", "upload"]) for a in self.release_actions()))
+
+    def test_a_client_startup_failure_is_not_published_already(self):
+        head = self.p.git("rev-parse", "HEAD")
+        self.p.git("tag", "v0.1.0", head)
+        self.p.write("core/src/client.py", "import sys\nprint('echo: not in a git worktree', file=sys.stderr)\n"
+                                           "sys.exit(3)\n")
+        r = self.p.run("versions", "publish", "0.1.0", head, env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("versions:published failed", r.stderr)
+        self.assertIn("not in a git worktree", r.stderr)
+
+    def test_a_non_version_never_dispatches_release_check(self):
+        r = self.p.run("versions", "publish", "check", "HEAD", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not a release version X.Y.Z", r.stderr)
+        self.assertNotIn("vcheck published", r.stdout + r.stderr)
+        self.assertFalse((self.releases / "vcheck").exists())

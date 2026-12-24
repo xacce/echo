@@ -140,14 +140,16 @@ One path, the one every project has: the flow's release task runs `versions make
 repo its local unit feeds `versions:notes` from the units' `changes/` notes (`api.release_notes`), refuses in
 `versions:new-version` a commit that is not releasable (`api.release_check`) and publishes in `versions:published` the
 version versions made: versions computes the version (semver, the biggest `bump:` of the notes), tags it, pushes the
-staging branch and the tag, and its local handler runs the tree's own `release VERSION` (so a repo pinned to an older
-core publishes with its tree's release code) with consent for exactly that version and commit and through pr's
-`gh_user` account (`echo_ext.pr.gh.env`). Releasing a release task is the owner's consent to publish what it makes, no
-second `yes`.
+staging branch and the tag, and its local handler runs the tree's own `release publish VERSION COMMIT` entry point (so
+a repo pinned to an older core publishes with its tree's release code); the version and commit are arguments, never
+environment, and validate to an `X.Y.Z` version before dispatch. It publishes through pr's `gh_user` account
+(`echo_ext.pr.gh.env`). Releasing a release task is the owner's consent to publish what it makes, no second `yes`.
 
 `python _echo/client/echo.py release [VERSION]` (default: the last release tag `HEAD` holds) publishes or finishes a
 tag by hand, behind the owner's gate (`api.owner_confirm`); it still refuses without a terminal or `ECHO_OWNER=1`.
-Every unit of the tag's commit (`git archive`: nothing of the worktree) is built once.
+Every unit of the tag's commit (`git archive`: nothing of the worktree) is built once. The tag on origin is resolved
+to its commit (annotated tags peeled) and refused when it is at another commit than the local tag; a failed GitHub
+Release view is an error, only a confirmed missing release is absent.
 
 1. The last release before it: the highest tag `vX.Y.Z` below it in its history. An echo 1 tag (no
    `core/unit.json` in it) counts for the version only: the release is a first one.
@@ -162,8 +164,8 @@ Every unit of the tag's commit (`git archive`: nothing of the worktree) is built
    environment: `GH_TOKEN`; the repo's `versions:published` handler sets it from pr's `gh_user`). No GitHub Actions.
 
 The push and the GitHub Release are each made only when missing: after a failure, `versions publish VERSION COMMIT`
-or `echo release VERSION` again finishes it (a Release missing assets gets them with `gh release upload --clobber`);
-a Release with every asset: nothing to do. The consent of `versions:published` is for exactly that publication: the
-handler sets `ECHO_RELEASE_CONSENT=<version> <commit>` only on the release process, and `release` drops it before any
-child process; `echo release`, `echo-install` and `problems send` keep their owner's gate. The notes in `changes/`
-stay: they are the units' history.
+or `echo release VERSION` again finishes it (a Release missing assets gets only those assets, with `gh release upload`
+and no `--clobber`); a Release with every asset: nothing to do. The consent of `versions:published` is for exactly
+that publication and travels only in the `release publish VERSION COMMIT` arguments, never in the environment;
+`echo release`, `echo-install` and `problems send` keep their owner's gate. The notes in `changes/` stay: they are
+the units' history.

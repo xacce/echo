@@ -1,17 +1,17 @@
 """echo's own release (spec/build.md, Release). The version and its tag are made by `versions make` on the staging
 branch like any project's (the echo repo's local unit feeds versions:notes from the units' changes/ notes and asks
 `release check` in versions:new-version). The echo repo's local unit also contributes `versions:published`: it runs
-the tree's own `release VERSION` with consent for exactly that version and commit, so a release task publishes without
-a second `yes`. `echo release [VERSION]` by hand publishes that tag behind the owner's gate: builds its commit once,
-checks it against the last release and on a clean project, signs a manifest of its artifacts and puts them on a
-GitHub Release through `gh`. No GitHub Actions.
+the tree's own `release publish VERSION COMMIT`, consenting in argv to exactly that version and commit, so a release
+task publishes without a second `yes`. `echo release [VERSION]` by hand publishes that tag behind the owner's gate:
+builds its commit once, checks it against the last release and on a clean project, signs a manifest of its artifacts
+and puts them on a GitHub Release through `gh`. No GitHub Actions.
 
 A publication that stopped half way is finished by `echo release VERSION` (or `versions publish VERSION COMMIT`)
-again: the push of the tag and the GitHub Release are each made only when missing.
+again: the push of the tag and the GitHub Release are each made only when missing, and only missing assets are
+uploaded. A tag on origin at another commit is refused before anything is published.
 """
 import io
 import json
-import os
 import re
 import subprocess
 import tempfile
@@ -27,8 +27,7 @@ BUMPS = ("patch", "minor", "major")
 TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 SIGNERS = Path("core") / "src" / "allowed_signers.txt"  # in the tree released: the keys its releases are signed with
 GET_ECHO = Path("core") / "src" / "get_echo.py"
-USAGE = "usage: release [VERSION] | release check [REV] [--since BASE]"
-CONSENT_ENV = "ECHO_RELEASE_CONSENT"  # "<version> <commit>": consent for one publication, read and dropped by make
+USAGE = "usage: release [VERSION] | release check [REV] [--since BASE] | release publish VERSION COMMIT"
 
 
 # assets -------------------------------------------------------------------------------------------------------------
@@ -220,11 +219,33 @@ class Gh:
                               encoding="utf-8")
 
     def published(self, tag: str) -> set[str] | None:
-        """The asset names of the GitHub Release `tag`; None when there is none."""
+        """The asset names of the GitHub Release `tag`; None when it is confirmed missing, an EchoError for any
+        other lookup failure."""
         r = self("release", "view", tag, "--json", "assets")
         if r.returncode != 0:
-            return None
+            said = "\n".join(x for x in (r.stdout.strip(), r.stderr.strip()) if x)
+            low = said.lower()
+            if "not found" in low and ("release" in low or "404" in low):
+                return None
+            raise EchoError(f"cannot read GitHub Release {tag}: {said or f'exit code {r.returncode}'}")
         return {a["name"] for a in json.loads(r.stdout or "{}").get("assets", [])}
+
+
+def remote_tag(root: Path, tag: str) -> tuple[bool, str]:
+    """(origin has `tag`, the commit it resolves to there; an annotated tag is peeled to its commit)."""
+    r = subprocess.run(["git", "-C", str(root), "ls-remote", "--tags", "origin", f"refs/tags/{tag}",
+                        f"refs/tags/{tag}^{{}}"], capture_output=True, text=True, encoding="utf-8")
+    if r.returncode != 0:
+        raise EchoError(f"git ls-remote origin: {(r.stderr or r.stdout).strip()}")
+    refs = {}
+    for line in r.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if sha and ref:
+            refs[ref.strip()] = sha.strip()
+    direct = refs.get(f"refs/tags/{tag}")
+    if direct is None:
+        return False, ""
+    return True, refs.get(f"refs/tags/{tag}^{{}}", direct)
 
 
 def _echo_repo(root: Path) -> None:
@@ -281,14 +302,22 @@ def check(root: Path, rev: str = "HEAD", since: str | None = None) -> list[str]:
 def make(rt, argv: list[str], confirm=owner_confirm) -> int:
     """`release [VERSION]`: publish the version tag `vVERSION` (default: the last release tag HEAD holds), made by
     `versions make` on the staging branch: its artifacts, signed, on a GitHub Release. `release check [REV]`: may REV
-    be released. A publication agreed by the echo repo's `versions:published` carries CONSENT_ENV for exactly its
-    version and commit; it is dropped here, so no child process gets it and a plain `release` still passes the gate."""
+    be released. `release publish VERSION COMMIT`: the echo repo's `versions:published` entry point; it consents to
+    exactly that version and commit, carried in argv rather than the environment, and validates the version before
+    dispatching. A plain `release` still passes the gate."""
     from .api import Api
     from .testkit import Project
     root = rt.root
-    consent = os.environ.pop(CONSENT_ENV, None)
-    if argv[:1] == ["check"]:
-        rest, since = argv[1:], None
+    args = list(argv)
+    consent = None
+    if args[:1] == ["publish"]:
+        if len(args) != 3:
+            raise EchoError(USAGE)
+        parse(f"v{args[1]}")  # a version, not `check` or another command
+        consent = (args[1], args[2])
+        args = [args[1]]
+    if args[:1] == ["check"]:
+        rest, since = args[1:], None
         if "--since" in rest:
             i = rest.index("--since")
             since, rest = (rest[i + 1] if i + 1 < len(rest) else None), rest[:i] + rest[i + 2:]
@@ -301,7 +330,7 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
         for n in found_notes:
             print(f"  note {n['path']}: {(n['text'].splitlines() or ['-'])[0]} ({n['bump']})")
         return 0
-    if len(argv) > 1:
+    if len(args) > 1:
         raise EchoError(USAGE)
     _echo_repo(root)
     if "origin" not in git(root, "remote").split():
@@ -310,7 +339,7 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
     if not key or not Path(key).is_file():
         raise EchoError(f"no release key: set core's release_key in {rt.home / 'settings.json'} "
                         "({\"core\": {\"release_key\": \"<path of the private key>\"}})")
-    tag = f"v{argv[0].removeprefix('v')}" if argv else last_release(root, "HEAD")
+    tag = f"v{args[0].removeprefix('v')}" if args else last_release(root, "HEAD")
     if tag is None or not git(root, "tag", "--list", tag):
         raise EchoError(f"no version tag {tag or 'in HEAD'}: a version is made by `versions make` on the staging "
                         "branch (the release task of the flow)")
@@ -318,9 +347,13 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
     version, commit = tag[1:], git(root, "rev-list", "-n", "1", tag)
     agreed = False
     if consent is not None:
-        if consent.split() != [version, commit]:
-            raise EchoError(f"{CONSENT_ENV} is not for {tag} at {commit[:12]}: nothing was done")
+        if consent[1] != commit:
+            raise EchoError(f"{tag} is at {commit[:12]}, not the consented commit {consent[1]}: nothing was done")
         agreed = True
+    on_origin, remote_commit = remote_tag(root, tag)
+    if on_origin and remote_commit != commit:
+        raise EchoError(f"origin has {tag} at {remote_commit[:12]}, not {commit[:12]} (this clone's tag): "
+                        "nothing was done")
     gh = Gh(root)
     with tempfile.TemporaryDirectory(prefix="echo-release-") as tmp_:
         tmp = Path(tmp_)
@@ -333,17 +366,17 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
         out = tmp / "assets"
         manifest = assets(version, commit, members, tmp / "head" / "build", out)
         names = {p.name for p in out.iterdir()} | {"manifest.json.sig", "get-echo.py"}
-        on_origin = bool(git(root, "ls-remote", "--tags", "origin", f"refs/tags/{tag}"))
+        missing = names - (published or set())
         lines = [f"publish echo {version} ({tag} at {commit[:12]}, since {prev_tag or 'the start'}):",
                  *(f"  {c}" for c in changed),
                  f"  push {tag} to origin" + (" (there already)" if on_origin else ""),
                  f"  GitHub Release {tag} with {len(names)} assets through gh"
                  + (" (exists: its missing assets)" if published is not None else "")]
-        if published is not None and names <= published:
+        if published is not None and not missing:
             if not agreed and not confirm(lines):
                 raise EchoError("nothing was done")
             print(f"release: {tag} is published already")
-            return NOTHING
+            return 0 if agreed else NOTHING
         consumer = Project(under=(sets.document(members), tmp / "head" / "build"))
         try:
             r = consumer.run("check")
@@ -372,11 +405,11 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
             if r.returncode != 0:
                 raise EchoError(f"the push of {tag} failed: {(r.stderr or r.stdout).strip()}\n  fix it, then "
                                 f"`versions publish {version} {commit}` or `echo release {version}` again")
-        files = [str(out / n) for n in sorted(names)]
+        files = [str(out / n) for n in sorted(names if published is None else missing)]
         if published is None:
             r = gh("release", "create", tag, "--verify-tag", "--title", tag, "--notes-file", str(notes_file), *files)
         else:
-            r = gh("release", "upload", tag, "--clobber", *files)
+            r = gh("release", "upload", tag, *files)
         if r.returncode != 0:
             raise EchoError(f"{tag} is on origin, the GitHub Release failed: {(r.stderr or r.stdout).strip()}\n"
                             f"  `versions publish {version} {commit}` or `echo release {version}` again publishes it")

@@ -455,6 +455,8 @@ class MakeTests(TestCase):
         self.assertIn("origin/main moved since the fetch", r.stderr)
         self.assertIn(f"`git tag -d v1 && git reset --hard {base} && git pull --ff-only origin main`", r.stderr)
         self.assertNotIn("push by hand", r.stderr)
+        pushed = subprocess.run(["git", "-C", str(moved), "tag"], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(pushed, "")  # the tag neither: a dropped version is not on origin
 
     def test_a_failed_publish_says_how_to_run_it_again(self):
         self.flag("fail-pub")
@@ -468,3 +470,119 @@ class MakeTests(TestCase):
         r = self.versions("publish", "1", head)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.fired()[-1], f"pub 1 {head}")
+
+    def made(self, key: str):
+        r = self.versions("made", key)
+        return json.loads(r.stdout) if r.returncode == 0 else r.returncode
+
+    def test_a_key_answers_with_the_version_made_for_it_whatever_failed_after_the_tag(self):
+        self.flag("commit-a")
+        self.flag("fail-pub")
+        self.assertEqual(self.versions("make", "--key", "mine").returncode, 1)
+        head = self.head()
+        self.assertEqual(self.made("mine"), {"version": "1", "commit": head, "tag": head})
+        self.assertEqual(self.made("other"), 3)
+        self.assertIn("HEAD is already v1", self.versions("make", "--key", "other").stderr)
+        self.assertEqual(self.made("other"), 3)  # a refusal claims nothing
+        self.p.git("commit", "-q", "--allow-empty", "-m", "more")
+        self.versions("make", "--key", "mine")
+        self.assertEqual(self.made("mine")["version"], "2")  # the last one made for it
+        self.assertEqual(self.versions("made", "mine", "--forget").returncode, 0)
+        self.assertEqual((self.made("mine"), self.tags()), (3, ["v1", "v2"]))
+        self.assertEqual(self.p.git("for-each-ref", "refs/echo"), "")
+
+    def test_a_key_claims_no_tag_that_make_fetched_or_a_person_made(self):
+        self.bare_origin()
+        self.p.git("push", "-q", "origin", "main", "HEAD:refs/tags/v1")  # another clone's; not here before make
+        self.assertEqual(self.tags(), [])
+        self.assertIn("HEAD is already v1", self.versions("make", "--key", "mine").stderr)
+        self.assertEqual((self.tags(), self.made("mine")), (["v1"], 3))
+        self.p.git("commit", "-q", "--allow-empty", "-m", "more")
+        self.flag("fail-a")  # stopped before the tag; then a person tags the very commit
+        self.assertEqual(self.versions("make", "--key", "mine").returncode, 1)
+        self.p.git("tag", "v2")
+        self.assertEqual(self.made("mine"), 3)
+
+    def test_a_key_names_the_scheme_s_version_beside_another_tag(self):
+        self.config("semver")
+        self.p.git("tag", "v1.0")  # no version of the scheme
+        self.assertEqual(self.versions("make", "--bump", "major", "--key", "mine").returncode, 0)
+        self.assertEqual(self.made("mine"), {"version": "1.0.0", "commit": self.head(), "tag": self.head()})
+
+    def test_a_bad_key_is_refused_before_anything_is_done(self):
+        for key in ("a/b", "../x", ""):
+            self.assertIn("a key is", self.versions("make", "--key", key).stderr)
+        self.assertEqual((self.tags(), self.fired()), ([], []))
+
+    def signer(self, ok: bool = True) -> None:
+        """Every tag signed (tag.gpgSign) by a stand-in for gpg."""
+        gpg = self.p.tmp / "gpg.sh"
+        gpg.write_text("#!/bin/sh\ncat > /dev/null\n" + (
+            "printf '\\n[GNUPG:] SIG_CREATED D\\n' >&2\n"
+            "printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nstand-in\\n-----END PGP SIGNATURE-----\\n'\n" if ok else
+            "echo 'no secret key' >&2\nexit 2\n"), encoding="utf-8", newline="\n")
+        gpg.chmod(0o755)
+        for k, v in (("tag.gpgSign", "true"), ("gpg.program", gpg.as_posix()), ("user.signingKey", "me")):
+            self.p.git("config", k, v)
+
+    def test_a_signed_tag_is_signed_with_a_key_and_without(self):
+        bare = self.bare_origin()
+        self.signer()
+        for tag, args in (("v1", ("--key", "mine")), ("v2", ())):
+            r = self.versions("make", *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            said = subprocess.run(["git", "-C", str(bare), "cat-file", "tag", tag], capture_output=True, text=True,
+                                  check=True).stdout
+            self.assertIn(f"object {self.head()}\ntype commit\ntag {tag}\n", said)
+            self.assertIn("stand-in", said)
+            self.p.git("commit", "-q", "--allow-empty", "-m", "more")
+        signed, commit = self.p.git("rev-parse", "v1", "v1^{commit}").split()
+        self.p.git("tag", "-d", "v1")  # the signed tag itself is known, and kept, without the tag's ref
+        self.assertEqual(self.made("mine"), {"version": "1", "commit": commit, "tag": signed})
+        self.assertEqual(self.p.git("cat-file", "-t", signed), "tag")
+
+    def test_a_tag_that_cannot_be_signed_is_not_made(self):
+        base = self.head()
+        self.signer(ok=False)
+        self.flag("commit-a")
+        r = self.versions("make", "--key", "mine")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("v1 cannot be signed", r.stderr)
+        self.assertIn("no secret key", r.stderr)
+        self.assertIn(f"`git reset --hard {base}`", r.stderr)
+        self.assertEqual((self.tags(), self.made("mine")), ([], 3))
+
+    def refuse(self, bare: Path, refs: str) -> None:
+        """Origin's hook refuses the refs of the pattern, and only them."""
+        hook = bare / "hooks" / "update"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\ncase $1 in {refs}) echo 'not here' >&2; exit 1;; esac\n", encoding="utf-8",
+                        newline="\n")
+        hook.chmod(0o755)
+
+    def test_an_origin_without_atomic_pushes_gets_the_branch_then_the_tag(self):
+        bare = self.bare_origin()
+        subprocess.run(["git", "-C", str(bare), "config", "receive.advertiseAtomic", "false"], check=True)
+        self.signer()
+        self.p.git("config", "push.followTags", "true")  # git would send a signed tag along with the branch
+
+        def on_origin() -> dict:
+            out = subprocess.run(["git", "-C", str(bare), "show-ref"], capture_output=True, text=True).stdout
+            return {ref: held for held, ref in (line.split() for line in out.splitlines())}
+        self.assertEqual(self.versions("make").returncode, 0)
+        refs = {"refs/heads/main": self.head(), "refs/tags/v1": self.p.git("rev-parse", "v1")}
+        self.assertEqual(on_origin(), refs)
+        self.p.git("commit", "-q", "--allow-empty", "-m", "more")
+        self.refuse(bare, "refs/heads/*")
+        r = self.versions("make")
+        self.assertIn("not here", r.stderr)
+        self.assertIn("drop the version: `git tag -d v2", r.stderr)
+        self.assertEqual(on_origin(), refs)  # true: nothing of it is there
+        self.p.git("tag", "-d", "v2")
+        self.refuse(bare, "refs/tags/*")
+        r = self.versions("make")
+        self.assertIn("not here", r.stderr)
+        self.assertIn("`git push origin refs/tags/v2`", r.stderr)
+        self.assertNotIn("reset --hard", r.stderr)  # the branch is on origin: nothing to drop
+        self.assertEqual(on_origin(), {**refs, "refs/heads/main": self.head()})
+        self.assertFalse([x for x in self.fired() if x.startswith("pub 2")])  # not published

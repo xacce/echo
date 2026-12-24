@@ -313,6 +313,27 @@ def run(api, argv):
 
 
 class IncompleteTest(GatesCase):
+    def test_list_file_with_trailing_separator_is_unreadable(self):
+        self.start(files={"paths.txt": "clean.txt\n", "clean.txt": "ok", "other.txt": "BAD"})
+        for sep in ("/", "\\") if os.name == "nt" else ("/",):
+            with self.subTest(separator=sep):
+                name = "paths.txt" + sep
+                doc = self.gates("other.txt", "--list", name, code=11)
+                self.assertEqual([{"path": "other.txt", "ranges": None}], doc["entries"])
+                self.assertEqual([name], [u["path"] for u in doc["unchecked"]])
+                self.assertIn("list cannot be read", doc["unchecked"][0]["why"])
+                self.assertEqual(["other.txt"], [v["path"] for v in doc["violations"]])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX walks each directory before resolving ..")
+    def test_dot_components_must_traverse_real_directories(self):
+        self.start(files={"src/a.txt": "ok", "src/sub/b.txt": "ok", "a.txt": "BAD"})
+        (self.p.root / "link").symlink_to("src/sub", target_is_directory=True)
+        wrong = ["src/a.txt/.", "src/a.txt/..", "missing/../src/a.txt", "missing/../src/a.txt:1-1"]
+        doc = self.gates(*wrong, "link/../a.txt:1-1", code=11)
+        self.assertEqual(wrong, [u["path"] for u in doc["unchecked"]])
+        self.assertEqual([{"path": "src/a.txt", "ranges": [[1, 1]]}], doc["entries"])
+        self.assertEqual([], doc["violations"])
+
     def test_a_trailing_separator_requires_a_folder_even_before_a_range(self):
         self.start(files={"a.txt": "ok", "src/b.txt": "BAD"})
         for sep in ("/", "\\") if os.name == "nt" else ("/",):

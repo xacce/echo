@@ -6,6 +6,7 @@ is never dropped: it comes back as a reason beside the entries.
 import codecs
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -86,7 +87,15 @@ class Tree:
         self._folded: dict[str, list[str]] | None = None
 
     def relative(self, text: str) -> str | None:
-        full = os.path.normpath(os.path.join(self.cwd, text))
+        raw = os.path.join(self.cwd, text)
+        if os.name == "posix":
+            # The kernel must walk every component before we collapse dots. A symlink
+            # followed by .. refers to the target's parent. Keep a file link's own git name.
+            if stat.S_ISDIR(os.stat(raw).st_mode):
+                return _under(self.root, os.path.realpath(raw))
+            parent, leaf = os.path.split(raw)
+            return _under(self.root, os.path.join(os.path.realpath(parent), leaf))
+        full = os.path.normpath(raw)
         rel = _under(self.root, full)
         if rel is None:  # the same place by another name: a link, a mapped drive, a short Windows name
             rel = _under(self.root, os.path.join(os.path.realpath(os.path.dirname(full)), os.path.basename(full)))
@@ -95,7 +104,13 @@ class Tree:
     def find(self, text: str) -> str | None:
         """The project's file or folder `text` names, as git spells it (`assets/foo.cs` finds `Assets/Foo.cs` where
         the file system says they are one)."""
-        if "\0" in text or (rel := self.relative(text)) is None:
+        if "\0" in text:
+            return None
+        try:
+            rel = self.relative(text)
+        except OSError:
+            return None
+        if rel is None:
             return None
         if rel in self.files or rel in self.folders:
             return rel
@@ -115,7 +130,11 @@ class Tree:
         """Why `text` is none of the project's files and folders."""
         if "\0" in text:
             return "not a path: it holds a NUL character"
-        if (rel := self.relative(text)) is None:
+        try:
+            rel = self.relative(text)
+        except OSError as e:
+            return f"cannot resolve path: {e.strerror}"
+        if rel is None:
             return "outside the project"
         full = os.path.join(self.root, rel)
         if os.path.isdir(full):
@@ -132,7 +151,11 @@ class Tree:
 
 def _listed(name: str, cwd: Path) -> list[str]:
     """The entries of a list file, one a line; `-`: stdin. Windows PowerShell writes UTF-16 with a BOM."""
-    data = sys.stdin.buffer.read() if name == "-" else (cwd / name).read_bytes()
+    if name == "-":
+        data = sys.stdin.buffer.read()
+    else:
+        with open(os.path.join(cwd, name), "rb") as f:
+            data = f.read()
     utf16 = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
     text = data.decode("utf-16", "replace") if utf16 else data.decode("utf-8-sig", "surrogateescape")
     return [line for raw in text.split("\n") if (line := raw.removesuffix("\r")).strip()]

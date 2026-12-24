@@ -8,14 +8,44 @@ from echo.testkit import TestCase
 
 FILE = "пример file.txt"
 
+PICKER = r'''
+import json
+from echo_ext.upkeep_tasks import upkeep
+
+
+def pick(api, argv):
+    if argv:
+        print(json.dumps(upkeep.result(api, int(argv[0]))))
+    else:
+        print(json.dumps([upkeep.start(api, [{"path": "пример file.txt", "ranges": [[n, n]]}], ["words"])
+                          for n in (1, 2)]))
+    return 0
+'''
+
 KIND = r'''
 import json
 import os
+import time
 from pathlib import Path
+
+from echo_ext.tasks.store import Store
 
 
 def check(api, data):
     log = Path(os.environ["CHECK_LOG"])
+    with Store(api, readonly=True, scoped=False) as store:
+        held = [row for row in store.exclusion().table() if row["key"] == "dev" and row["held_by"]]
+        assert not held, held
+    if os.environ.get("PAIR"):
+        # A separate rendezvous for scans and fixes. Both slots must be occupied at the same time.
+        phase = "fix" if api.git("branch", "--show-current").startswith("task/") else "scan"
+        marker = log.parent / (phase + "-" + api.project.root.name)
+        marker.touch()
+        deadline = time.monotonic() + 40
+        while len(list(log.parent.glob(phase + "-*"))) < 2:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("no second validator in " + phase)
+            time.sleep(0.05)
     with log.open("a", encoding="utf-8") as f:
         f.write(json.dumps([api.project.root.name, data["entries"], data["only"]]) + "\n")
     found, missed = [], []
@@ -26,8 +56,9 @@ def check(api, data):
             for n in range(a, b + 1):
                 if lines[n-1] == "ERROR":
                     missed.append({"validator": "words", "path": path, "why": "reader offline"})
-                if lines[n-1] in ("BAD", "EXAMPLE"):
-                    found.append({"path": path, "line": n, "grade": "Z", "kind": "word", "validator": "words",
+                if lines[n-1] in ("BAD", "EXAMPLE", "URGENT"):
+                    grade = "A" if lines[n-1] == "URGENT" else "Z"
+                    found.append({"path": path, "line": n, "grade": grade, "kind": "word", "validator": "words",
                                   "why": "replace the stale word"})
     return {"validators": data["only"], "violations": found, "unchecked": missed}
 '''
@@ -45,9 +76,11 @@ tid = os.environ["ECHO_TASK_SCOPE"]
 task = json.loads(echo("tasks", "show", tid, "--json"))
 assert os.environ["ECHO_SLOT_TAG"] == "Upkeep"
 if task["type"] == "upkeep-fix":
-    assert "replace the stale word" in sys.stdin.read()
+    prompt = sys.stdin.read()
+    assert "replace the stale word" in prompt
     path = Path("пример file.txt")
     if "BAD" in path.read_text(encoding="utf-8"):
+        assert '"grade": "A"' in prompt and '"grade": "Z"' in prompt
         path.write_text("OK\nOK\n", encoding="utf-8")
         Path("other.txt").write_text("OK\n", encoding="utf-8")
         subprocess.run(["git", "commit", "-qam", "replace stale words"], check=True)
@@ -108,13 +141,15 @@ class Upkeep(TestCase):
 
     def setup_project(self, content, tagged=True, count=2):
         self.p = p = self.project(units=["upkeep-tasks", "runner"], local={
-            "requires": {"upkeep-tasks": ">=1", "gates": ">=1", "runner": ">=1", "pr": ">=1", "slots": ">=4"},
-            "commands": testkit.STAND_COMMANDS,
+            "requires": {"upkeep-tasks": ">=1", "gates": ">=1", "runner": ">=1", "pr": ">=1", "slots": ">=4",
+                         "tasks": ">=4"},
+            "commands": {**testkit.STAND_COMMANDS, "pick": "picker:pick"},
             "configure": {"slots": {"count": count, "tags": {"Work": [1],
                                                             **({"Upkeep": list(range(2, count+1))} if tagged else {})}},
                           "pr": {"dev": "develop", "gh_user": "owner"}, "runner": {"poll_seconds": 0.01}},
             "contrib": {"gates:kinds": [{"id": "words", "run": "kind:check"}]}},
-            files={"_echo/local/src/kind.py": KIND, FILE: "main\n", "other.txt": "original\n"})
+            files={"_echo/local/src/kind.py": KIND, "_echo/local/src/picker.py": PICKER,
+                   FILE: "main\n", "other.txt": "original\n"})
         cmd = testkit.stand_in(p, "agent", AGENT)
         testkit.stand_registry(p, dict.fromkeys(["medium", "review", "high", "text"], cmd),
                                ["upkeep-tasks", "matt-flow"], in_process=True)
@@ -185,8 +220,25 @@ class Upkeep(TestCase):
         self.assertFalse(self.prs.exists())
         self.assertEqual(self.head, self.p.git("rev-parse", "develop").strip())
 
-    def test_low_grade_is_fixed_rechecked_reviewed_and_landed_through_matt_flow(self):
-        self.setup_project("OK\nBAD\n")
+    def test_project_picker_without_upkeep_runs_two_chains_concurrently_without_holding_dev(self):
+        self.setup_project("EXAMPLE\nEXAMPLE\n", count=3)
+        self.env["PAIR"] = "1"
+        ids = json.loads(self.call("local", "pick"))
+        self.drain(ids[0])
+        answers = [json.loads(self.call("local", "pick", str(tid))) for tid in ids]
+        for field in ("chain", "work", "land"):
+            self.assertNotEqual(answers[0][field], answers[1][field])
+        for line, answer in enumerate(answers, 1):
+            self.assertEqual("done", answer["work_status"])
+            row, = answer["outcomes"]
+            self.assertEqual(([[line, line]], "false", line), (row["ranges"], row["outcome"], row["false"][0]["line"]))
+        for phase in ("scan", "fix"):
+            for slot in ("2", "3"):
+                self.assertTrue((self.p.tmp / f"{phase}-{slot}").exists())
+        self.assertFalse(self.prs.exists())
+
+    def test_all_grades_are_fixed_rechecked_reviewed_and_landed_through_matt_flow(self):
+        self.setup_project("URGENT\nBAD\n")
         p = self.p
         origin = str(p.tmp / "origin.git")
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", origin], check=True)
@@ -196,7 +248,9 @@ class Upkeep(TestCase):
         subprocess.run(["git", "clone", "-q", origin, self.env["CLONE"]], check=True)
         for k, v in (("user.name", "test"), ("user.email", "test@example.test")):
             p.git("-C", self.env["CLONE"], "config", k, v)
-        answer = self.drain(self.start())
+        pick = {"entries": [{"path": FILE, "ranges": None}], "validators": ["words"]}
+        tid = json.loads(self.call("upkeep-tasks", "start", "-", input=json.dumps(pick)))["id"]
+        answer = self.drain(tid)
         tasks = json.loads(self.call("tasks", "list", "--json"))
         self.assertEqual(["upkeep-scan", "upkeep-fix", "owner-check", "tests", "chain-end", "merge-dev",
                           "post-merge-tests", "land"], [t["type"] for t in sorted(tasks, key=lambda t: t["id"])])

@@ -1,0 +1,11 @@
+{
+ "task": 645,
+ "chain": "chain/sweep-not-held",
+ "areas": [],
+ "tests": [
+  "echo:tests-repair/test_sweep.SweepTests.test_a_legacy_held_sweep_finishes_and_zero_lifts_the_task_limit",
+  "echo:tests-repair/test_sweep.SweepTests.test_reds_wait_across_sweeps_and_go_together_when_quota_frees_during_the_pause",
+  "echo:tests-repair/test_sweep.SweepTests.test_saved_pool_resumes_before_add_and_before_release_without_a_second_quota_charge",
+  "echo:tests-repair/test_sweep.SweepTests.test_waiting_reds_survive_stops_after_add_and_release_while_arc_is_busy"
+ ]
+}

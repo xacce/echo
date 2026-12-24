@@ -9,8 +9,8 @@ While the project setting `sweep` is off the service does nothing. On, it runs o
   request; the slot held under ARC's own reservation by its own run and given back by it), so the tests are the
   commit's own (a test new on dev is seen, a deleted one is not, the perma red marks are the commit's) and the sweep
   never touches a slot itself. Taken: the `sweep_size` tests with the oldest last run (`last.at`, any commit; never
-  run is the oldest; ties by id), never a perma red one (`tests list` leaves them out) nor one in hand: given to a work
-  task still going (`repair_tests`) or to a tests-repair task not finished (its `tests`), so a red waiting for its
+  run is the oldest; ties by id), excluding perma reds, reds waiting for quota and tests already given to
+  a work task still going (`repair_tests`) or to a tests-repair task not finished (its `tests`), so a red waiting for its
   repair is not swept and handed over again, nor one the last sweep gave up (`unresolved`), so a test that cannot be
   run does not lead every sweep;
 - batches, planned then: the tests stalest first in their groups (a group's tests always in one batch), each batch
@@ -34,18 +34,18 @@ While the project setting `sweep` is off the service does nothing. On, it runs o
 - a finished request is taken (`arc take N`: ARC removes it) once what it settled is saved: the job's `spent` names
   it until then, so a stop in between takes it at the next step (the listing's too, its rows read before with `arc
   rows N`); a take that fails is said, never the sweep's (ARC's backstop removes a finished request nobody took);
-- end, when every batch is done: the reds (failed, too-slow, timeout; missing, skipped and unresolved are not) go to
-  one tests-repair task, fields `tests` (the reds), `commit` (the sweep's), `work_model_tag` high, released at once:
-  the runner takes it, and it runs the reds again at the dev branch's head before it plans anything. No red: no task.
-  Then the next sweep, at the dev branch's head then, once the limits let it: `sweep_pause` seconds after the last
-  one ended (default 600), at most `sweep_per_day` sweeps started in any 24 hours (default 4), at most
-  `sweep_tasks_per_day` repair tasks made in any 24 hours (default 2: a sweep whose reds would make one more waits,
-  ended but held, until the quota frees; 0 lifts a limit). A sweep that ran nothing waits IDLE seconds first. The tests
+- end, when every batch is done: failed, too-slow and timeout go to a released tests-repair task (fields
+  `tests`, `commit`, `work_model_tag` high). At most `sweep_tasks_per_day` tasks are made in any 24 hours (default 2).
+  Beyond that, the reds wait separately. When quota frees, even between sweeps, one task takes all waiting reds
+  with the first contributing sweep's dev SHA. Repair runs them again at the dev head before planning.
+  The next sweep starts `sweep_pause` seconds after the last ended (default 600), at most `sweep_per_day` starts
+  in any 24 hours (default 4). 0 lifts a limit. A sweep that ran nothing waits IDLE seconds first. The tests
   a sweep left unresolved (`skip`) are left out of the next selection only: a later one takes them again, so a test
   that could not be run at one commit is not shut out for good.
 
 State: the clone's store tests-repair:sweep, sweep.json {next (the next sweep's number), current, last (the last
-finished sweep), skip (its unresolved tests, until the next selection)}; a sweep {id, token, commit, started, ended, listing (a job), tests (None while not listed), batches
+finished sweep), pending (reds waiting for repair, with the first sweep's id, token and commit),
+skip (its unresolved tests, until the next selection)}; a sweep {id, token, commit, started, ended, listing (a job), tests (None while not listed), batches
 [a job with its tests], results {ID: outcome}, unresolved {ID: why}, gave_up, reds, task, task_state, task_error};
 a job {attempt, asked, request, retry, errors, give_up, done, ended, spent}. The service is its only writer (`--give-up` writes an
 intent, give-up.json, the service applies). Each change is saved before the next step, and every effect outside is
@@ -56,10 +56,10 @@ resumes the same sweep (same commit, the jobs left) and never makes a thing twic
   while one is. A request read back must be the job's (its key, commit, tests, list, explicit, background and
   budget), else the number is not ours any more (ARC lost the request and gave the number again) and the job asks
   anew; a request ARC no longer has is asked anew too; a finished one is read, never run again;
-- the repair task is `tasks add --key TOKEN`: one task a sweep, whatever stopped where; the key answers only the task
-  made as the sweep makes it, so a draft made or changed by anyone else under the token is a conflict, never adopted:
-  the handover stops there (`task_error`) and the sweep stays current. It is released while it is a draft (`tasks
-  release --key TOKEN`: only that task, unchanged); `task_state` is the status found after, never assumed.
+- the repair task is `tasks add --key TOKEN`: one task per handover. The end and any addition to
+  pending are saved together. Saving the task body in `sending` freezes the handover until release is saved.
+  A conflict under the token stops the handover (`task_error`) with the sweep or pool in place. Only the unchanged
+  draft is released (`tasks release --key TOKEN`). `task_state` is the status found after, never assumed.
 serve holds the store's key `serve` while it runs: one sweep a clone, however many runners serve it (another one says
 so and ends; its runner starts it again a minute later)."""
 import json
@@ -235,7 +235,7 @@ def in_hand(state: dict) -> set[str]:
     for t in repair.flow.tasks("list", "--type", repair.TYPE) or []:
         if t["status"] not in repair.flow.GONE:
             held |= {i for i in (t["fields"].get("tests") or []) if isinstance(i, str)}
-    return held | set(state.get("skip") or [])
+    return held | set(state.get("skip") or []) | set((state.get("pending") or {}).get("reds", []))
 
 
 def last_at(row: dict) -> str:
@@ -509,20 +509,27 @@ def tally(sweep: dict) -> dict:
     return out
 
 
-def make_task(sweep: dict, red: list[str]) -> int:
-    """The sweep's tests-repair task, made once by its token (`tasks add --key`): its id. What it is made as comes
-    from the saved sweep alone, so a retry asks for the very same task."""
+def task_body(sweep: dict, pooled: bool) -> str:
+    red = sweep["reds"]
+    if pooled:
+        return (f"{len(red)} tests failed, ran too slowly or timed out in test sweeps starting with "
+                f"#{sweep['id']} at {sweep['commit'][:10]}. The commit is that first sweep's dev head. "
+                "This task runs them again at the current dev head before planning repairs.")
     n = tally(sweep)
     besides = ([f"{n['missing']} were not in that commit"] if n["missing"] else []) \
         + ([f"{n['unresolved']} could not be run"] if n["unresolved"] else [])
-    body = (f"Test sweep #{sweep['id']} took {n['selected']} test(s) at {sweep['commit'][:10]} (the dev branch's head "
+    return (f"Test sweep #{sweep['id']} took {n['selected']} test(s) at {sweep['commit'][:10]} (the dev branch's head "
             f"then) and ran {n['ran']} of them through ARC there" + (f" ({'; '.join(besides)})" if besides else "")
             + f"; {len(red)} were red (failed, too-slow or timeout). This task runs them again at the dev branch's "
             "head now: the ones that pass are recorded flaky, the rest are repaired by its chain.")
-    with repair.text_file(json.dumps(red)) as path:
+
+
+def make_task(sweep: dict) -> int:
+    """The saved sweep or frozen pool determines the whole keyed request, including its body."""
+    with repair.text_file(json.dumps(sweep["reds"])) as path:
         made = repair.flow.tasks("add", TITLE.format(sweep["id"]), "--type", repair.TYPE, "--key", sweep["token"],
                                  "--field-file", f"tests={path}", "--field", f"commit={json.dumps(sweep['commit'])}",
-                                 "--field", f"work_model_tag={json.dumps(MODEL_TAG)}", "--body", body)
+                                 "--field", f"work_model_tag={json.dumps(MODEL_TAG)}", "--body", sweep["sending"])
     return int(made["id"])
 
 
@@ -538,34 +545,54 @@ def release(sweep: dict) -> str:
     return status_of(sweep["task"])
 
 
-def hand_over(api, state: dict, sweep: dict) -> bool:
-    """Every job is done: the reds to one released tests-repair task, then the sweep is the last one and there is no
-    current. False when tasks refuses (a conflict under the token, a release refused): said in task_error, the sweep
-    stays current and the handover is tried again later; False too while sweep_tasks_per_day tasks were made in the
-    last 24 hours: said in `held`, the sweep (and so the next one) waits for the quota."""
-    red = reds(sweep)
-    sweep["reds"] = red
-    if red:
-        try:
-            if sweep["task"] is None:
-                at = now()
-                if task_wait(api, state, at):
-                    sweep["held"] = (f"{int(setting(api, 'sweep_tasks_per_day', TASKS_PER_DAY))} repair tasks in 24 "
-                                     "hours (sweep_tasks_per_day)")
-                    write(api, state)
-                    return False
-                sweep["task"] = make_task(sweep, red)
-                sweep["held"] = None
-                state["tasks_at"] = within_day(state.get("tasks_at"), at) + [iso(at)]
-                write(api, state)
-            sweep["task_state"] = release(sweep)
-        except repair.flow.FlowError as e:
-            sweep["task_error"] = str(e)[-repair.flow.TAIL:]
+def publish(api, state: dict, source: dict) -> bool:
+    """Make and release a saved handover. Save its id and quota charge together before release."""
+    if not source.get("sending"):
+        source["sending"] = task_body(source, pooled=source is state.get("pending"))
+        write(api, state)  # pin the choice of payload even if settings change during a stop
+    try:
+        if source["task"] is None:
+            source["task"] = make_task(source)
+            at = now()
+            state["tasks_at"] = within_day(state.get("tasks_at"), at) + [iso(at)]
             write(api, state)
+        source["task_state"] = release(source)
+    except repair.flow.FlowError as e:
+        source["task_error"] = str(e)[-repair.flow.TAIL:]
+        write(api, state)
+        return False
+    del source["sending"]
+    source["task_error"] = None
+    return True
+
+
+def hand_over(api, state: dict, sweep: dict) -> bool:
+    """Finish atomically with queuing the reds, including a v3.3.1 sweep left current with held."""
+    sweep["reds"] = reds(sweep)
+    sweep.pop("held", None)
+    if sweep["reds"]:
+        if sweep["task"] is None and not sweep.get("sending") and (
+                state.get("pending") or task_wait(api, state, now())):
+            pending = state.setdefault("pending", {"id": sweep["id"], "token": sweep["token"],
+                                                   "commit": sweep["commit"], "reds": [], "task": None})
+            pending["reds"].extend(sweep["reds"])  # in_hand excludes all earlier additions
+        elif not publish(api, state, sweep):
             return False
-        sweep["task_error"] = None
     sweep["ended"] = iso(now())
     state.update(last=sweep, current=None, skip=sorted(sweep.get("unresolved") or {}))
+    write(api, state)
+    return True
+
+
+def flush(api, state: dict) -> bool:
+    """No sweep advances while the keyed payload is in flight, even across a restart."""
+    pending = state["pending"]
+    if not publish(api, state, pending):
+        return False
+    last = state["last"]
+    if last["reds"] and last["task"] is None:
+        last.update(task=pending["task"], task_state=pending["task_state"])
+    del state["pending"]
     write(api, state)
     return True
 
@@ -576,6 +603,17 @@ def round_(api) -> float:
     """One step of the sweep (the caller holds `serve`): the seconds to wait before the next."""
     state = read(api)
     give_up(api, state)
+    pending = state.get("pending")
+    if pending and (pending.get("sending") or not task_wait(api, state, now())):
+        return 0.0 if flush(api, state) else IDLE
+    wait = advance(api, state)
+    if wait and state.get("pending"):
+        return min(wait, task_wait(api, state, now()))
+    return wait
+
+
+def advance(api, state: dict) -> float:
+    """Advance the sweep independently of the repair quota."""
     if not state.get("current"):
         wait, _ = start_wait(api, state, now())
         if wait:
@@ -589,7 +627,7 @@ def round_(api) -> float:
         write(api, state)
         return IDLE
     if not hand_over(api, state, sweep):
-        return min(task_wait(api, state, now()), OFF) if sweep.get("held") else IDLE
+        return IDLE
     return 0.0 if tally(sweep)["ran"] else IDLE  # the next round waits for sweep_pause (start_wait)
 
 
@@ -638,8 +676,24 @@ def ask_give_up(api) -> str:
             "read first)")
 
 
+def held_info(api, state: dict, at: datetime) -> dict | None:
+    """Reds waiting independently of the sweep, or still held by the previous service version."""
+    cur = state.get("current") or {}
+    pending = state.get("pending") or (cur if cur.get("held") else None)
+    if not pending:
+        return None
+    sending = pending.get("sending")
+    wait = 0 if sending else task_wait(api, state, at)
+    why = pending.get("task_error") or ("handover in progress" if sending else "sweep_tasks_per_day")
+    return {"count": len(pending["reds"]), "why": why, "at": iso(at + timedelta(seconds=wait))}
+
+
+def held_text(held: dict) -> str:
+    return f"{held['count']} red test(s) waiting for repair until {held['at']} ({held['why']})"
+
+
 def view(api) -> dict:
-    """The current sweep and the last one, as `sweep --json` prints them: {on, current, waiting, blocked, last};
+    """The current sweep and the last one, as `sweep --json` prints them: {on, current, waiting, blocked, last, next, held};
     `waiting` is the ARC request in flight ({id, state, waits}) or None, `blocked` the blocked jobs ({job, tries,
     retry, error})."""
     state = read(api)
@@ -653,11 +707,10 @@ def view(api) -> dict:
              for b in (blocked(cur) if cur else [])]
     at = now()
     wait, why = (0.0, "") if cur else start_wait(api, state, at)
-    held = cur.get("held") if cur else None
     return {"on": bool(api.settings.get("sweep")), "current": cur, "waiting": waiting, "blocked": stuck,
             "last": state.get("last"),
             "next": {"at": iso(at + timedelta(seconds=wait)), "why": why} if wait else None,
-            "held": {"why": held, "at": iso(at + timedelta(seconds=task_wait(api, state, at)))} if held else None}
+            "held": held_info(api, state, at)}
 
 
 def report(api) -> list[dict]:
@@ -666,22 +719,21 @@ def report(api) -> list[dict]:
     request in flight is named, its state is `sweep`'s."""
     state = read(api)
     cur, last, items = state.get("current"), state.get("last"), []
+    at = now()
     if cur:
         n = tally(cur) if cur["tests"] is not None else None
         j = in_flight(cur)
         if cur["tests"] is None:
-            now = "listing its tests" + (f" (ARC request {j['request']})" if j and j["request"] is not None else "")
+            status = "listing its tests" + (f" (ARC request {j['request']})" if j and j["request"] is not None else "")
         elif all(b["done"] for b in cur["batches"]):
-            held = cur.get("held")
-            now = (f"its reds wait: {held}, next at {iso(datetime.now(timezone.utc) + timedelta(seconds=task_wait(api, state, datetime.now(timezone.utc))))}"
-                   if held else "every batch done: its reds go to a tests-repair task" + (
-                       f"; refused: {cur['task_error']}" if cur.get("task_error") else ""))
+            status = "every batch done: its reds go to a tests-repair task" + (
+                f"; refused: {cur['task_error']}" if cur.get("task_error") else "")
         elif j and j["request"] is not None:
-            now = f"running: ARC request {j['request']}"
+            status = f"running: ARC request {j['request']}"
         else:
-            now = "waiting for ARC to be free"
+            status = "waiting for ARC to be free"
         stuck = [name_of(cur, b) for b in blocked(cur)]
-        items.append({"id": f"sweep {cur['id']}", "title": f"test sweep at {cur['commit'][:10]}", "state": now,
+        items.append({"id": f"sweep {cur['id']}", "title": f"test sweep at {cur['commit'][:10]}", "state": status,
                       "detail": (counts(cur) if n else "") + (f"; blocked: {', '.join(stuck)}" if stuck else ""),
                       "since": cur["started"],
                       **({"progress": {"done": n["selected"] - n["left"], "total": n["selected"]}}
@@ -689,15 +741,18 @@ def report(api) -> list[dict]:
     if last:
         task = last.get("task")
         items.append({"id": f"sweep {last['id']}", "title": f"last test sweep at {last['commit'][:10]}",
-                      "state": f"ended, repair task #{task}" if task else "ended, no reds: no task",
+                      "state": f"ended, repair task #{task}" if task else (
+                          "ended, reds queued for repair" if last.get("reds") else "ended, no reds: no task"),
                       "detail": f"its listing given up ({last['gave_up']})" if last.get("gave_up") else counts(last),
                       "since": last["ended"]})
     if not cur and api.settings.get("sweep"):
-        at = datetime.now(timezone.utc)
         wait, why = start_wait(api, state, at)
         items.insert(0, {"id": "sweep", "title": "test sweep",
                          "state": f"next at {iso(at + timedelta(seconds=wait))}: {why}" if wait
                          else "starting at the service's next round"})
+    held = held_info(api, state, at)
+    if held:
+        items[0]["state"] += f"; {held_text(held)}"
     return [{"stage": "dev", "items": items}] if items else []
 
 
@@ -723,8 +778,6 @@ def text(v: dict) -> str:
         w = v["waiting"]
         if w:
             lines.append(f"  waiting: ARC request {w['id']} {w['state']}" + (f": {w['waits']}" if w["waits"] else ""))
-        elif cur["tests"] is not None and all(j["done"] for j in cur["batches"]) and v.get("held"):
-            lines.append(f"  every batch is done; its reds wait: {v['held']['why']}, next at {v['held']['at']}")
         elif cur["tests"] is not None and all(j["done"] for j in cur["batches"]):
             lines.append("  every batch is done: the reds go to a tests-repair task"
                          + (f"; refused: {cur['task_error']}" if cur.get("task_error") else ""))
@@ -746,9 +799,12 @@ def text(v: dict) -> str:
         lines.append(f"no sweep running: the next one starts at {v['next']['at']} ({v['next']['why']})")
     elif v["on"]:
         lines.append("no sweep running: the next one starts at the service's next round")
+    if v.get("held"):
+        lines.append(held_text(v["held"]))
     if last:
         task = last.get("task")
-        made = f"task #{task} ({last.get('task_state') or 'its status not read'})" if task else "no task"
+        made = f"task #{task} ({last.get('task_state') or 'its status not read'})" if task else (
+            "queued for repair" if last.get("reds") else "no task")
         what = f"its listing given up ({last['gave_up']})" if last.get("gave_up") else counts(last)
         lines.append(f"last sweep #{last['id']} at {last['commit'][:10]}, ended {last['ended']}: {what}: {made}")
     elif not cur:

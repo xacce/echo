@@ -9,8 +9,10 @@ import os
 import re
 import shutil
 import socket
+import struct
 import sys
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -19,12 +21,15 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
+from echo import detach
 from echo.testkit import TestCase, environ, module
 
 server = module("studio.server")
+calls = module("studio.calls")
 beacon = module("studio.beacon")
 cli = module("studio.cli")
 sharing = module("studio.sharing")
+autostart = module("studio.autostart")
 STATIC = server.STATIC
 
 # A fixture unit named like the one Studio reads tasks from: its commands print what they were given.
@@ -191,6 +196,436 @@ class StudioServerTests(TestCase):
         self.assertEqual(server.serve(self.api), 1)
 
 
+# Fixture units of a slow project: a read writes a line per process into `began` and answers once `go` is there (fails
+# when `fail` is), with a child of its own that holds its output while `nest` is there; a runner whose start detaches a process of its own and, while `hang` is there, does not return.
+SLOW = {"tasks": ("list statuses log", '''import json, os, subprocess, sys, time
+from pathlib import Path
+
+
+def list(api, argv):
+    if Path("nest").exists():
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+        Path("child").write_text(str(child.pid))
+    with open("began", "a") as f:
+        f.write(f"{os.getpid()}\\n")
+    while not Path("go").exists():
+        time.sleep(0.05)
+    if Path("fail").exists():
+        raise api.EchoError("the tasks are broken")
+    print(json.dumps([{"pid": os.getpid()}]))
+
+
+def statuses(api, argv):
+    print(json.dumps({"statuses": []}))
+
+
+log = statuses
+'''), "runner": ("start stop", '''import os, sys, time
+from pathlib import Path
+
+CHILD = "import os, sys, time; open(sys.argv[1] + '.tmp', 'w').write(str(os.getpid())); " \\
+        "os.replace(sys.argv[1] + '.tmp', sys.argv[1]); time.sleep(300)"
+
+
+def start(api, argv):
+    Path("starter").write_text(str(os.getpid()))
+    print(api.detach([sys.executable, "-c", CHILD, str(Path("runner").resolve())]) or "started")
+    while Path("hang").exists():
+        time.sleep(0.05)
+    return 0
+
+
+def stop(api, argv):
+    print("asked")
+''')}
+
+
+def alive(pid: int) -> bool:
+    """The process runs: an ended one nobody waited for yet (a zombie) does not."""
+    if os.name == "nt":
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True,
+                           errors="replace")
+        return f'"{pid}"' in r.stdout
+    r = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True)
+    return bool(r.stdout.strip()) and not r.stdout.strip().startswith("Z")
+
+
+def until(fact, what: str, seconds: float = 60):
+    """What `fact` returns once it is true."""
+    end = time.time() + seconds
+    while not (got := fact()):
+        if time.time() > end:
+            raise AssertionError(f"never: {what}")
+        time.sleep(0.05)
+    return got
+
+
+def kill(pid: int) -> None:
+    """The process ended and gone."""
+    subprocess.run(["taskkill", "/F", "/PID", str(pid)] if os.name == "nt" else ["kill", "-9", str(pid)],
+                   capture_output=True)
+    until(lambda: not alive(pid), f"{pid} killed", 10)
+
+
+def pid_in(file: Path) -> int:
+    return int(until(lambda: file.exists() and file.read_text().strip(), f"{file.name} written"))
+
+
+# A Studio's process in a session's job (killed when it closes, no breakaway), WMI failing with a CIM error: a call
+# that detaches a runner and is then timed out while its starter still lives.
+IN_SESSION = '''import ctypes, ctypes.wintypes as w, json, subprocess, sys, time
+from pathlib import Path
+sys.path += sys.argv[1:3]
+import calls
+tmp = Path(sys.argv[3])
+k = ctypes.WinDLL("kernel32")
+k.CreateJobObjectW.restype = k.OpenProcess.restype = w.HANDLE
+job = w.HANDLE(k.CreateJobObjectW(None, None))
+info = (ctypes.c_byte * 144)()
+info[16:20] = (0x2000).to_bytes(4, "little")  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+assert k.SetInformationJobObject(job, 9, info, 144) and k.AssignProcessToJobObject(job, w.HANDLE(-1))
+RUNNER = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(300)"
+STARTER = """
+import os, sys, time
+from pathlib import Path
+sys.path.append(sys.argv[1])
+import detach
+broken = detach.WMI_CREATE.replace("Win32_Process", "Win32_EchoNoSuchClass")
+assert broken != detach.WMI_CREATE
+detach.WMI_CREATE = broken
+tmp = Path(sys.argv[2])
+(tmp / "starter").write_text(str(os.getpid()))
+note = detach.start([sys.executable, "-c", sys.argv[3], str(tmp / "runner")], tmp)
+(tmp / "note").write_text(note or "none")
+time.sleep(300)
+"""
+
+
+def read(name):
+    end = time.time() + 60
+    while time.time() < end:
+        if (tmp / name).exists() and (tmp / name).read_text():
+            return (tmp / name).read_text()
+        time.sleep(0.05)
+    raise SystemExit(f"{name} never appeared")
+
+
+def alive(pid):
+    h = w.HANDLE(k.OpenProcess(0x100000, False, pid))  # SYNCHRONIZE
+    return bool(h) and k.WaitForSingleObject(h, 1000) == 258  # WAIT_TIMEOUT: a second on, it still runs
+
+
+def wait(tree, timeout):
+    read("runner"), read("note")
+    raise subprocess.TimeoutExpired("start", timeout)
+
+
+calls.Tree.wait = wait
+try:
+    calls.run([sys.executable, "-c", STARTER, sys.argv[2], str(tmp), RUNNER], 20, cwd=tmp)
+except subprocess.TimeoutExpired:
+    pass
+starter, runner = int(read("starter")), int(read("runner"))
+print(json.dumps({"runner": runner, "note": read("note"), "starter_alive": alive(starter),
+                  "runner_alive": alive(runner)}))
+'''
+
+# A runner's start: held (argv[4]) where detach looks at the helper that broke away, its pid written, or let through
+STARTER = """
+import os, sys, time
+from pathlib import Path
+sys.path.append(sys.argv[1])
+import detach
+tmp = Path(sys.argv[2])
+
+def look(p):
+    (tmp / "helper.tmp").write_text(str(p.pid))
+    os.replace(tmp / "helper.tmp", tmp / "helper")
+    time.sleep(300)
+
+if sys.argv[4:]:
+    detach._in_job = look
+detach.start([sys.executable, "-c", sys.argv[3], str(tmp / "runner")], tmp)
+"""
+RUNNER = """
+import os, sys, time
+open(sys.argv[1] + ".tmp", "w").write(str(os.getpid()))
+os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+time.sleep(300)
+"""
+
+
+@tags("cpu-low")
+class SlowProjectTests(TestCase):
+    """A project slower than whoever asks: one process per distinct read, and none left behind by a timeout."""
+
+    def setUp(self):
+        tmp, units = self.temp_root(), []
+        for name, (commands, code) in SLOW.items():
+            u = tmp / name
+            (u / "src").mkdir(parents=True)
+            (u / "unit.json").write_text(json.dumps({
+                "name": name, "description": "a fixture: a slow project.", "api": 1,
+                "commands": {c: f"fx:{c}" for c in commands.split()}}), encoding="utf-8")
+            (u / "src" / "fx.py").write_text(code, encoding="utf-8")
+            units.append(u)
+        self.p = self.project(units=["studio"], extra=units)
+        self.port = free_port()
+        machine(self.p, port=self.port, autostart=False)
+        self.enterContext(environ({"ECHO_HOME": str(self.p.home)}))
+        api, self.root = self.p.api("studio"), self.p.root
+        t = threading.Thread(target=server.serve, args=(api,), daemon=True)
+        t.start()
+        self.addCleanup(stop_server, self.port, t)
+        self.assertTrue(beacon.wait(api, 10, up=True), "the server does not answer")
+        request(self.port, "POST", "/api/beat", {"root": str(self.root), "python": sys.executable})
+        self.r = server.DB(api.store("runners").path / "studio.db").get(str(self.root))
+        self.addCleanup((self.root / "go").touch)  # no read of a failed test waits on
+
+    def ask(self, answers: list) -> threading.Thread:
+        """/api/tasks asked in a thread of its own, its tasks added to `answers`."""
+        t = threading.Thread(target=lambda: answers.append(
+            request(self.port, "GET", "/api/tasks?root=" + quote(str(self.root)))[1]["tasks"]), daemon=True)
+        t.start()
+        self.addCleanup(t.join, 60)
+        return t
+
+    def began(self) -> int:
+        file = self.root / "began"
+        return len(file.read_text().splitlines()) if file.exists() else 0
+
+    def joined(self, n: int) -> None:
+        """`n` askers have come for the tasks list."""
+        until(lambda: self.asked.count("list") >= n, f"{n} askers")
+
+    def watch_askers(self) -> None:
+        self.asked, get = [], server.READS.get
+
+        def counted(root, args, run):
+            self.asked.append(args[3])
+            return get(root, args, run)
+        self.enterContext(mock.patch.object(server.READS, "get", counted))
+
+    def test_identical_reads_in_flight_share_one_process(self):
+        self.watch_askers()
+        answers = []
+        threads = [self.ask(answers) for _ in range(5)]
+        self.joined(5)
+        until(self.began, "the read began")
+        (self.root / "go").touch()
+        for t in threads:
+            t.join(60)
+        self.assertEqual((len(answers), self.began()), (5, 1), answers)
+        self.assertEqual(answers, [answers[0]] * 5)
+        self.ask(answers).join(60)  # answered: the next one asks the project again
+        self.assertEqual(self.began(), 2)
+
+    def test_a_failed_read_answers_every_asker_of_it(self):
+        self.watch_askers()
+        (self.root / "fail").touch()
+        answers = []
+        threads = [self.ask(answers) for _ in range(3)]
+        self.joined(3)
+        until(self.began, "the read began")
+        (self.root / "go").touch()
+        for t in threads:
+            t.join(60)
+        self.assertEqual((len(answers), self.began()), (3, 1), answers)
+        for a in answers:
+            self.assertIn("the tasks are broken", a["error"])
+        (self.root / "fail").unlink()
+        self.ask(answers).join(60)  # the failure is not kept: the next read is a new one
+        self.assertEqual((self.began(), len(answers[3])), (2, 1), answers)
+
+    def test_a_read_asked_after_a_change_never_joins_one_begun_before(self):
+        answers, threads = [], []
+        for n, action in enumerate(("start", "stop", "forget"), 1):
+            threads.append(self.ask(answers))
+            until(lambda: self.began() == n, f"read {n} began, after the change before it")
+            code, body = request(self.port, "POST", f"/api/runners/{action}", {"root": str(self.root)})
+            self.assertEqual(code, 200, body)
+            if action == "start":
+                self.kill_later(pid_in(self.root / "runner"))
+        threads.append(self.ask(answers))
+        until(lambda: self.began() == 4, "the read after the forget began")
+        (self.root / "go").touch()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(len({a[0]["pid"] for a in answers}), 4, answers)  # each got its own process's answer
+
+    def test_an_asker_gone_before_its_answer_is_no_failure(self):
+        """The page aborts the reads of what it no longer shows: no traceback in Studio's log for each."""
+        replied, reply = threading.Event(), server.Handler.reply
+
+        def answered(handler, *args):
+            reply(handler, *args)
+            replied.set()
+        with mock.patch.object(server.Handler, "reply", answered):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=30) as c:
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+                c.sendall(f"GET /api/tasks?root={quote(str(self.root))} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+                until(self.began, "the read began")
+            (self.root / "go").touch()
+            self.assertTrue(replied.wait(60), "the reply to the asker that left failed")
+
+    def kill_later(self, pid: int) -> None:
+        self.addCleanup(kill, pid)
+
+    def timed_out(self, once) -> contextlib.AbstractContextManager:
+        """Calls whose time is up as soon as `once` returns: a real tree at the moment that matters, no guessed
+        seconds."""
+        def wait(tree, timeout):
+            once()
+            raise subprocess.TimeoutExpired(tree.p.args, timeout)
+        return mock.patch.object(calls.Tree, "wait", wait)
+
+    def test_a_timeout_leaves_no_process_of_the_read(self):
+        (self.root / "nest").touch()
+        over = []
+
+        def time_is_up():
+            pid_in(self.root / "began")
+            over.append(time.monotonic())
+        with self.timed_out(time_is_up):
+            got = server.feed(self.r, "tasks", "list")
+        took = time.monotonic() - over[0]
+        command, child = pid_in(self.root / "began"), pid_in(self.root / "child")
+        self.kill_later(child)  # only when the test fails
+        self.assertIn("timed out after 20 seconds", got["error"])
+        self.assertLess(took, 10)  # the child would hold the output for 300 s
+        until(lambda: not alive(command), "the read's command ended", 10)
+        until(lambda: not alive(child), "the command's own child ended", 10)
+
+    def test_a_started_runner_outlives_the_call_and_a_timeout_of_it(self):
+        file, starter = self.root / "runner", self.root / "starter"
+        code, body = request(self.port, "POST", "/api/runners/start", {"root": str(self.root)})
+        self.assertEqual((code, body["ok"]), (200, True), body)
+        first = pid_in(file)
+        self.kill_later(first)
+        for f in (file, starter):
+            f.unlink()
+        (self.root / "hang").touch()  # its starter lives on: the runner is still a child of the call
+        self.addCleanup((self.root / "hang").unlink, missing_ok=True)
+        with self.timed_out(lambda: pid_in(file)):
+            code, body = request(self.port, "POST", "/api/runners/start", {"root": str(self.root)})
+        self.assertEqual(code, 500, body)
+        second = pid_in(file)
+        self.kill_later(second)
+        until(lambda: not alive(pid_in(starter)), "the call's process ended", 10)
+        self.assertEqual((alive(first), alive(second)), (True, True))
+
+
+class CallTests(unittest.TestCase):
+    """calls.py alone, on plain processes."""
+
+    def test_its_output_and_code(self):
+        r = calls.run([sys.executable, "-c", "import sys; print('out'); sys.stderr.write('err'); "
+                                             "sys.exit(3)"], 60)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (3, "out\n", "err"))
+
+    def test_the_call_ends_with_its_client_whoever_still_holds_the_output(self):
+        """A child left behind with the output open: neither an end nor a timeout waits for it."""
+        child = "import time; time.sleep(120)"
+        leave = f"import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', {child!r}]).pid)"
+        began = time.monotonic()
+        r = calls.run([sys.executable, "-c", leave], 60)
+        self.addCleanup(kill, int(r.stdout))
+        self.assertLess(time.monotonic() - began, 60)
+        self.assertTrue(alive(int(r.stdout)), "the child was to hold the output")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            calls.run([sys.executable, "-c", leave + "; import time; time.sleep(60)"], 1)
+        self.assertLess(time.monotonic() - began, 60)
+
+    @unittest.skipUnless(os.name == "nt", "Windows jobs")
+    def test_a_runner_that_cannot_leave_the_session_still_outlives_a_timeout_of_its_call(self):
+        """Studio in a session's job that allows no breakaway, WMI answering with an error: detach's last way. The
+        runner is out of the call, lives while the session does, and the warning says it dies with it."""
+        tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        script = Path(tmp) / "session.py"
+        script.write_text(IN_SESSION, encoding="utf-8")
+        r = subprocess.run([sys.executable, str(script), str(Path(calls.__file__).parent),
+                            str(Path(detach.__file__).parent), tmp], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout)
+        self.addCleanup(kill, got["runner"])
+        self.assertEqual((got["starter_alive"], got["runner_alive"]), (False, True), got)
+        self.assertIn("dies with the session", got["note"])
+        until(lambda: not alive(got["runner"]), "the runner ended with the session, as warned", 10)
+
+    @unittest.skipUnless(os.name == "nt", "Windows jobs")
+    def test_a_timeout_amid_a_runners_start_leaves_nothing_and_the_next_start_runs(self):
+        """The timeout falls where detach looks at what broke away: that is out of the call, its end is its own."""
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+        argv = [sys.executable, "-c", STARTER, str(Path(detach.__file__).parent), str(tmp), RUNNER]
+
+        def wait(tree, timeout):
+            until((tmp / "helper").exists, "the start looks at its helper", 60)
+            raise subprocess.TimeoutExpired("start", timeout)
+
+        with mock.patch.object(calls.Tree, "wait", wait), self.assertRaises(subprocess.TimeoutExpired):
+            calls.run([*argv, "held"], 20, cwd=tmp)
+        helper = int((tmp / "helper").read_text())
+        self.addCleanup(kill, helper)
+        until(lambda: not alive(helper), "what broke away ended by itself", 20)
+        self.assertFalse((tmp / "runner").exists())
+        self.assertEqual(calls.run(argv, 60, cwd=tmp).returncode, 0)
+        until((tmp / "runner").exists, "the next start runs", 60)
+        self.addCleanup(kill, int((tmp / "runner").read_text()))
+
+    def test_a_program_that_is_not_there_is_an_os_error(self):
+        with self.assertRaises(OSError):
+            calls.run([str(STATIC / "no-such-program")], 5)
+
+    def test_a_feed_is_shared_only_by_the_same_project_unit_command_and_arguments(self):
+        go, lock, ran, answers = threading.Event(), threading.Lock(), [], []
+
+        def project_call(r, *args, timeout):
+            with lock:
+                ran.append((r["root"], *args[2:]))
+            go.wait(30)
+            return subprocess.CompletedProcess(args, 0, json.dumps([r["root"], *args[2:]]), "")
+
+        distinct = [("/p", "tasks", "list"), ("/p", "tasks", "statuses"), ("/p", "tasks", "log", "1"),
+                    ("/p", "tasks", "log", "2"), ("/p", "tests", "list"), ("/q", "tasks", "list")]
+        with mock.patch.object(server, "project_call", project_call):
+            threads = [threading.Thread(target=lambda a=a: answers.append((a, server.feed({"root": a[0]}, *a[1:]))))
+                       for a in distinct]
+            for t in threads:
+                t.start()
+            until(lambda: len(ran) == len(distinct), "every distinct read has its own run", 10)
+            go.set()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(sorted(ran), sorted(distinct))
+        self.assertEqual([list(a) for a, _ in answers], [got for _, got in answers])  # each its own answer
+
+    def test_a_read_that_raises_reaches_every_asker_and_is_over(self):
+        reads, asking, go = calls.Reads(), threading.Event(), threading.Event()
+        got = []
+
+        def fail():
+            asking.set()
+            go.wait(30)
+            raise ValueError("broken")
+
+        def ask():
+            try:
+                reads.get("/p", ("list",), fail)
+            except ValueError as e:
+                got.append(str(e))
+        threads = [threading.Thread(target=ask) for _ in range(2)]
+        for t in threads:
+            t.start()
+        asking.wait(30)
+        self.assertEqual(reads.get("/p", ("other",), lambda: 1), 1)  # another read, another project: their own
+        self.assertEqual(reads.get("/q", ("list",), lambda: 2), 2)
+        go.set()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(got, ["broken", "broken"])
+        self.assertEqual(reads.get("/p", ("list",), lambda: 3), 3)
+
+
 class StartTests(TestCase):
     """`studio start` runs Studio as a process of its own from the project's set; a Studio of the same contract is
     kept, --force replaces it, one from before units (no contract) is replaced."""
@@ -222,6 +657,160 @@ class StartTests(TestCase):
     def test_a_studio_from_before_units_is_replaced(self):
         self.assertEqual(beacon.contract({"version": 15, "pid": 1}), 0)
         self.assertEqual(beacon.contract({"contract": 1}), 1)
+
+
+@tags("cpu-low")
+class ServeLogTests(TestCase):
+    """Studio's serve command without a console (pythonw autostart): what it prints or fails with goes to its log."""
+
+    def test_failed_serve_without_console_is_in_the_studio_log(self):
+        p = self.project(units=["studio"])
+        port = free_port()
+        machine(p, port=port, autostart=False)
+        api = p.api("studio")
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", port))
+        holder.listen(1)
+        with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
+            code = cli.serve(api, [])
+        self.assertEqual(code, 1)
+        log = api.store("log").path / "studio.log"
+        self.assertTrue(log.is_file())
+        self.assertIn(f"port {port} is taken", log.read_text(encoding="utf-8"))
+
+    def test_without_console_serves_and_logs_a_failed_request(self):
+        p = self.project(units=["studio"])
+        port = free_port()
+        machine(p, port=port, autostart=False)
+        api = p.api("studio")
+        log = api.store("log").path / "studio.log"
+
+        def run():
+            with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
+                server.serve(api)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        self.addCleanup(stop_server, port, t)
+        self.assertTrue(beacon.wait(api, 10, up=True), studio_log(api))
+        self.assertEqual(request(port, "GET", "/")[0], 200)
+        self.assertEqual(request(port, "GET", "/api/health")[0], 200)
+        root = str(p.root)
+        beat = {"root": root, "python": sys.executable, "name": "p"}
+        self.assertEqual(request(port, "POST", "/api/beat", beat)[0], 200)
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("a failed request's error")
+
+        with mock.patch.object(server, "feed", broken):
+            with self.assertRaises((OSError, http.client.HTTPException)):
+                request(port, "GET", "/api/tasks?root=" + quote(root))
+        end = time.monotonic() + 10
+        while time.monotonic() < end and "a failed request's error" not in log.read_text(encoding="utf-8"):
+            time.sleep(0.1)
+        self.assertIn("a failed request's error", log.read_text(encoding="utf-8"))
+        self.assertEqual(request(port, "GET", "/api/health")[0], 200)
+        self.assertEqual(request(port, "GET", "/")[0], 200)
+
+    def run_client_without_streams(self, p, *client_args, env=None):
+        """The project's client in a process whose stdout and stderr are None, as under pythonw."""
+        client = str(p.root / "_echo/client/echo.py")
+        script = ("import runpy, sys\n"
+                  "client = sys.argv[1]\n"
+                  "sys.stdout = sys.stderr = None\n"
+                  "sys.argv = [client, *sys.argv[2:]]\n"
+                  "runpy.run_path(client, run_name='__main__')\n")
+        return subprocess.run([sys.executable, "-c", script, client, *client_args], cwd=self.temp_root(),
+                              env=p.env(**(env or {})), capture_output=True, text=True, encoding="utf-8", timeout=60)
+
+    def test_a_client_bootstrap_failure_without_console_is_in_the_studio_log(self):
+        p = self.project(units=["studio"])
+        machine(p, port=free_port(), autostart=False)
+        api = p.api("studio")
+        empty = self.temp_root()
+        r = self.run_client_without_streams(p, "studio", "serve", env={"PATH": str(empty)})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("echo: git not found", studio_log(api))
+
+    def test_a_missing_pinned_set_without_console_is_in_the_studio_log(self):
+        p = self.project(units=["studio"])
+        machine(p, port=free_port(), autostart=False)
+        api = p.api("studio")
+        p.set_path.unlink()
+        r = self.run_client_without_streams(p, "studio", "serve")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("the pinned set is not installed", studio_log(api))
+
+
+def no_std_handles():
+    """What Windows gives a process started by the Run key: no standard handles, so pythonw sets no streams."""
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESTDHANDLES
+    si.hStdInput = si.hStdOutput = si.hStdError = None
+    return si
+
+
+def studio_log(api) -> str:
+    log = api.store("log").path / "studio.log"
+    return log.read_text(encoding="utf-8") if log.is_file() else f"(no {log})"
+
+
+def stop_process(proc: subprocess.Popen, api) -> None:
+    if proc.poll() is None:
+        beacon.call(api, "/api/exit", {})
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=15)
+
+
+@tags("cpu-low")
+@unittest.skipUnless(os.name == "nt", "Windows autostart runs Studio under pythonw")
+class AutostartWindowsTests(TestCase):
+    """The registered Run command: pythonw runs Studio from C:\\Windows\\System32 with no console streams."""
+
+    def setUp(self):
+        self.p = self.project(units=["studio"])
+        self.port = free_port()
+        machine(self.p, port=self.port, autostart=True)
+        self.api = self.p.api("studio")
+        self.cwd = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+
+    def command(self) -> list[str]:
+        return beacon.serve_argv(self.api, autostart.background_python(self.api.python()))
+
+    def test_pythonw_from_system32_serves_the_page_and_the_api(self):
+        argv = self.command()
+        self.assertEqual(Path(argv[0]).name.lower(), "pythonw.exe")
+        proc = subprocess.Popen(argv, cwd=self.cwd, env=self.p.env(), startupinfo=no_std_handles(), close_fds=True)
+        self.addCleanup(stop_process, proc, self.api)
+        self.assertTrue(beacon.wait(self.api, 30, up=True, min_contract=self.api.unit.contract), studio_log(self.api))
+        status, page = request(self.port, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"echo studio", page)
+        self.assertEqual(request(self.port, "GET", "/api/health")[1]["contract"], self.api.unit.contract)
+        self.assertEqual(request(self.port, "GET", "/api/runners"), (200, []))
+        self.assertEqual(beacon.call(self.api, "/api/exit", {}), {"ok": True})
+        self.assertEqual(proc.wait(timeout=15), 0)
+
+    def test_a_failed_autostart_is_in_the_studio_log(self):
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", self.port))
+        holder.listen(1)
+        r = subprocess.run(self.command(), cwd=self.cwd, env=self.p.env(), timeout=60,
+                           startupinfo=no_std_handles(), close_fds=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"port {self.port} is taken", studio_log(self.api))
+
+    def test_a_bootstrap_failure_without_git_is_in_the_studio_log(self):
+        empty = self.temp_root()
+        r = subprocess.run(self.command(), cwd=self.cwd, env=self.p.env(PATH=str(empty)), timeout=60,
+                           startupinfo=no_std_handles(), close_fds=True)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("echo: git not found", studio_log(self.api))
 
 
 class OffTests(TestCase):
@@ -460,7 +1049,8 @@ class PipelineSourceTests(unittest.TestCase):
         self.assertIn('"pipeline", "overview"', studio)  # the first tab
         self.assertIn('url.get("tab") || "pipeline"', studio)  # and the page's first screen
         self.assertIn("/api/status", studio)
-        self.assertNotIn("setInterval(loadPipeline", studio)  # refreshed on load and on the button only
+        self.assertNotRegex(studio, r"every\(\d+, \"status\"")  # refreshed on load and on the button only
+        self.assertIn('every(8000, "tasks", loadTasks)', studio)  # how a poll is written
 
 
 @tags("cpu-low")
@@ -1056,8 +1646,23 @@ class PageTests(unittest.TestCase):
 
     def test_a_runner_its_studio_lists_late_is_drawn_and_read_then(self):
         got = self.scenario("offline")
-        self.assertEqual((got["before"]["shown"], got["before"]["status"]), (False, 0))
-        self.assertEqual((got["after"]["selected"], got["after"]["shown"], got["after"]["status"]), ("/b", True, 1))
+        self.assertEqual((got["before"]["shown"], got["before"]["asked"]), (False, [1, 1]))  # asked at once, failed
+        after = got["after"]
+        self.assertEqual((after["selected"], after["shown"], after["pipeline"]), ("/b", True, {"read": True}))
+        self.assertEqual(after["asked"], [2, 1])  # the pipeline has no poll to read it again; the details' poll will
+
+    def test_a_studio_switched_to_reads_its_saved_runner_once_whenever_its_list_comes(self):
+        for name in ("switched", "opened"):
+            got = self.scenario("saved")[name]
+            with self.subTest(name):
+                self.assertEqual(got["atOnce"], ["/api/remote/3/runners", "/api/remote/3/runners/details?root=%2Fb",
+                                                 "/api/remote/3/tasks?root=%2Fb"])
+                self.assertEqual((got["beforeList"], got["drawn"], got["tasksShown"]), (1, True, [7]))
+                self.assertEqual((got["afterList"], got["pause"], got["next"]), (1, 1, 2))
+
+    def test_the_reads_of_a_saved_runner_the_list_lacks_are_dropped(self):
+        got = self.scenario("saved")["gone"]
+        self.assertEqual((got["selected"], got["tasks"], got["asked"]), (None, 0, 1))
 
     def test_answers_asked_before_the_same_runner_was_shown_again_are_dropped(self):
         got = self.scenario("again")
@@ -1078,11 +1683,38 @@ class PageTests(unittest.TestCase):
         self.assertEqual(got["removedNow"]["remotes"], [4])
         self.assertEqual((got["after"]["remotes"], got["after"]["stale"]), ([4], False))
 
-    def test_an_older_poll_answered_last_never_undoes_a_newer_one(self):
-        got = self.scenario("pollOrder")
-        self.assertEqual(got["asked"], [3, 4])
-        self.assertEqual((got["selected"], got["runnerOfB"], got["shown"]), ("/b2", "/b2", True))  # the pick stays
-        self.assertEqual(got["tasks"], [8])  # the newest tasks read, not 7 or 5 answered after it
+    def test_a_read_slower_than_its_poll_is_asked_once_at_a_time(self):
+        got = self.scenario("slow")
+        once = {"runners": 1, "runners/details": 1, "tasks": 1, "tests": 1}
+        self.assertEqual(got["waiting"], once)  # two minutes of polls, no answer
+        self.assertEqual((got["answered"], got["pause"]), (once, once))  # the next poll is timed from the answer
+        self.assertEqual(got["next"], {k: 2 for k in once})  # a failed read (tasks) goes on as well
+        self.assertEqual(got["most"], 1)
+
+    def test_the_pause_is_whole_after_every_read_whoever_asked_it(self):
+        got = self.scenario("pace")
+        # asked by: the page opening; held 15,999 ms; 7,999 ms after its answer; 8,000; a click between turns; the same
+        self.assertEqual(got["answered"], [1, 1, 1, 2, 2, 3, 4])
+        self.assertEqual(got["failed"], got["answered"])
+
+    def test_another_runner_or_studio_is_asked_at_once_whatever_is_in_flight(self):
+        got = self.scenario("slow")
+        api = "/api/remote/3/"
+        self.assertEqual(sorted(got["picked"]), [api + "runners/details?root=%2Fb2", api + "tasks?root=%2Fb2",
+                                                 api + "tests?root=%2Fb2"])
+        self.assertEqual(got["back"], [x.replace("b2", "b") for x in got["picked"]])
+        self.assertEqual(got["studio"], ["/api/remote/4/runners"])
+        self.assertEqual((got["studio_shown"], got["tasks"]), ("4", 0))  # nothing of the reads left landed
+        self.assertGreaterEqual(got["polled"], 2)  # and polling goes on there
+
+    def test_reads_asked_before_a_stop_are_asked_anew_after_it(self):
+        got = self.scenario("change")
+        self.assertEqual((got["before"], got["after"]), ({"runners": 2, "details": 2}, {"runners": 3, "details": 3}))
+        self.assertEqual((got["alive"], got["busy"], got["output"]), (False, False, "stopped"))
+
+    def test_another_tasks_log_is_asked_at_once(self):
+        got = self.scenario("logs")
+        self.assertEqual((got["task"], got["log"]), (8, [{"event": "eight"}]))
 
     def test_every_failing_read_of_what_is_shown_is_in_the_summary_until_read_or_left(self):
         got = self.scenario("failures")

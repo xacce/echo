@@ -86,6 +86,11 @@ class GatesCase(TestCase):
 
 
 class ReportTest(GatesCase):
+    def test_a_kind_without_filters_covers_all_requested_files(self):
+        self.start(files={"b.txt": "ok", "a.txt": "ok"})
+        doc = self.gates("b.txt", "a.txt", code=0)
+        self.assertEqual({"no-bad": ["a.txt", "b.txt"], "no-worse": ["a.txt", "b.txt"]}, doc["coverage"])
+
     def test_the_asked_lines_are_checked_and_both_reports_hold_what_was_found(self):
         self.start(files={"Assets/Foo.cs": "BAD\nok\nBAD\nok\n"})
         doc = self.gates("Assets/Foo.cs:2-4", code=10)

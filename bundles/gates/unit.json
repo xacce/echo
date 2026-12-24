@@ -1,7 +1,7 @@
 {
  "name": "gates",
  "description": "Runs every installed gate on given files and lines: one report, exit code 0 clean, 10 violations, 11 incomplete. Units contribute the kinds of gate, it holds none.",
- "api": 1,
+ "api": 2,
  "exports": {"modules": ["gates"]},
  "commands": {"run": "cli:run"},
  "points": {
@@ -26,6 +26,7 @@
    "result": {
     "type": "object", "additionalProperties": false, "required": ["validators", "violations", "unchecked"],
     "properties": {
+     "coverage": {"type": "object", "description": "Files selected per validator before unchecked exceptions. Omit for kinds covering every entry.", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
      "validators": {"type": "array", "items": {"type": "string", "minLength": 1}},
      "violations": {"type": "array",
                     "items": {"type": "object", "additionalProperties": false, "required": ["validator", "path", "kind", "grade", "why"],

@@ -29,7 +29,8 @@ def run(api, paths=None, *, lists=(), everything: bool = False, changed_from: st
     (default: the project's root).
 
     Returns the content of report.json: `exit` (CLEAN, VIOLATIONS, INCOMPLETE), `result` (its word), `only`,
-    `entries`, `validators` (the gates that ran), `violations`, `unchecked` (`{"by", "validator", "path", "why"}`), and
+    `entries`, `validators` (the gates that ran), `coverage` (selected paths per gate),
+    `violations`, `unchecked` (`{"by", "validator", "path", "why"}`), and
     beside it `report` and `json`, where the two files are. Nothing asked for and no gate installed are an EchoError;
     an empty selection asks kinds for names only."""
     api = api.of("gates")
@@ -49,6 +50,16 @@ def run(api, paths=None, *, lists=(), everything: bool = False, changed_from: st
         raise EchoError(f"cannot use the report folder: {e}") from None
 
 
+def canonical(root, paths):
+    """Resolve file spellings with the same filesystem and Git rules as run."""
+    root = Path(root)
+    try:
+        tree = entries.Tree(root, entries.project_files(root), root)
+    except entries.GitFailed as e:
+        raise EchoError(str(e)) from None
+    return {path: tree.find(path) or path for path in paths}
+
+
 def inputs(root: Path | str, names) -> set[str]:
     """`names` (files of the project, from `root`, with /) without what runs of gates wrote inside the project: the
     logs and the reports nobody edited, also of a run still going on. For a kind that compares the worktree."""
@@ -57,6 +68,7 @@ def inputs(root: Path | str, names) -> set[str]:
 
 def _run(api, folder, root, cwd, paths, lists, everything, changed_from, only):
     asked, files, missed = entries.select(root, cwd, paths or (), lists, everything, changed_from)
+    coverage = {}
     unchecked = [_unchecked(BASE, m) for m in missed]
     try:
         kinds = api.point("gates:kinds").handlers()
@@ -65,25 +77,26 @@ def _run(api, folder, root, cwd, paths, lists, everything, changed_from, only):
         unchecked.append(_unchecked(BASE, {"why": f"loading gates:kinds {_failure(e)}"}))
         validators, found = set(), []
     else:
-        validators, found, failed = _check(kinds, asked, files, only, folder)
+        validators, found, failed = _check(kinds, asked, files, only, folder, coverage)
         unchecked.extend(failed)
-    violations = _merged(found)
+    violations = merged(found)
     code = INCOMPLETE if unchecked else VIOLATIONS if violations else CLEAN
     doc = {"format": 1, "result": RESULTS[code], "exit": code, "only": only, "entries": asked,
-           "validators": sorted(validators), "violations": violations, "unchecked": unchecked}
+           "coverage": {k: sorted(v) for k, v in coverage.items()}, "validators": sorted(validators),
+           "violations": violations, "unchecked": unchecked}
     md, js = report.write(folder, doc)
     return {**doc, "report": str(md), "json": str(js)}
 
 
-def _check(kinds, asked, files, only, folder):
+def _check(kinds, asked, files, only, folder, coverage):
     if not kinds:
         raise EchoError("no gate is installed: no unit contributes to gates:kinds (`explain gates:kinds`)")
-    validators, found, failed = _run_kinds(kinds, asked, files, only if asked else None, folder)
+    validators, found, failed = _run_kinds(kinds, asked, files, only if asked else None, folder, coverage)
     if not validators and not failed:
         # Discovery can prove something is installed, but cannot substitute for a missing answer.
         installed = set()
         if asked and only:
-            installed, _, failed = _run_kinds(kinds, [], files, None, folder)
+            installed, _, failed = _run_kinds(kinds, [], files, None, folder, {})
         if not installed and not failed:
             raise EchoError(f"no gate is installed: {', '.join(cid for cid, _ in kinds)} hold none")
     failed += [_unchecked(BASE, {"validator": name, "why": "no gate with this name answered"})
@@ -109,21 +122,29 @@ def _unchecked(by: str, given: dict) -> dict:
 
 
 def _run_kinds(kinds, asked: list[dict], files: list[str], only: list[str] | None,
-               folder: Path) -> tuple[set[str], list[dict], list[dict]]:
+               folder: Path, coverage: dict) -> tuple[set[str], list[dict], list[dict]]:
     """(the names of the gates that ran, their violations, what was not checked). A kind that fails is a reason."""
     validators, found, unchecked = set(), [], []
     logs = report.logs(folder)
+    paths = {e["path"] for e in asked}
     for cid, kind in kinds:
         payload = {"entries": copy.deepcopy(asked), "files": list(files), "only": None if only is None else list(only),
                    "out": str(logs / cid.replace(":", "."))}
         try:
             answer = kind(payload)
             names, violations, missed = _answer(cid, answer)
+            selected = answer.get("coverage", dict.fromkeys(names, paths))
+            if "coverage" in answer and (not isinstance(selected, dict) or selected.keys() != names or any(
+                    not isinstance(v, list) or not all(isinstance(p, str) and p in paths for p in v)
+                    for v in selected.values())):
+                raise EchoError("expected coverage of each validator by requested path")
             if not asked and violations:
                 raise EchoError("a request for names returned violations")
         except (Exception, SystemExit) as e:  # a kind that calls sys.exit ends itself, not the run
             unchecked.append(_unchecked(cid, {"why": _failure(e)}))
             continue
+        for name, covered in selected.items():
+            coverage.setdefault(name, set()).update(covered)
         validators.update(names)
         found.extend(violations)
         unchecked.extend(missed)
@@ -133,7 +154,8 @@ def _run_kinds(kinds, asked: list[dict], files: list[str], only: list[str] | Non
 def _answer(cid: str, answer) -> tuple[set[str], list[dict], list[dict]]:
     """Process handlers return raw JSON. Check the entire answer before accepting any of it."""
     fields = {"validators", "violations", "unchecked"}
-    if not isinstance(answer, dict) or answer.keys() != fields or not all(isinstance(answer[k], list) for k in fields):
+    if (not isinstance(answer, dict) or answer.keys() - {"coverage"} != fields
+            or not all(isinstance(answer[k], list) for k in fields)):
         raise EchoError("expected an object with validators, violations and unchecked arrays")
     if any(not isinstance(n, str) or not n for n in answer["validators"]):
         raise EchoError("expected nonempty validator names")
@@ -163,7 +185,7 @@ def _failure(e: BaseException) -> str:
     return f"failed: {type(e).__name__}: {e} ({Path(at.filename).name}:{at.lineno})"
 
 
-def _merged(found: list[dict]) -> list[dict]:
+def merged(found: list[dict]) -> list[dict]:
     """Every violation once: those equal in validator, path, line and kind are one, with the gravest grade and its
     why. The gravest come first."""
     best: dict[tuple, dict] = {}

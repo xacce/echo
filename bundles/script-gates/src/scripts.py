@@ -39,7 +39,7 @@ def run(api, payload) -> dict:
     if not payload["entries"]:  # only the names are asked for: nothing of a validator is read or judged
         held = [name for name in sorted(found) if said.get(name, {}).get("enabled", True)]
         return {"validators": held, "violations": [], "unchecked": []}
-    held, violations, unchecked = [], [], []
+    held, violations, unchecked, coverage = [], [], [], {}
     for name in sorted(found.keys() | said.keys()):
         if only is not None and name not in only:
             continue
@@ -53,6 +53,7 @@ def run(api, payload) -> dict:
         if not own.get("enabled", True):
             continue
         held.append(name)
+        coverage[name] = []
         try:
             validator = _load(api, name, found[name])
             if own.get("paths") == []:
@@ -62,6 +63,7 @@ def run(api, payload) -> dict:
             unchecked.append({"validator": name, "why": str(e)})
             continue
         entries = [e for e in payload["entries"] if _covers(validator.passport, own, e["path"])]
+        coverage[name] = [e["path"] for e in entries]
         if not entries:
             continue
         given = {"root": str(api.project.root), "entries": entries, "all_files": payload["files"],
@@ -70,7 +72,7 @@ def run(api, payload) -> dict:
         violations += records
         if why:
             unchecked.append({"validator": name, "why": why})
-    return {"validators": held, "violations": violations, "unchecked": unchecked}
+    return {"validators": held, "violations": violations, "unchecked": unchecked, "coverage": coverage}
 
 
 # what the set holds ------------------------------------------------------------------------------------------------

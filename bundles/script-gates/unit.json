@@ -2,7 +2,7 @@
  "name": "script-gates",
  "description": "Gates that are scripts: a validator is a passport and a Python script, and `gates run` runs it. No agents, no login.",
  "api": 1,
- "requires": {"gates": ">=1"},
+ "requires": {"gates": ">=2"},
  "points": {
   "validators": {
    "mode": "data", "dir": "script-validators",

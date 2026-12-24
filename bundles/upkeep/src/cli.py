@@ -67,15 +67,17 @@ def in_progress(api, state, answer):
         return answer["status"] != "done"
     if answer["work_status"] in ("blocked", "dropped"):
         return False
-    if answer["work_status"] == "work":
-        # retire drops the tail before releasing the slot and publishing the false verdict.
+    stopped, merge = chain(api, answer["land"])
+    stopped |= answer["land_status"] in ("blocked", "dropped")
+    if stopped and answer["work_status"] == "work":
+        # Read this after observing the dropped tail. Retire sets the flag before
+        # dropping anything, but the result publishes false verdicts only at done.
         with Store(api, readonly=True, scoped=False) as tasks:
             if tasks.get(answer["work"])["fields"].get("retiring"):
                 return True
-    stopped, merge = chain(api, answer["land"])
     if merge:
         history.repair(api.project.root, state, merge)
-    return not stopped and answer["land_status"] not in ("done", "blocked", "dropped")
+    return not stopped and answer["land_status"] != "done"
 
 
 def exclusions(api, answer, name):

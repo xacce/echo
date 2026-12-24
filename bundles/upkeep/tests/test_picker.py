@@ -86,17 +86,17 @@ file.write_text(json.dumps(prs))
 class Picker(TestCase):
     tags = ("cpu-low", "disk-mid")
 
-    def setup_project(self, size=8, names=None, loop=False):
+    def setup_project(self, size=8, names=None, loop=False, files=None):
         self.env = {}
         self.p = p = self.project(units=["upkeep", "script-gates", "runner"], local={
-            "requires": {name: ">=1" for name in ("upkeep", "script-gates", "runner", "pr", "slots", "tasks")},
+            "requires": {name: ">=1" for name in ("upkeep", "gates", "script-gates", "runner", "pr", "slots", "tasks")},
             "commands": testkit.STAND_COMMANDS,
             "configure": {"upkeep": {"validators": names or ["words"], "lines": size},
                           "slots": {"count": 2, "tags": {"Work": [1], "Upkeep": [2]}},
                           "pr": {"dev": "develop", "gh_user": "owner"}, "runner": {"poll_seconds": 0.01}}},
             files={FILE: "0\n" if loop else "".join(f"line {i}\n" for i in range(1, 31)),
                    SCRIPT: LOOP if loop else "# clean\n",
-                   SCRIPT[:-2] + "json": json.dumps(PASSPORT)})
+                   SCRIPT[:-2] + "json": json.dumps(PASSPORT), **(files or {})})
         unexpected = (f"from pathlib import Path\nPath({str(p.tmp / 'model-called')!r}).touch()\n"
                       "raise AssertionError('unexpected model call')")
         cmd = testkit.stand_in(p, "agent", AGENT if loop else unexpected)
@@ -135,6 +135,115 @@ class Picker(TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("absent", result.stderr)
         self.assertEqual([], self.call("tasks", "list", "--json"))
+
+    def test_disabling_half_a_bundle_pair_leaves_the_local_validator(self):
+        tmp = testkit.temp_root()
+        self.addCleanup(testkit.remove_tree, tmp)
+        unit = tmp / "word-rules"
+        folder = unit / "script-validators"
+        folder.mkdir(parents=True)
+        (unit / "unit.json").write_text(json.dumps(dict(name="word-rules", description="rules", api=1,
+                                                       requires={"script-gates": ">=1"})), encoding="utf-8")
+        (folder / "words.json").write_text(json.dumps(dict(PASSPORT, extensions=[".abc"])), encoding="utf-8")
+        (folder / "words.py").write_text("# disabled", encoding="utf-8")
+        self.env = {}
+        self.p = self.project(units=["upkeep", "script-gates"], extra=[unit], local={
+            "requires": {"upkeep": ">=1", "script-gates": ">=1", "word-rules": ">=1"},
+            "disable": ["word-rules:script-validators/words.py"],
+            "configure": {"upkeep": {"validators": ["words"]}}},
+            files={FILE: "local\n", "ignored.abc": "disabled\n", SCRIPT: "# local",
+                   SCRIPT[:-2] + "json": json.dumps(PASSPORT)})
+        job, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertEqual([dict(path=FILE, ranges=[[1, 1]])], job["entries"])
+
+    def test_explicit_coverage_exclusion_frees_budget_until_scope_changes(self):
+        self.setup_project(size=1, names=["custom"], files={"0.md": "intro\n", "1.py": "pass\n"})
+        p = self.p
+        doc = p.local_doc()
+        doc["contrib"] = {"gates:kinds": [{"id": "custom", "run": "custom:check"}]}
+        p.local(doc)
+        handler = '''
+def check(api, data):
+    covered = [e["path"] for e in data["entries"] if e["path"].endswith(".py")]
+    return dict(validators=["custom"], coverage={"custom": covered}, violations=[], unchecked=[])
+'''
+        p.write("_echo/local/src/custom.py", handler)
+        p.git("add", "-A")
+        p.git("commit", "-qm", "register custom kind")
+        # The registration commit is itself a recent change. Put the two inputs ahead of it.
+        p.write("1.py", "print(1)\n")
+        p.git("commit", "-qam", "code")
+        p.write("0.md", "updated\n")
+        p.git("commit", "-qam", "manual")
+        first, = self.call("upkeep", "run")["picks"]
+        self.assertEqual("0.md", first["entries"][0]["path"])
+        self.drain()
+        result = self.call("upkeep-tasks", "result", str(first["id"]))
+        self.assertEqual("not checked", result["outcomes"][0]["outcome"])
+        second, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertEqual("1.py", second["entries"][0]["path"])
+        p.write("_echo/local/src/custom.py", handler.replace(".py", ".md"))
+        p.git("commit", "-qam", "change coverage")
+        p.write("0.md", "temporarily different\n")
+        p.git("commit", "-qam", "touch manual")
+        p.git("revert", "--no-edit", "HEAD")
+        again, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertEqual("0.md", again["entries"][0]["path"])
+
+    def test_identical_lines_belong_to_their_own_files_and_functions(self):
+        body = "def a():\n    return None\ndef b():\n    return None\n"
+        self.setup_project(size=2, files={FILE: body, "a.txt": "def c():\n    return None\n"})
+        first, = self.call("upkeep", "run")["picks"]
+        second, = self.call("upkeep", "run")["picks"]
+        self.assertEqual([dict(path="a.txt", ranges=[[1, 2]])], first["entries"])
+        self.assertEqual([dict(path=FILE, ranges=[[1, 2]])], second["entries"])
+        self.drain()
+        self.p.write(FILE, "def b():\n    return None\n")
+        self.p.git("commit", "-qam", "remove the checked function")
+        remaining, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertEqual([dict(path=FILE, ranges=[[1, 2]])], remaining["entries"])
+
+    def test_old_share_prefers_unseen_edits_to_a_previous_versions_answers(self):
+        self.setup_project(size=2, files={FILE: "checked\n"})
+        self.call("upkeep", "run")
+        self.drain()
+        p = self.p
+        p.write(SCRIPT, "# version two\n")
+        p.write(FILE, "checked\nearlier\n")
+        p.git("commit", "-qam", "earlier")
+        p.write(FILE, "checked\nearlier\nlatest\n")
+        p.git("commit", "-qam", "latest")
+        job, = self.call("upkeep", "run")["picks"]
+        self.assertEqual(3, job["why"][0]["first"])
+        self.assertEqual([[2, 3]], job["entries"][0]["ranges"])
+        stale, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertEqual([[1, 1]], stale["entries"][0]["ranges"])
+        self.assertEqual("older validator", stale["why"][0]["reason"])
+
+    def test_no_task_created_replans_after_slot_and_settings_change(self):
+        self.setup_project()
+        p = self.p
+        doc = p.local_doc()
+        tags = doc["configure"]["slots"]["tags"]
+        tags.pop("Upkeep")
+        p.local(doc)
+        p.git("commit", "-qam", "no upkeep slot")
+        failed = p.run("upkeep", "run")
+        self.assertNotEqual(0, failed.returncode)
+        self.assertIn("Upkeep", failed.stderr)
+        self.assertEqual([], self.call("tasks", "list", "--json"))
+        tags["Upkeep"] = [2]
+        doc["configure"]["upkeep"] = dict(validators=["other"], lines=1)
+        p.local(doc)
+        p.write("_echo/local/script-validators/other.py", "# clean\n")
+        p.write("_echo/local/script-validators/other.json", json.dumps(PASSPORT))
+        p.write(FILE, (p.root / FILE).read_text().replace("line 22", "newest"))
+        p.git("add", "-A")
+        p.git("commit", "-qm", "switch validators")
+        for args in (["--dry-run"], []):
+            job, = self.call("upkeep", "run", *args)["picks"]
+            self.assertEqual("other", job["validator"])
+            self.assertEqual([[22, 22]], job["entries"][0]["ranges"])
 
     def test_daily_edits_leave_room_for_old_code_while_previous_scans_are_open(self):
         self.setup_project(size=5)

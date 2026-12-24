@@ -30,9 +30,9 @@ with open(os.environ["AGENT_LOG"], "a", encoding="utf-8") as f:
                         "build": os.environ.get("ECHO_BUILD"), "prompt": prompt}) + "\\n")
 if mode == "fail":
     sys.exit(3)
-if mode == "limit" and not os.path.exists(os.environ["AGENT_LOG"] + ".limited"):
+if mode in ("limit", "limit-hour") and not os.path.exists(os.environ["AGENT_LOG"] + ".limited"):
     open(os.environ["AGENT_LOG"] + ".limited", "w").close()
-    print("Claude AI usage limit reached|" + str(int(time.time()) + 3))
+    print("Claude AI usage limit reached|" + str(int(time.time()) + (3 if mode == "limit" else 3600)))
     sys.exit(1)
 if mode in ("net", "net-always"):
     tries = os.environ["AGENT_LOG"] + ".net"

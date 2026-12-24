@@ -1023,7 +1023,7 @@ class AgentFailureLimitRestartTests(RunnerTestCase):
         self.assertNotIn("fallback", self.events(1))
 
     def test_usage_limit_shows_in_status(self):
-        self.add("A", "--field", "mode=limit")
+        self.add("A", "--field", "mode=limit-hour")  # a reset no slow status call can outlast
         self.tasks("release", "1")
         p = self.bg()
         self.wait(lambda: "limited_wait" in self.events_now(1), "the limit")

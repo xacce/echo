@@ -1,0 +1,17 @@
+{
+ "task": 701,
+ "chain": "chain/gates-upkeep",
+ "areas": [],
+ "tests": [
+  "echo:upkeep/alone",
+  "echo:upkeep/test_picker.Picker.test_answer_follows_content_and_version",
+  "echo:upkeep/test_picker.Picker.test_budget_is_shared_by_distinct_validators_and_respects_their_passports",
+  "echo:upkeep/test_picker.Picker.test_daily_edits_leave_room_for_old_code_while_previous_scans_are_open",
+  "echo:upkeep/test_picker.Picker.test_idle_run_has_no_side_effects_on_tasks_or_agents_and_lost_memory_only_rechecks",
+  "echo:upkeep/test_picker.Picker.test_incomplete_answer_releases_the_pick",
+  "echo:upkeep/test_picker.Picker.test_open_scans_skip_forward_and_dropped_ranges_return",
+  "echo:upkeep/test_picker.Picker.test_preview_uses_dev_and_reserves_nothing",
+  "echo:upkeep/test_picker.Picker.test_third_consecutive_repair_needs_a_person_until_an_outside_edit",
+  "echo:upkeep/test_picker.Picker.test_unknown_aborts_before_submission"
+ ]
+}

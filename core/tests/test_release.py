@@ -16,8 +16,21 @@ from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps(args) + "\\n")
+if os.environ.get("FAKE_GH_ENV_LOG"):
+    with open(os.environ["FAKE_GH_ENV_LOG"], "a", encoding="utf-8") as f:
+        f.write(json.dumps({"args": args, "token": os.environ.get("GH_TOKEN"),
+                            "owner": os.environ.get("ECHO_OWNER"),
+                            "consent": os.environ.get("ECHO_RELEASE_CONSENT")}) + "\\n")
+if args[:2] == ["auth", "token"]:
+    if os.environ.get("FAKE_GH_NO_AUTH"):
+        sys.exit("not logged in")
+    print(os.environ.get("FAKE_GH_TOKEN", "token-" + args[-1]))
+    sys.exit(0)
 if os.environ.get("FAKE_GH_FAIL"):
-    sys.exit("gh is down")
+    message = "gh is down"
+    if os.environ.get("FAKE_GH_LEAK"):
+        message += " token=" + (os.environ.get("GH_TOKEN") or "")
+    sys.exit(message)
 d = Path(os.environ["FAKE_GH_RELEASES"])
 if args[:2] == ["release", "view"]:
     if not (d / args[2]).is_dir():
@@ -271,3 +284,139 @@ class ReleaseTests(TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("is not the one released as 0.1.0", r.stderr)
         self.assertFalse((self.tmp / "machine").exists())
+
+
+class RepoPublishTests(TestCase):
+    """A test project standing in for the echo repo: its local unit contributes versions:published with the repo's
+    own handler; `versions make` on staging publishes the tagged version through the tree's core."""
+
+    def setUp(self):
+        self.tmp = self.temp_root()
+        self.key = self.tmp / "key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "echo", "-f", str(self.key)], check=True)
+        self.signers = "echo-release " + self.key.with_suffix(".pub").read_text().strip() + "\n"
+        (self.tmp / "gh.py").write_text(FAKE_GH, encoding="utf-8")
+        self.releases = self.tmp / "releases"
+        self.releases.mkdir()
+        self.log = self.tmp / "gh.log"
+        self.envlog = self.tmp / "gh-env.log"
+        self.enterContext(environ({"ECHO_GH": str(self.tmp / "gh.py"), "FAKE_GH_LOG": str(self.log),
+                                   "FAKE_GH_RELEASES": str(self.releases)}))
+        self.p = p = self.project(units=["pr", "versions"])
+        doc, builds = under_test()
+        core = trees.installed("core", doc["core"], [builds])
+        shutil.copytree(core.path / "py" / "echo", p.root / "core" / "src")
+        shutil.copyfile(core.path / "unit.json", p.root / "core" / "unit.json")
+        p.write("core/src/allowed_signers.txt", self.signers)
+        p.write("bundles/notes/unit.json", json.dumps(NOTES))
+        p.write("bundles/notes/src/cli.py", CLI)
+        p.write("core/changes/first.md", "bump: minor\nThe first echo 2.\n")
+        p.write(".gitignore", "__pycache__/\n")
+        (p.home / "settings.json").write_text(json.dumps({"core": {"release_key": str(self.key)}}), encoding="utf-8")
+        local = Path(__file__).resolve().parents[2] / "_echo" / "local" / "src" / "repo.py"
+        p.write("_echo/local/src/repo.py", local.read_text(encoding="utf-8"))
+        p.write("_echo/local/unit.json", json.dumps({
+            "name": "local", "description": "the echo repo's local unit.", "api": 1,
+            "requires": {"pr": ">=1", "versions": ">=1"},
+            "contrib": {"versions:published": [{"id": "release", "run": "repo:publish"}]},
+            "configure": {"pr": {"staging": "main", "gh_user": "echo-bot"}, "versions": {"scheme": "semver"}}},
+            indent=1))
+        self.commit("echo source")
+        self.origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
+        p.git("remote", "add", "origin", str(self.origin))
+        p.git("push", "-q", "origin", "main")
+
+    def commit(self, message):
+        self.p.git("add", "-A")
+        self.p.git("commit", "-q", "--allow-empty", "-m", message)
+
+    def repo_env(self, **extra):
+        return {"ECHO_GH": str(self.tmp / "gh.py"), "FAKE_GH_LOG": str(self.log),
+                "FAKE_GH_RELEASES": str(self.releases), **extra}
+
+    def on_origin(self, tag):
+        return subprocess.run(["git", "-C", str(self.origin), "rev-parse", "--verify", "--quiet", f"{tag}^{{commit}}"],
+                              capture_output=True, text=True).stdout.strip()
+
+    def gh_entries(self):
+        if not self.envlog.exists():
+            return []
+        return [json.loads(x) for x in self.envlog.read_text(encoding="utf-8").splitlines()]
+
+    def release_actions(self):
+        return [e["args"] for e in self.gh_entries() if e["args"][:1] == ["release"]]
+
+    def test_versions_make_publishes_the_version_with_every_asset(self):
+        with environ({"ECHO_OWNER": None}):
+            r = self.p.run("versions", "make", "--bump", "patch", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        head = self.p.git("rev-parse", "HEAD")
+        self.assertEqual(self.on_origin("v0.1.0"), head)
+        assets = sorted(x.name for x in (self.releases / "v0.1.0").iterdir())
+        self.assertEqual(len(assets), 5, assets)
+        self.assertIn("get-echo.py", assets)
+        manifest = (self.releases / "v0.1.0" / "manifest.json").read_bytes()
+        release.verify(manifest, (self.releases / "v0.1.0" / "manifest.json.sig").read_bytes(),
+                       self.p.root / "core/src/allowed_signers.txt")
+        doc = json.loads(manifest)
+        self.assertEqual((doc["release"], doc["commit"], sorted(doc["units"])), ("0.1.0", head, ["notes"]))
+        entries = self.gh_entries()
+        self.assertIn(["auth", "token", "-u", "echo-bot"], [e["args"] for e in entries])
+        actions = self.release_actions()
+        self.assertTrue(any(a[:2] == ["release", "create"] for a in actions), actions)
+        gh = [e for e in entries if e["args"][:1] == ["release"]]
+        self.assertTrue(all(e["token"] == "token-echo-bot" for e in gh), gh)
+        self.assertTrue(all(e["owner"] is None and e["consent"] is None for e in gh), gh)
+
+    def test_published_already_succeeds_and_missing_assets_are_uploaded(self):
+        env = self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog))
+        r = self.p.run("versions", "make", "--bump", "patch", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        head = self.p.git("rev-parse", "HEAD")
+        before = self.release_actions()
+        r = self.p.run("versions", "publish", "0.1.0", head, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("published already", r.stdout + r.stderr)
+        after = self.release_actions()
+        self.assertEqual([a[:2] for a in after if a[:2] != ["release", "view"]],
+                         [a[:2] for a in before if a[:2] != ["release", "view"]])
+        (self.releases / "v0.1.0" / "get-echo.py").unlink()
+        r = self.p.run("versions", "publish", "0.1.0", head, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((self.releases / "v0.1.0" / "get-echo.py").is_file())
+        actions = self.release_actions()
+        self.assertEqual(actions[-1][:2], ["release", "upload"])
+        self.assertEqual(sum(1 for a in actions if a[:2] == ["release", "create"]),
+                         sum(1 for a in before if a[:2] == ["release", "create"]))
+
+    def test_a_plain_release_is_still_refused_without_a_terminal_or_echo_owner(self):
+        r = self.p.run("versions", "make", "--bump", "patch", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        before = self.release_actions()
+        with environ({"ECHO_OWNER": None}):
+            r = self.p.run("release", "0.1.0", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("only the owner makes this change", r.stderr)
+        after = self.release_actions()
+        self.assertEqual([a[:2] for a in after if a[:2] != ["release", "view"]],
+                         [a[:2] for a in before if a[:2] != ["release", "view"]])
+
+    def test_a_gh_failure_keeps_its_cause_without_the_token(self):
+        r = self.p.run("versions", "make", "--bump", "patch",
+                       env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog), FAKE_GH_FAIL="1", FAKE_GH_LEAK="1"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("versions:published failed", r.stderr)
+        self.assertIn("gh is down", r.stderr)
+        self.assertIn("token=***", r.stderr)
+        self.assertNotIn("token-echo-bot", r.stderr)
+        self.assertEqual(self.on_origin("v0.1.0"), self.p.git("rev-parse", "HEAD"))
+
+    def test_no_release_key_fails_the_handler_with_its_cause(self):
+        (self.p.home / "settings.json").write_text("{}", encoding="utf-8")
+        r = self.p.run("versions", "make", "--bump", "patch", env=self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog)))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("versions:published failed", r.stderr)
+        self.assertIn("no release key", r.stderr)
+        self.assertNotIn("token-echo-bot", r.stderr)
+        self.assertFalse((self.releases / "v0.1.0").exists())

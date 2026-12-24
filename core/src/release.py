@@ -1,14 +1,17 @@
 """echo's own release (spec/build.md, Release). The version and its tag are made by `versions make` on the staging
 branch like any project's (the echo repo's local unit feeds versions:notes from the units' changes/ notes and asks
-`release check` in versions:new-version). `echo release [VERSION]` publishes that tag: builds its commit once, checks
-it against the last release and on a clean project, signs a manifest of its artifacts and puts them on a GitHub
-Release through `gh`, behind the owner's gate. No GitHub Actions.
+`release check` in versions:new-version). The echo repo's local unit also contributes `versions:published`: it runs
+the tree's own `release VERSION` with consent for exactly that version and commit, so a release task publishes without
+a second `yes`. `echo release [VERSION]` by hand publishes that tag behind the owner's gate: builds its commit once,
+checks it against the last release and on a clean project, signs a manifest of its artifacts and puts them on a
+GitHub Release through `gh`. No GitHub Actions.
 
-A publication that stopped half way is finished by `echo release VERSION` again: the push of the tag and the GitHub
-Release are each made only when missing.
+A publication that stopped half way is finished by `echo release VERSION` (or `versions publish VERSION COMMIT`)
+again: the push of the tag and the GitHub Release are each made only when missing.
 """
 import io
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -25,6 +28,7 @@ TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 SIGNERS = Path("core") / "src" / "allowed_signers.txt"  # in the tree released: the keys its releases are signed with
 GET_ECHO = Path("core") / "src" / "get_echo.py"
 USAGE = "usage: release [VERSION] | release check [REV] [--since BASE]"
+CONSENT_ENV = "ECHO_RELEASE_CONSENT"  # "<version> <commit>": consent for one publication, read and dropped by make
 
 
 # assets -------------------------------------------------------------------------------------------------------------
@@ -277,10 +281,12 @@ def check(root: Path, rev: str = "HEAD", since: str | None = None) -> list[str]:
 def make(rt, argv: list[str], confirm=owner_confirm) -> int:
     """`release [VERSION]`: publish the version tag `vVERSION` (default: the last release tag HEAD holds), made by
     `versions make` on the staging branch: its artifacts, signed, on a GitHub Release. `release check [REV]`: may REV
-    be released."""
+    be released. A publication agreed by the echo repo's `versions:published` carries CONSENT_ENV for exactly its
+    version and commit; it is dropped here, so no child process gets it and a plain `release` still passes the gate."""
     from .api import Api
     from .testkit import Project
     root = rt.root
+    consent = os.environ.pop(CONSENT_ENV, None)
     if argv[:1] == ["check"]:
         rest, since = argv[1:], None
         if "--since" in rest:
@@ -310,6 +316,11 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
                         "branch (the release task of the flow)")
     parse(tag)
     version, commit = tag[1:], git(root, "rev-list", "-n", "1", tag)
+    agreed = False
+    if consent is not None:
+        if consent.split() != [version, commit]:
+            raise EchoError(f"{CONSENT_ENV} is not for {tag} at {commit[:12]}: nothing was done")
+        agreed = True
     gh = Gh(root)
     with tempfile.TemporaryDirectory(prefix="echo-release-") as tmp_:
         tmp = Path(tmp_)
@@ -340,18 +351,25 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
         notes_file = tmp / "notes.md"
         notes_file.write_text(body(version, found_notes, [u.name for u in members]), encoding="utf-8", newline="\n")
         on_origin = bool(git(root, "ls-remote", "--tags", "origin", f"refs/tags/{tag}"))
-        if not confirm([f"publish echo {version} ({tag} at {commit[:12]}, since {prev_tag or 'the start'}):",
-                        *(f"  {c}" for c in changed),
-                        f"  push {tag} to origin" + (" (there already)" if on_origin else ""),
-                        f"  GitHub Release {tag} with {len(names)} assets through gh"
-                        + (" (exists: its missing assets)" if published is not None else "")]):
+        lines = [f"publish echo {version} ({tag} at {commit[:12]}, since {prev_tag or 'the start'}):",
+                 *(f"  {c}" for c in changed),
+                 f"  push {tag} to origin" + (" (there already)" if on_origin else ""),
+                 f"  GitHub Release {tag} with {len(names)} assets through gh"
+                 + (" (exists: its missing assets)" if published is not None else "")]
+        if agreed and confirm is owner_confirm:
+            print("\n".join(lines))
+            print(f"publish of {tag}: the release task is the owner's consent, going on")
+            go = True
+        else:
+            go = confirm(lines)
+        if not go:
             raise EchoError("nothing was done")
         if not on_origin:
             r = subprocess.run(["git", "-C", str(root), "push", "-q", "origin", f"refs/tags/{tag}"], capture_output=True,
                                text=True, encoding="utf-8")
             if r.returncode != 0:
                 raise EchoError(f"the push of {tag} failed: {(r.stderr or r.stdout).strip()}\n  fix it, then "
-                                f"`echo release {version}` again")
+                                f"`versions publish {version} {commit}` or `echo release {version}` again")
         files = [str(out / n) for n in sorted(names)]
         if published is None:
             r = gh("release", "create", tag, "--verify-tag", "--title", tag, "--notes-file", str(notes_file), *files)
@@ -359,7 +377,7 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
             r = gh("release", "upload", tag, "--clobber", *files)
         if r.returncode != 0:
             raise EchoError(f"{tag} is on origin, the GitHub Release failed: {(r.stderr or r.stdout).strip()}\n"
-                            f"  `echo release {version}` again publishes it")
+                            f"  `versions publish {version} {commit}` or `echo release {version}` again publishes it")
     print(f"release: echo {version} is published: {r.stdout.strip()}")
     return 0
 

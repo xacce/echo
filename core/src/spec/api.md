@@ -71,7 +71,11 @@ since the last release tag `ref` holds (every note when there is none); git only
 since=None) -> [unit]`: builds `rev` and the last release, refuses (`EchoError`) a changed unit with no note, a contract
 change without a bigger `api`, and no change; else the changed units. With `since` (a branch) it compares `rev` to its
 merge base with `since` instead, and no change is fine: a PR's check. The echo repo's local unit feeds them to
-`versions:notes`, `versions:new-version` and `pr:before`.
+`versions:notes`, `versions:new-version` and `pr:before`, and contributes `versions:published`: for the exact version
+and commit versions tagged it runs the tree's own core `release VERSION` (with `ECHO_RELEASE_CONSENT=<version>
+<commit>`, read and dropped by `release` so it reaches no child) with `GH_TOKEN` of pr's `gh_user`
+(`echo_ext.pr.gh.env`). A plain `echo release` still passes `api.owner_confirm`; `ECHO_OWNER` stays dropped from every
+child.
 
 ## Import (core:import, points.md)
 

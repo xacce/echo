@@ -5,12 +5,17 @@
 - tests:adapters `echo`: the units' tests, run by the tree's own core (`core/src/client.py --from FOLDER test`
   --list | --run), so a slot tests its own code.
 - versions:notes: the changes/ notes since the last release; versions:new-version: the commit is releasable
-  (`api.release_check`). Publishing a tagged version is the owner's `echo release` (core/src/release.py)."""
+  (`api.release_check`).
+- versions:published: the version `versions make` tagged is published by the tree's own core (`core/src/client.py
+  --from FOLDER release VERSION`), with consent for exactly that version and commit, through pr's gh account. A plain
+  `echo release` by hand still passes the owner's gate (core/src/release.py)."""
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 USAGE = "usage: local adapter list FOLDER | run FOLDER IDS REPORT"
+CONSENT_ENV = "ECHO_RELEASE_CONSENT"  # core/src/release.py reads it for one publication and drops it
 
 
 def adapter(api, argv: list[str]) -> int:
@@ -41,3 +46,35 @@ def new_version(api, payload: dict) -> None:
         api.release_check(payload["base"])
     except api.EchoError as e:
         raise api.Refuse(str(e))
+
+
+def _clean(text: str, *secrets: str) -> str:
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    return text
+
+
+def publish(api, payload: dict) -> None:
+    """Publish exactly the tagged version and commit `versions make` made, with the tree's own core and pr's gh
+    account. Published already is success; a failure raises with its cause and without the token."""
+    from echo_ext.pr import gh
+    version, commit = payload["version"], payload["commit"]
+    root = Path(api.project.root).resolve()
+    try:
+        account = gh.env(api)
+    except api.EchoError as e:
+        raise api.EchoError(_clean(str(e), os.environ.get("GH_TOKEN", ""))) from None
+    env = api.env()
+    token = account.get("GH_TOKEN", "")
+    if token:
+        env["GH_TOKEN"] = token
+    env[CONSENT_ENV] = f"{version} {commit}"
+    r = subprocess.run([sys.executable, str(root / "core" / "src" / "client.py"), "--from", str(root), "release",
+                        version], cwd=root, env=env, capture_output=True, text=True, encoding="utf-8")
+    said = _clean("\n".join(x for x in (r.stdout.strip(), r.stderr.strip()) if x), token,
+                  os.environ.get("GH_TOKEN", ""))
+    if r.returncode not in (0, 3):  # 3: already published, nothing to upload
+        raise api.EchoError(f"release {version} failed: {said or f'exit code {r.returncode}'}")
+    if said:
+        print(said)

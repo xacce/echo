@@ -805,7 +805,7 @@ class Runner:
         retry = bool(resume and prior and not changed and
                      prior.get("model_tag") == requested.get("model_tag") and
                      set(requested["agent_tags"]).issubset(prior["agent_tags"]))
-        account_changed = previous.get("session_account_changed", False)
+        account_changed = previous.get("session_account_changed") and previous.get("account_recheck")
         going_on = bool(retry and last["session"] and not account_changed)
         if changed:
             self.event("selection-changed", tid, previous=previous["task_filters"], current=requested)
@@ -895,6 +895,10 @@ class Runner:
         cwd = chosen.get("cwd") or (last and last["cwd"]) or str(self.root)
         session = last["session"] if last else None
         request = {"task_filters": selection(task["fields"]), "filters": filters, "message": message}
+        if last and self.runs.request(last).get("session_account_changed"):
+            # Admission checks ownership again before exposing a native session to the CLI.
+            # An account that returned while queued can still resume. Bound this to one retry.
+            request["account_recheck"] = True
         if "env" not in chosen:
             # Environment values must be reconstructed by prepare after a restart.
             request["prepared"] = {k: v for k, v in chosen.items() if k != "input"}
@@ -1260,7 +1264,8 @@ class Runner:
         wait = self.runs.wait_info(run)
         request = self.runs.request(run)
         if request.get("session_account_changed"):
-            self.event("session-account-changed", tid, run["id"])
+            event = "session-account-changed" if request.get("account_recheck") else "session-account-recheck"
+            self.event(event, tid, run["id"])
             self.pending.append((tid, wait.message))
             return
         if prepared is None and "prepared" in request and run["log"]:

@@ -251,12 +251,19 @@ class Calls(TestCase):
         unavailable = client.call(resume, api=api)
         self.assertEqual(unavailable["outcome"], "no_candidate")
         self.assertNotEqual(unavailable.get("reason"), "session_account_changed")
+        self.p.write("one.json", '{"limits":{"account":"original","remaining":1}}')
+        restored = client.call(resume, api=api)
+        self.assertEqual((restored["outcome"], restored["session"]), ("done", first["session"]))
 
         self.p.write("one.json", '{"limits":{"account":"replacement","remaining":1}}')
         api = self.configure({"one": primary, "spare": self.instance("spare", 1)})
         refused = client.call(resume, api=api)
         self.assertEqual((refused["outcome"], refused.get("reason"), refused["hops"]),
                          ("no_candidate", "session_account_changed", []))
+        self.p.write("one.json", '{"limits":{"account":"original","remaining":1}}')
+        restored = client.call(resume, api=api)
+        self.assertEqual((restored["outcome"], restored["session"], restored["instance"]),
+                         ("done", first["session"], "one"))
 
     def test_priority_belongs_to_the_tag(self):
         """opus first for high, astra first for review; each takes the other's place while it is limited."""

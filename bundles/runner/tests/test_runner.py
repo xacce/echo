@@ -808,6 +808,8 @@ class ClaimRecoveryPrepareTests(RunnerTestCase):
         r = self.runner()
         sid = "a" * 32
         cwd = str(self.p.root / "checkout")
+        Path(cwd).mkdir()
+        branch = self.p.git("branch", "--show-current")
         filters = {"agent_tags": [], "model_tag": "medium"}
         message = "Fix the failed checkout test"
         for tid, reason in enumerate(("session_account_changed", None), 1):
@@ -822,6 +824,15 @@ class ClaimRecoveryPrepareTests(RunnerTestCase):
             if reason:
                 result["reason"] = reason
             r.complete(r.runs.run(rid), result)
+            if reason:
+                # The login is still different at the retry. Recover after the second refusal.
+                with mock.patch.object(r, "step", return_value=(0, "")), mock.patch.object(loop.client, "start") as start:
+                    start.return_value.pid = 123
+                    r.take()
+                check, = r.active.values()
+                self.assertEqual((check.job["session"], check.job["message"]), (sid, message))
+                check.output.write_text(json.dumps(dict(result, instance=None)), encoding="utf-8")
+                r.finished(check, 1)
 
         restarted = self.runner(threads=2)
         restarted.recover()
@@ -831,6 +842,8 @@ class ClaimRecoveryPrepareTests(RunnerTestCase):
             restarted.take()
         jobs = {call.args[1]["task"]: call.args[1] for call in start.call_args_list}
         fresh = jobs[1]
+        self.assertEqual(self.p.git("-C", fresh["cwd"], "branch", "--show-current"), branch)
+        self.assertEqual(restarted.pending, [])
         self.assertEqual((fresh["session"], fresh["cwd"], fresh["message"]), (None, cwd, ""))
         prompt = Path(fresh["prompt_file"]).read_text(encoding="utf-8")
         self.assertIn("Finish the checkout", prompt)
@@ -839,6 +852,32 @@ class ClaimRecoveryPrepareTests(RunnerTestCase):
         self.assertEqual(prompt.count(message), 1)
         self.assertIn("session-account-changed", self.events_now(1))
         self.assertEqual((jobs[2]["session"], jobs[2]["message"]), (sid, message))
+
+    def test_returning_login_retries_the_original_session_after_a_wait_or_switch(self):
+        for tid, switched in enumerate((False, True), 1):
+            r = self.runner(wait_seconds=60)
+            self.add("Finish checkout")
+            self.tasks("release", str(tid))
+            r.store.move(tid, "work")
+            filters = {"agent_tags": [], "model_tag": "medium"}
+            request = {"task_filters": filters, "filters": filters, "message": "Check the latest notes"}
+            sid = str(tid) * 32
+            rid = r.runs.add_run(tid, session=sid, request=json.dumps(request))
+            result = {"outcome": "no_candidate", "code": 1}
+            if switched:
+                result["reason"] = "session_account_changed"
+            r.complete(r.runs.run(rid), result)
+            with mock.patch.object(r, "step", return_value=(0, "")), mock.patch.object(loop.client, "start") as start:
+                start.return_value.pid = 123
+                if not switched:
+                    r.take()
+                    start.assert_not_called()
+                with mock.patch.object(loop.time, "time", return_value=time.time() + 61):
+                    r.take()
+                start.assert_called_once()
+            job = start.call_args.args[1]
+            self.assertEqual((job["session"], job["message"]), (sid, request["message"]))
+            self.assertNotIn("session-account-changed", self.events_now(tid))
 
     def test_resume_keeps_tags_added_by_the_initial_prepare(self):
         r = self.runner()

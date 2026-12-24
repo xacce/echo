@@ -68,10 +68,10 @@ class ScriptCase(TestCase):
         doc["configure"] = {"script-gates": settings}
         self.p.write("_echo/local/unit.json", json.dumps(doc))
 
-    def gates(self, *argv, code):
+    def gates(self, *argv, code, env=None):
         self.runs += 1
         out = self.p.tmp / f"out{self.runs}"
-        r = self.p.run("gates", "run", "--out", str(out), *argv)
+        r = self.p.run("gates", "run", "--out", str(out), *argv, env=env)
         self.assertEqual(code, r.returncode, r.stdout + r.stderr)
         return json.loads((out / "report.json").read_text(encoding="utf-8"))
 
@@ -147,6 +147,37 @@ class RunTest(ScriptCase):
         self.assertEqual([("no-bad", "src/a.txt", 1)], self.found(doc))
         self.assertEqual(["no-bad"], doc["validators"])
         self.assertEqual({"word": 1}, self.given()["settings"])
+
+    def test_the_root_and_a_leading_dot_slash_are_spelled_in_paths_and_excludes(self):
+        spelled = {"dot": ".", "slash": "./", "folder": "./src", "twice": "././src/"}
+        files = {"src/main.py": "BAD\n", "doc/a.txt": "BAD\n"}
+        for name in spelled:
+            files |= validator(f"in-{name}") | validator(f"out-{name}")
+        files |= validator("passport-out", exclude=["./src"])
+        self.start(files)
+        self.configure(validators={**{f"in-{n}": {"paths": [p]} for n, p in spelled.items()},
+                                   **{f"out-{n}": {"exclude": [p]} for n, p in spelled.items()}})
+        doc = self.gates("src", "doc", code=10)
+        both = ["src/main.py", "doc/a.txt"]
+        expected = {"in-dot": both, "in-slash": both, "in-folder": both[:1], "in-twice": both[:1],
+                    "out-folder": both[1:], "out-twice": both[1:], "passport-out": both[1:]}
+        self.assertCountEqual([(n, path, 1) for n, paths in expected.items() for path in paths], self.found(doc))
+
+    def test_an_empty_selection_asks_for_names_and_reads_no_passport(self):
+        self.start({**validator("good", "raise SystemExit(5)"), f"{DIR}/bad.json": "{", f"{DIR}/bad.py": "",
+                    f"{DIR}/alone.py": ""})
+        self.configure(validators={"good": {"paths": []}, "nobody": {}})
+        for name in ("good", "bad", "alone"):
+            doc = self.gates("--changed-from", "HEAD", "--only", name, code=0)
+            self.assertEqual([], doc["unchecked"])
+        doc = self.gates("--changed-from", "HEAD", "--only", "typo", code=11)
+        self.assertEqual(["typo"], [u["validator"] for u in doc["unchecked"]])
+
+    def test_the_owners_permission_does_not_reach_a_script(self):
+        script = 'import os, pathlib\npathlib.Path("owner.log").write_text(repr(os.environ.get("ECHO_OWNER")))\n'
+        self.start({**validator("env", script), "a.txt": "ok\n"})
+        self.gates("a.txt", code=0, env={"ECHO_OWNER": "1"})
+        self.assertEqual("None", (self.p.root / "owner.log").read_text())
 
     def test_settings_of_a_validator_no_unit_has_are_incomplete(self):
         self.start({**validator("no-bad"), "a.txt": "ok\n"})

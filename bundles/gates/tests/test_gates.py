@@ -345,11 +345,15 @@ class IncompleteTest(GatesCase):
                 self.assertEqual(["src/b.txt"], [v["path"] for v in doc["violations"]])
 
     def test_exit_zero_during_handler_import_still_produces_an_incomplete_report(self):
-        self.start(kinds=(WORDS_KIND, OTHER_KIND), files={
-            "a.txt": "ok", "_echo/local/src/other.py": "import sys\nsys.exit(0)\n" + OTHER})
+        self.start(kinds=(WORDS_KIND, {**OTHER_KIND, "after": ["local:words"]}), files={
+            "a.txt": "BAD", "_echo/local/src/other.py": "import sys\nsys.exit(0)\n" + OTHER})
         doc = self.gates("a.txt", code=11)
         self.assertIn("SystemExit", doc["unchecked"][0]["why"])
-        self.assertIn("SystemExit", (self.out / "report.md").read_text(encoding="utf-8"))
+        self.assertEqual(["local:other"], [u["by"] for u in doc["unchecked"]])
+        self.assertEqual(["no-bad"], [v["validator"] for v in doc["violations"]])
+        text = (self.out / "report.md").read_text(encoding="utf-8")
+        self.assertIn("SystemExit", text)
+        self.assertIn("(no-bad): holds BAD", text)
 
     def test_what_cannot_be_checked_wins_over_the_violations_and_both_are_listed(self):
         self.start(files={"bad.txt": "BAD\n", ".gitignore": "ignored.txt\n"})

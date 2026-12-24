@@ -193,17 +193,22 @@ class StudioServerTests(TestCase):
         self.assertEqual(server.serve(self.api), 1)
 
 
-# Fixture units of a slow project: a read writes a line per process into `began` and answers once `go` is there; a
-# runner whose start detaches a process of its own and, while `hang` is there, does not return.
-SLOW = {"tasks": ("list statuses log", '''import json, os, time
+# Fixture units of a slow project: a read writes a line per process into `began` and answers once `go` is there (fails
+# when `fail` is), with a child of its own that holds its output while `nest` is there; a runner whose start detaches a process of its own and, while `hang` is there, does not return.
+SLOW = {"tasks": ("list statuses log", '''import json, os, subprocess, sys, time
 from pathlib import Path
 
 
 def list(api, argv):
+    if Path("nest").exists():
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+        Path("child").write_text(str(child.pid))
     with open("began", "a") as f:
         f.write(f"{os.getpid()}\\n")
     while not Path("go").exists():
         time.sleep(0.05)
+    if Path("fail").exists():
+        raise api.EchoError("the tasks are broken")
     print(json.dumps([{"pid": os.getpid()}]))
 
 
@@ -321,6 +326,23 @@ class SlowProjectTests(TestCase):
         self.ask(answers).join(60)  # answered: the next one asks the project again
         self.assertEqual(self.began(), 2)
 
+    def test_a_failed_read_answers_every_asker_of_it(self):
+        self.watch_askers()
+        (self.root / "fail").touch()
+        answers = []
+        threads = [self.ask(answers) for _ in range(3)]
+        self.joined(3)
+        until(self.began, "the read began")
+        (self.root / "go").touch()
+        for t in threads:
+            t.join(60)
+        self.assertEqual((len(answers), self.began()), (3, 1), answers)
+        for a in answers:
+            self.assertIn("the tasks are broken", a["error"])
+        (self.root / "fail").unlink()
+        self.ask(answers).join(60)  # the failure is not kept: the next read is a new one
+        self.assertEqual((self.began(), len(answers[3])), (2, 1), answers)
+
     def test_a_read_asked_after_a_change_never_joins_one_begun_before(self):
         answers, threads = [], []
         for n, action in enumerate(("start", "stop", "forget"), 1):
@@ -365,11 +387,21 @@ class SlowProjectTests(TestCase):
         return mock.patch.object(calls.Tree, "wait", wait)
 
     def test_a_timeout_leaves_no_process_of_the_read(self):
-        with self.timed_out(lambda: pid_in(self.root / "began")):
+        (self.root / "nest").touch()
+        over = []
+
+        def time_is_up():
+            pid_in(self.root / "began")
+            over.append(time.monotonic())
+        with self.timed_out(time_is_up):
             got = server.feed(self.r, "tasks", "list")
+        took = time.monotonic() - over[0]
+        command, child = pid_in(self.root / "began"), pid_in(self.root / "child")
+        self.kill_later(child)  # only when the test fails
         self.assertIn("timed out after 20 seconds", got["error"])
-        pid = pid_in(self.root / "began")  # the unit's command, a process under the client
-        until(lambda: not alive(pid), "the read's process ended", 10)
+        self.assertLess(took, 10)  # the child would hold the output for 300 s
+        until(lambda: not alive(command), "the read's command ended", 10)
+        until(lambda: not alive(child), "the command's own child ended", 10)
 
     def test_a_started_runner_outlives_the_call_and_a_timeout_of_it(self):
         file, starter = self.root / "runner", self.root / "starter"
@@ -413,6 +445,29 @@ class CallTests(unittest.TestCase):
     def test_a_program_that_is_not_there_is_an_os_error(self):
         with self.assertRaises(OSError):
             calls.run([str(STATIC / "no-such-program")], 5)
+
+    def test_a_feed_is_shared_only_by_the_same_project_unit_command_and_arguments(self):
+        go, lock, ran, answers = threading.Event(), threading.Lock(), [], []
+
+        def project_call(r, *args, timeout):
+            with lock:
+                ran.append((r["root"], *args[2:]))
+            go.wait(30)
+            return subprocess.CompletedProcess(args, 0, json.dumps([r["root"], *args[2:]]), "")
+
+        distinct = [("/p", "tasks", "list"), ("/p", "tasks", "statuses"), ("/p", "tasks", "log", "1"),
+                    ("/p", "tasks", "log", "2"), ("/p", "tests", "list"), ("/q", "tasks", "list")]
+        with mock.patch.object(server, "project_call", project_call):
+            threads = [threading.Thread(target=lambda a=a: answers.append((a, server.feed({"root": a[0]}, *a[1:]))))
+                       for a in distinct]
+            for t in threads:
+                t.start()
+            until(lambda: len(ran) == len(distinct), "every distinct read has its own run", 10)
+            go.set()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(sorted(ran), sorted(distinct))
+        self.assertEqual([list(a) for a, _ in answers], [got for _, got in answers])  # each its own answer
 
     def test_a_read_that_raises_reaches_every_asker_and_is_over(self):
         reads, asking, go = calls.Reads(), threading.Event(), threading.Event()

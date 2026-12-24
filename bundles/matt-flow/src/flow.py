@@ -197,9 +197,9 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   (the field `making` keeps the version, its whole output the section `release`); the finish again pushes what origin
   lacks and runs `versions publish` for that version (its handlers may run twice), never a second version; origin
   moved on without it: blocked with the commands that drop it. Then staging is merged back into dev (dev moved:
-  merged and pushed again, 3 rounds; a failure is only written down, the next release merges it first). The slot and the branch are released. Blocked,
-  or done again: `matt-flow finish-release TASK` runs the finish again with no agent; with the tested commit, only the
-  staging step.
+  merged and pushed again, 3 rounds; a failure is only written down, the next release merges it first). The slot and the branch are
+  released. Blocked, or done again: `matt-flow finish-release TASK` runs the finish again with no agent; with the
+  tested commit, only the staging step.
 - sync (`tasks chain ID sync`, by hand: in the normal flow a chain meets dev at merge-dev): the chain is
   suspended; prepare waits until no step of it runs (session or finish; the runner's status unreadable: it waits
   too), tag high by default
@@ -3853,7 +3853,8 @@ def into_staging(task: dict, where: Path, dev: str, staging: str, commit: str) -
         return publish_again(task, where, dev, staging, commit, *made)
     if has_origin(where):
         git("pull", "-q", "--ff-only", "origin", staging, cwd=where)
-    before = git("rev-parse", "HEAD", cwd=where)
+    earlier = task["fields"].get("making") or {}  # an attempt that made no version left its merge in staging
+    before = earlier["before"] if earlier.get("tested") == commit else git("rev-parse", "HEAD", cwd=where)
     if not contains(where, commit):
         r = subprocess.run(["git", "merge", "--no-edit", "-m", f"Merge {dev} into {staging}", commit], cwd=where,
                            capture_output=True, text=True, encoding="utf-8")
@@ -3875,7 +3876,7 @@ def into_staging(task: dict, where: Path, dev: str, staging: str, commit: str) -
             at = git("rev-parse", "HEAD", cwd=where)
             set_field(task, "making", {**task["fields"]["making"], "tag": tag, "at": at})
             raise unpublished(task, where, staging, tag, at, r)
-        forget_making(task)
+        set_field(task, "making", {"tested": commit, "before": before})  # no version: nothing to take up
         raise FlowError(f"{dev} is merged into {staging} in {where} (before: {before[:12]}), but `versions make` "
                         f"failed:\n{out}")
     if r.returncode == NOTHING:
@@ -3919,8 +3920,8 @@ def made_version(task: dict, where: Path, dev: str, staging: str, commit: str) -
         tag, at = making["tag"], making["at"]
         now = git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}", cwd=where, check=False)
         return (tag, at) if now == at else None
-    base, head = making["base"], git("rev-parse", "HEAD", cwd=where)
-    tag = version_tag(where, head)
+    base, head = making.get("base"), git("rev-parse", "HEAD", cwd=where)
+    tag = version_tag(where, head) if base else None
     if not tag or not is_ancestor(base, head, where):
         return None
     added = git("rev-list", f"{base}..{head}", cwd=where)

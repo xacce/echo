@@ -4874,6 +4874,19 @@ class ReleaseGitTests(TestCase):
         self.assertTrue(self.contains(self.main, "dev", made))
         self.assertIn(("field", "5", "version", '"v1.1.0"'), self.calls)
 
+    def test_a_version_made_after_a_failed_attempt_is_dropped_to_staging_before_the_first(self):
+        self.commit(self.slot, "more.txt", "x\n")
+        self.commit(self.main, "hotfix.txt", "x\n")  # staging has its own commit: dev comes in with a merge
+        before = self.rev(self.main, "main")
+        self.make_code = 1
+        with self.assertRaises(self.flow.FlowError):
+            self.stage()  # no version made, the merge stays in staging
+        self.assertNotEqual(self.rev(self.main, "main"), before)
+        self.failing_publish()
+        with self.assertRaises(self.flow.FlowError):
+            self.stage()
+        self.assertEqual(self.task["fields"]["making"]["before"], before)
+
     def test_a_finish_stopped_inside_version_make_takes_its_version_up(self):
         self.failing_publish()
         with self.assertRaises(self.flow.FlowError):

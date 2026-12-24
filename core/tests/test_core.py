@@ -558,6 +558,38 @@ class ClientTests(TestCase):
         self.assertEqual(e.exception.code, 3)
         self.assertIn("dubious ownership", err.getvalue())
 
+    def test_explicit_repository_errors_do_not_fall_back(self):
+        p = self.where_project()
+        sub = p.root / "sub"
+        sub.mkdir()
+        r = p.run("local", "where", cwd=sub, env={"GIT_DIR": ".git"})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("not a git repository: '.git'", r.stderr)
+        broken = p.root / "broken"
+        broken.mkdir()
+        (broken / ".git").write_text("gitdir: /nonexistent/echo-git-dir\n", encoding="utf-8")
+        r = p.run("local", "where", cwd=broken)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("not a git repository:", r.stderr)
+
+    def test_inside_a_git_dir_or_bare_repository_takes_the_clients_own_project(self):
+        p = self.where_project()
+        bare = p.tmp / "bare.git"
+        p.git("init", "--bare", "-q", str(bare))
+        for cwd in (p.root / ".git", bare):
+            with self.subTest(cwd=cwd.name):
+                r = self.where(p, cwd)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(Path(r.stdout.strip()).resolve(), p.root.resolve())
+
+    def test_an_explicit_git_override_without_a_worktree_does_not_fall_back(self):
+        p = self.where_project()
+        bare = p.tmp / "bare.git"
+        p.git("init", "--bare", "-q", str(bare))
+        r = p.run("local", "where", cwd=self.somewhere(), env={"GIT_DIR": str(bare)})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("not in a git worktree", r.stderr)
+
     def test_a_cyrillic_project_root_is_read_from_git_as_utf8(self):
         p = self.where_project()
         cyr = p.tmp / "тест"

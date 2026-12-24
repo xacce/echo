@@ -63,7 +63,7 @@ only by the builder (`--from`, `test`), same verify-and-rename, never into `ECHO
 
 `_echo/client/echo.py`: no echo code; the same file for every version (its own format number `CLIENT = 1`).
 
-1. Project root = the git toplevel of the current directory; outside any repository (autostart) the project its own file lies in, `<root>/_echo/client/echo.py`; a client in no worktree either exits 3, and a missing git says `git not found` (exit 3). Git output is read as UTF-8; a repository error (e.g. dubious ownership) fails closed instead of falling back. Console-free `studio serve` opens Studio's machine log before this step, so bootstrap failures are logged too. `ECHO_HOME` = env or `~/.echo`.
+1. Project root = the git toplevel of the current directory; outside any worktree (autostart, a git dir or bare repository, when no explicit `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR` override is set) the project its own file lies in, `<root>/_echo/client/echo.py`, if it is a worktree of its own; a client in no worktree either exits 3, and a missing git says `git not found` (exit 3). Git output is read as UTF-8; explicit repository errors (e.g. dubious ownership, a bad `GIT_DIR` or `.git`) fail closed instead of falling back. Console-free `studio serve` opens Studio's machine log before this step, so bootstrap failures are logged too. `ECHO_HOME` = env or `~/.echo`.
 2. The set: `ECHO_BUILD` (a path to a set JSON: a chain keeps its set) if given, else `echo.pin`.
 3. Every artifact of the set must be in the store (or, for a `tree:` set, in the clone's dev builds); a missing one:
    exit 3 with one line: `echo: <unit> <hash12> is not installed: run echo-install attach`.

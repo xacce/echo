@@ -835,26 +835,98 @@ class SweepTests(TestCase):
         self.assertIsNone(self.state()["current"])
         self.assertIn("2 sweeps in 24 hours (sweep_per_day)", self.text())
 
-    def test_reds_beyond_sweep_tasks_per_day_wait_held_and_no_new_sweep_starts(self):
+    def quota_used(self):
         self.api.settings["sweep_tasks_per_day"] = 1
+        self.clock = self.sweep.stamp(PAST)
+        self.sweep.now = lambda: self.clock
         self.sweep_red(1)
         self.rounds(2)
         self.assertEqual(len(self.made), 1)
+        self.clock += self.sweep.DAY - self.sweep.timedelta(seconds=60)
+
+    def restart(self):
+        self.sweep = self.load()
+        self.sweep.now = lambda: self.clock
+
+    def test_reds_wait_across_sweeps_and_go_together_when_quota_frees_during_the_pause(self):
+        self.quota_used()
+        self.api.settings["sweep_pause"] = 40
         self.sweep_red(2)
-        wait = self.rounds(2)  # read; the second task would be one too many: held
-        self.assertEqual(len(self.made), 1)
-        self.assertGreater(wait, 3500)
-        cur = self.state()["current"]
-        self.assertEqual((cur["held"], cur["task"]), ("1 repair tasks in 24 hours (sweep_tasks_per_day)", None))
-        self.assertIn("its reds wait: 1 repair tasks in 24 hours", self.text())
-        ((card, _last),) = [r["items"] for r in self.sweep.report(self.api)]
-        self.assertIn("its reds wait: 1 repair tasks in 24 hours (sweep_tasks_per_day), next at ", card["state"])
-        state = self.state()
-        state["tasks_at"] = ["2026-01-01T00:00:00+00:00"]  # the day went by
-        self.save(state)
-        self.sweep.round_(self.api)
-        self.assertEqual(len(self.made), 2)
+        self.rounds(2)
         self.assertIsNone(self.state()["current"])
+        self.assertEqual(self.rounds(1), 40)
+        self.restart()
+        self.clock += self.sweep.timedelta(seconds=40)
+        self.head = NEW
+        self.rows = [row("py:t2"), row("py:t3")]
+        self.begin()
+        self.assertEqual(self.state()["current"]["tests"], ["py:t3"])
+        self.rounds(1)
+        self.finish(max(self.reqs), **{"py:t3": "timeout"})
+        self.rounds(2)
+        self.assertEqual(len(self.made), 1)
+        self.assertEqual(self.rounds(1), 20)  # quota frees before the next sweep
+        due = self.clock + self.sweep.timedelta(seconds=20)
+        expected = f"2 red test(s) waiting for repair until {self.sweep.iso(due)}"
+        self.assertIn(expected, self.text())
+        card, last = self.sweep.report(self.api)[0]["items"]
+        self.assertIn(expected, card["state"])
+        self.assertIn("queued", last["state"])
+        self.clock = due
+        self.head = "a" * 40
+        self.restart()
+        self.rounds(1)
+        _, task = self.made
+        self.assertEqual(task["status"], "open")
+        self.assertEqual(task["fields"], {"tests": ["py:t2", "py:t3"], "commit": HEAD, "work_model_tag": "high"})
+        self.assertEqual(self.state()["tasks_at"], [self.sweep.iso(due)])
+        self.assertIsNone(self.sweep.view(self.api)["held"])
+        self.assertEqual(self.state()["last"]["task"], task["id"])
+        self.assertEqual(self.rounds(1), 20)
+        self.assertIsNone(self.state()["current"])
+
+    def test_waiting_reds_survive_stops_after_add_and_release_while_arc_is_busy(self):
+        self.quota_used()
+        self.sweep_red(2)
+        self.rounds(2)
+        self.assertEqual(self.rounds(1), self.sweep.POLL)
+        current = self.state()["current"]
+        self.clock += self.sweep.timedelta(seconds=60)
+        for command in ("tasks add", "tasks release"):
+            self.stop_after = command
+            with self.assertRaises(Stop):
+                self.rounds(1)
+            self.restart()
+        self.stop_after = None
+        self.rounds(1)
+        self.assertEqual(self.state()["current"], current)
+        self.assertEqual(self.rounds(1), self.sweep.POLL)
+        self.assertEqual(len(self.state()["tasks_at"]), 1)
+        self.assertEqual(len([c for c in self.calls if c[0] == "release"]), 2)  # including the first sweep
+        _, task = self.made
+        self.assertEqual((task["status"], task["fields"]["tests"]), ("open", ["py:t2"]))
+        self.assertIsNone(self.sweep.view(self.api)["held"])
+
+    def test_a_legacy_held_sweep_finishes_and_zero_lifts_the_task_limit(self):
+        self.quota_used()
+        self.sweep_red(2)
+        self.rounds(1)
+        state = self.state()
+        state["current"].update(reds=["py:t2"], held="1 repair tasks in 24 hours (sweep_tasks_per_day)")
+        self.save(state)
+        self.restart()
+        self.rounds(1)
+        self.assertIsNone(self.state()["current"])
+        self.assertEqual(self.state()["last"]["reds"], ["py:t2"])
+        self.assertEqual(len(self.made), 1)
+        self.api.settings["sweep_tasks_per_day"] = 0
+        self.restart()
+        self.rounds(1)
+        _, task = self.made
+        self.assertEqual(task["fields"]["tests"], ["py:t2"])
+        self.assertEqual(task["status"], "open")
+        self.assertEqual(len(self.state()["tasks_at"]), 2)
+
 
 # A list-only test adapter: the tests named in the listed folder's t.txt.
 LISTING = """import json

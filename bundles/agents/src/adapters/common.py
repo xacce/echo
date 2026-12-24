@@ -65,7 +65,7 @@ def stop_late(inst, proc, seconds, finished):
     while not finished():
         left = end - time.monotonic()
         if left <= 0 or (cancel and cancel.is_set()):
-            process.stop(proc)
+            process.end(proc)
             return True
         time.sleep(min(.05, left))
     return False
@@ -77,7 +77,7 @@ def probe(inst, env, *args):
         return None
     # A file, not a pipe: a shim's descendant which keeps the output open cannot hold us past the limit.
     with tempfile.TemporaryFile() as output:
-        with subprocess.Popen([exe, *args], env=env, cwd=inst.get("_call", {}).get("cwd"),
+        with subprocess.Popen(process.contained_argv([exe, *args]), env=env, cwd=inst.get("_call", {}).get("cwd"),
                               stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL) as proc:
             if stop_late(inst, proc, CLI_SECONDS, lambda: proc.poll() is not None):
                 raise subprocess.TimeoutExpired(proc.args, CLI_SECONDS)

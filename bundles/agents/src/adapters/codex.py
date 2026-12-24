@@ -84,7 +84,7 @@ def read_limits(inst):
 
 
 def account_limits(exe, inst):
-    with subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    with subprocess.Popen(process.contained_argv([exe, "app-server"]), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, env=env(inst), cwd=inst.get("_call", {}).get("cwd"), encoding="utf-8",
                           start_new_session=os.name != "nt") as proc:
         done = threading.Event()
@@ -115,7 +115,7 @@ def account_limits(exe, inst):
             try:
                 proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                process.stop(proc)
+                process.end(proc)
     return account, data
 
 

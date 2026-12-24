@@ -427,7 +427,7 @@ class Machine:
         if self.poller and registry.version == request["version"]:
             problems = self.poller.for_call(registry, request["facts"], state, when,
                                             request.get("reservation"), request.get("deadline"), request.get("resume"),
-                                            ready=lambda found: self.takes(state, request, registry, found))
+                                            ready=lambda found: self.takes(request, registry, found))
         with self.store.lock():
             when = selection.now()
             state = self.load()
@@ -454,8 +454,9 @@ class Machine:
                 self.save(state)
             return answer
 
-    def takes(self, state, request, registry, problems):
+    def takes(self, request, registry, problems):
         """Whether a candidate can take the call now, so the decision need not wait for the other polls."""
+        state = self.snapshot()  # with what the finished polls have published
         request = dict(request, filters=selection.filters(request["filters"]))
         token = request.get("reservation")
         options = selection.choose(list(self.candidates(state, request, registry, problems)), state, request["info"],

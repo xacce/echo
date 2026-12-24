@@ -611,13 +611,14 @@ class InstallTests(testkit.TestCase):
         self.assertFalse((self.root / "_echo/client").exists())
 
     def test_light_is_refused_for_an_echo_without_it(self):
-        src = self.tmp / "older-core"
-        shutil.copytree(self.core.path / "py" / "echo", src / "src")
-        data = json.loads((self.core.path / "unit.json").read_text(encoding="utf-8"))
+        artifact = self.tmp / "older-core"
+        shutil.copytree(self.core.path, artifact, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        manifest = artifact / "unit.json"
+        data = json.loads(manifest.read_text(encoding="utf-8"))
         del data["settings"]["schema"]["properties"]["git_hooks"]
-        (src / "unit.json").write_text(json.dumps(data), encoding="utf-8")
-        older = units.read(src)
-        older.hash, older.path = build.build(older, {"core": older}, set(), self.tmp / "older-store")
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        older = units.read(artifact)
+        older.hash = build.verify(artifact)
         self.publish("1.0.0", self.notes("a"), core=older)
         with self.assertRaisesRegex(EchoError, "has no light mode"):
             self.yes.init(self.root, {"release": "1.0.0"}, ["notes"], light=True)

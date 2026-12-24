@@ -194,6 +194,8 @@ def check(api, data):
         body = "def a():\n    return None\ndef b():\n    return None\n"
         self.setup_project(size=2, files={FILE: body, "a.txt": "def c():\n    return None\n"})
         first, = self.call("upkeep", "run")["picks"]
+        # One Upkeep slot. A second scan waiting on it can outlive runner --once.
+        self.drain()
         second, = self.call("upkeep", "run")["picks"]
         self.assertEqual([dict(path="a.txt", ranges=[[1, 2]])], first["entries"])
         self.assertEqual([dict(path=FILE, ranges=[[1, 2]])], second["entries"])

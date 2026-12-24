@@ -25,6 +25,7 @@ server = module("studio.server")
 beacon = module("studio.beacon")
 cli = module("studio.cli")
 sharing = module("studio.sharing")
+autostart = module("studio.autostart")
 STATIC = server.STATIC
 
 # A fixture unit named like the one Studio reads tasks from: its commands print what they were given.
@@ -222,6 +223,90 @@ class StartTests(TestCase):
     def test_a_studio_from_before_units_is_replaced(self):
         self.assertEqual(beacon.contract({"version": 15, "pid": 1}), 0)
         self.assertEqual(beacon.contract({"contract": 1}), 1)
+
+
+@tags("cpu-low")
+class ServeLogTests(TestCase):
+    """Studio's serve command without a console (pythonw autostart): what it prints or fails with goes to its log."""
+
+    def test_failed_serve_without_console_is_in_the_studio_log(self):
+        p = self.project(units=["studio"])
+        port = free_port()
+        machine(p, port=port, autostart=False)
+        api = p.api("studio")
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", port))
+        holder.listen(1)
+        with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
+            code = cli.serve(api, [])
+        self.assertEqual(code, 1)
+        log = api.store("log").path / "studio.log"
+        self.assertTrue(log.is_file())
+        self.assertIn(f"port {port} is taken", log.read_text(encoding="utf-8"))
+
+
+def no_std_handles():
+    """What Windows gives a process started by the Run key: no standard handles, so pythonw sets no streams."""
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESTDHANDLES
+    si.hStdInput = si.hStdOutput = si.hStdError = None
+    return si
+
+
+def studio_log(api) -> str:
+    log = api.store("log").path / "studio.log"
+    return log.read_text(encoding="utf-8") if log.is_file() else f"(no {log})"
+
+
+def stop_process(proc: subprocess.Popen, api) -> None:
+    if proc.poll() is None:
+        beacon.call(api, "/api/exit", {})
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=15)
+
+
+@tags("cpu-low")
+@unittest.skipUnless(os.name == "nt", "Windows autostart runs Studio under pythonw")
+class AutostartWindowsTests(TestCase):
+    """The registered Run command: pythonw runs Studio from C:\\Windows\\System32 with no console streams."""
+
+    def setUp(self):
+        self.p = self.project(units=["studio"])
+        self.port = free_port()
+        machine(self.p, port=self.port, autostart=True)
+        self.api = self.p.api("studio")
+        self.cwd = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+
+    def command(self) -> list[str]:
+        return beacon.serve_argv(self.api, autostart.background_python(self.api.python()))
+
+    def test_pythonw_from_system32_serves_the_page_and_the_api(self):
+        argv = self.command()
+        self.assertEqual(Path(argv[0]).name.lower(), "pythonw.exe")
+        proc = subprocess.Popen(argv, cwd=self.cwd, env=self.p.env(), startupinfo=no_std_handles(), close_fds=True)
+        self.addCleanup(stop_process, proc, self.api)
+        self.assertTrue(beacon.wait(self.api, 30, up=True, min_contract=self.api.unit.contract), studio_log(self.api))
+        status, page = request(self.port, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"echo studio", page)
+        self.assertEqual(request(self.port, "GET", "/api/health")[1]["contract"], self.api.unit.contract)
+        self.assertEqual(request(self.port, "GET", "/api/runners"), (200, []))
+        self.assertEqual(beacon.call(self.api, "/api/exit", {}), {"ok": True})
+        self.assertEqual(proc.wait(timeout=15), 0)
+
+    def test_a_failed_autostart_is_in_the_studio_log(self):
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", self.port))
+        holder.listen(1)
+        r = subprocess.run(self.command(), cwd=self.cwd, env=self.p.env(), timeout=60,
+                           startupinfo=no_std_handles(), close_fds=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"port {self.port} is taken", studio_log(self.api))
 
 
 class OffTests(TestCase):

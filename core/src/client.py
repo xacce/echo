@@ -18,16 +18,30 @@ def fail(message: str) -> None:
     sys.exit(EXIT_MISSING)
 
 
+def git_flags() -> dict:
+    """Windows: git under pythonw (autostart) gets no console window of its own."""
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
 def toplevel() -> Path:
-    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    if r.returncode != 0:
-        fail("not in a git worktree")
-    return Path(r.stdout.strip())
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, **git_flags())
+    if r.returncode == 0:
+        return Path(r.stdout.strip())
+    # Started outside any worktree: the installed client (<root>/_echo/client/echo.py) belongs to the project it
+    # lies in, if that project is a worktree of its own.
+    here = Path(__file__).resolve()
+    if here.name == "echo.py" and here.parent.name == "client" and here.parent.parent.name == "_echo":
+        root = here.parent.parent.parent
+        r = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                           **git_flags())
+        if r.returncode == 0 and Path(r.stdout.strip()).resolve() == root:
+            return root
+    fail("not in a git worktree")
 
 
 def common_dir(root: Path) -> Path:
     r = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, **git_flags())
     return Path(r.stdout.strip())
 
 

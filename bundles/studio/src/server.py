@@ -508,12 +508,26 @@ class Server(ThreadingHTTPServer):
         super().server_bind()
 
 
+def log_without_console(api) -> None:
+    """pythonw (autostart) runs Studio with no stdout and stderr: what it prints or fails with goes to Studio's log."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    log = api.store("log").path / "studio.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    stream = open(log, "a", encoding="utf-8", errors="replace", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def serve(api, port: int | None = None) -> int:
     """Serves until /api/exit. The port must bind (else another Studio runs: exit 1); on every address when the
     machine shares Studio (its machine token set, sharing.bind_host), else on 127.0.0.1 and answering no token; the
     token cleared meanwhile, it goes on on 127.0.0.1 within a second (and refuses it at once). Port 80, for
     http://echo.localhost without a port, only with the default port and only on 127.0.0.1; taken (also by a Studio
     being replaced): tried again every 10 s."""
+    log_without_console(api)
     port = port or api.settings["port"]
     live = sharing.Live(api)
     shared = sharing.bind_host(port, live()) == sharing.EVERY

@@ -2,6 +2,7 @@
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
@@ -12,6 +13,11 @@ from echo import build, schema, sets, testkit, units
 from echo.errors import Busy, EchoError
 from echo.host import remove_tree
 from echo.testkit import TestCase
+
+
+def tags(*names):
+    """Tags of the tests adapter (`@tags` as tests-python reads it), as a decorator on a class or method."""
+    return lambda item: item
 
 
 def unit_dir(root: Path, data: dict, files: dict | None = None) -> Path:
@@ -457,6 +463,57 @@ class ProjectTests(Tmp):
         p.write("_echo/local/src/x.py", "from echo_ext.greeter import lib\n")
         r = p.run("check")
         self.assertIn("not a unit this one requires", r.stderr)
+
+
+@tags("cpu-low")
+class ClientTests(TestCase):
+    """The client's project: the current git worktree inside one, else the project its own file lies in."""
+
+    WHERE = "def where(api, argv):\n    print(api.project.root)\n"
+
+    def where(self, p, cwd: Path):
+        return p.run("local", "where", cwd=cwd)
+
+    def somewhere(self) -> Path:
+        return self.temp_root()  # not inside any git worktree
+
+    def test_outside_a_worktree_the_client_takes_the_project_its_file_lies_in(self):
+        p = self.project(units=[], local={"commands": {"where": "where:where"}})
+        p.write("_echo/local/src/where.py", self.WHERE)
+        p.git("add", "-A")
+        p.git("commit", "-qm", "where")
+        r = self.where(p, self.somewhere())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(r.stdout.strip()).resolve(), p.root.resolve())
+
+    def test_inside_a_worktree_the_worktree_is_the_project(self):
+        p = self.project(units=[], local={"commands": {"where": "where:where"}})
+        p.write("_echo/local/src/where.py", self.WHERE)
+        p.git("add", "-A")
+        p.git("commit", "-qm", "where")
+        other = p.tmp / "other-tree"
+        p.git("worktree", "add", "-q", "--detach", str(other))
+        r = self.where(p, other)  # the first worktree's client, run inside the second one
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(r.stdout.strip()).resolve(), other.resolve())
+        r = subprocess.run([sys.executable, str(other / "_echo/client/echo.py"), "local", "where"],
+                           cwd=self.somewhere(), env=p.env(), capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(r.stdout.strip()).resolve(), other.resolve())
+
+    def test_a_client_in_no_worktree_either_is_not_in_a_git_worktree(self):
+        p = self.project(units=[])
+        somewhere = self.somewhere()
+        loose = somewhere / "echo.py"
+        shutil.copyfile(p.root / "_echo/client/echo.py", loose)
+        fake = somewhere / "fake"
+        (fake / "_echo/client").mkdir(parents=True)
+        shutil.copyfile(p.root / "_echo/client/echo.py", fake / "_echo/client/echo.py")
+        for script in (loose, fake / "_echo/client/echo.py"):
+            r = subprocess.run([sys.executable, str(script), "context"], cwd=somewhere, env=p.env(),
+                               capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn("echo: not in a git worktree", r.stderr)
 
 
 class ProjectTemplateTests(TestCase):

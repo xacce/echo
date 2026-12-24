@@ -21,10 +21,13 @@
   "echo:script-gates/test_script_gates.RunTest.test_a_list_far_over_a_pipes_buffer_reaches_the_script_whole",
   "echo:script-gates/test_script_gates.RunTest.test_a_unit_brings_validators_with_no_agents_unit",
   "echo:script-gates/test_script_gates.RunTest.test_a_validator_with_nothing_to_check_is_not_started",
+  "echo:script-gates/test_script_gates.RunTest.test_an_empty_selection_asks_for_names_and_reads_no_passport",
   "echo:script-gates/test_script_gates.RunTest.test_names_with_spaces_and_cyrillic_reach_the_script_and_come_back",
   "echo:script-gates/test_script_gates.RunTest.test_only_runs_the_named_validator",
   "echo:script-gates/test_script_gates.RunTest.test_settings_of_a_validator_no_unit_has_are_incomplete",
+  "echo:script-gates/test_script_gates.RunTest.test_the_owners_permission_does_not_reach_a_script",
   "echo:script-gates/test_script_gates.RunTest.test_the_projects_settings_cover_exclude_switch_off_and_reach_the_script",
+  "echo:script-gates/test_script_gates.RunTest.test_the_root_and_a_leading_dot_slash_are_spelled_in_paths_and_excludes",
   "echo:script-gates/test_script_gates.RunTest.test_two_files_of_the_project_are_a_validator",
   "echo:script-gates/test_script_gates.RunTest.test_without_extensions_every_kind_of_file_is_given"
  ]

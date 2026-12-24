@@ -38,14 +38,22 @@ def matches(path, pattern, script):
     return any(fnmatch.fnmatchcase(path, p) for p in (globs(pattern) if script else [pattern]))
 
 
-def local_version(root, handler, digest):
+def modules(base, name):
+    """Include package initializers executed on the way to an imported module."""
+    for part in name.split("."):
+        base = base / part
+        if base.with_suffix(".py").is_file():
+            yield base.with_suffix(".py")
+            return
+        yield base / "__init__.py"
+
+
+def local_version(root, contribution, digest):
     """Fingerprint this contribution, its local Python imports and file resources."""
-    doc = json.loads((root / "unit.json").read_text(encoding="utf-8-sig"))
-    contribution = next(c for c in doc["contrib"]["gates:kinds"] if "local:" + c["id"] == handler)
     digest.update(json.dumps(contribution, sort_keys=True).encode())
     source = root / "src"
     module = contribution["run"].partition(":")[0]
-    pending = [source.joinpath(*module.split(".")).with_suffix(".py")]
+    pending = list(modules(source, module))
     visited = set()
     resources = set()
     while pending:
@@ -57,8 +65,14 @@ def local_version(root, handler, digest):
         for node in ast.walk(ast.parse(data)):
             if isinstance(node, ast.ImportFrom) and node.level:
                 base = path.parents[node.level - 1]
-                names = [node.module] if node.module else [alias.name for alias in node.names]
-                pending.extend(base.joinpath(*name.split(".")).with_suffix(".py") for name in names)
+                if not base.is_relative_to(source):
+                    continue
+                if node.module:
+                    pending.extend(modules(base, node.module))
+                    base = base.joinpath(*node.module.split("."))
+                for alias in node.names:
+                    if alias.name != "*":
+                        pending.extend(modules(base, alias.name))
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 resources.add(node.value)
     for path in sorted(root.rglob("*")):
@@ -71,9 +85,11 @@ def local_version(root, handler, digest):
 
 
 class Validator:
-    def __init__(self, api, name, handler, configured):
+    def __init__(self, api, name, handler, local):
         self.name = name
-        owner = handler.partition(":")[0]
+        configured = local.get("configure", {})
+        override = local.get("override", {}).get(handler, {})
+        owner = "local" if "run" in override else handler.partition(":")[0]
         self.script = owner == "script-gates"
         self.prompt = owner == "llm-gates"
         self.profile = {}
@@ -114,7 +130,9 @@ class Validator:
             unit = next(u for u in api.units() if u.name == owner)
             digest.update(json.dumps(configured.get(owner, {}), sort_keys=True).encode())
             if owner == "local":
-                local_version(unit.path, handler, digest)
+                contribution = override if "run" in override else next(
+                    c for c in local["contrib"]["gates:kinds"] if "local:" + c["id"] == handler)
+                local_version(unit.path, contribution, digest)
             else:
                 digest.update(unit.version.encode())
         self.version = digest.hexdigest()
@@ -158,7 +176,7 @@ def discover(api, commit, names, paths):
             for name in answer["validators"]:
                 sources.setdefault(name, []).append(cid)
         local = dev.project.root / "_echo/local/unit.json"
-        config = json.loads(local.read_text(encoding="utf-8-sig")).get("configure", {}) if local.exists() else {}
+        config = json.loads(local.read_text(encoding="utf-8-sig")) if local.exists() else {}
         result = []
         for name in dict.fromkeys(names):
             if name not in sources:

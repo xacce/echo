@@ -25,8 +25,9 @@ class Queue:
             if job["validator"] == validator.name:
                 self.busy.update(job["keys"])
                 self.busy.update(job.get("scanned", []))
-                for entry in job["entries"]:
-                    self.reserved[entry["path"]].extend(entry["ranges"])
+                if not job.get("guarded"):
+                    for entry in job["entries"]:
+                        self.reserved[entry["path"]].extend(entry["ranges"])
         self.files = {}
         self.changed = []
         self.backlog = []
@@ -38,16 +39,15 @@ class Queue:
         if isinstance(excluded, dict) and excluded.get("scope") == [oid, self.validator.version]:
             for a, b in excluded["ranges"]:
                 self.busy.update(content[a - 1:b])
-        # A scan starts at the then-current dev. Hold both the requested location and
-        # the original content, which may have moved elsewhere while the scan waits.
+        # Only legacy unguarded scans can read new content at the old coordinates.
         for a, b in self.reserved.get(path, ()):
             self.busy.update(content[a - 1:b])
         for n, (key, (date, fixes)) in enumerate(zip(content, ages), 1):
             versions = self.seen.get(key, {})
-            if key in self.busy or self.validator.version in versions:
-                continue
             if fixes >= 3:
                 self.review[path].add(n)
+            elif key in self.busy or self.validator.version in versions:
+                continue
             elif versions:
                 self.backlog.append((max(versions.values()), path, n))
             elif date:

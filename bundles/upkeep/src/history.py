@@ -84,20 +84,75 @@ def keys(state, path, oid, lines):
         yield hashlib.sha256(prefix + line).hexdigest()
 
 
-def inherit(state, path, old, target, new, length, edits):
-    # Keep prior revisions too. An exact revert restores even deleted occurrences.
+def positions(lines, unmatched):
+    result = {}
+    for i in unmatched:
+        result.setdefault(lines[i], []).append(i)
+    return result
+
+
+def inherit(state, path, old, target, new, before, after, edits):
+    """Match unchanged runs, moved blocks and unambiguous restorations in that order."""
     snapshots = state.setdefault("origins", {})
     original = old + ":" + path
-    snapshots.setdefault(original, [[length, original, 0]])
+    snapshots.setdefault(original, [[len(before), original, 0]])
     source = new + ":" + target
+    previous = list(origins(state, path, old, len(before)))
+    current = {}
+    removed, added = set(), set()
+    for op, i, j, a, b in edits:
+        if op == "equal":
+            current.update(zip(range(a, b), previous[i:j]))
+        else:
+            removed.update(range(i, j))
+            added.update(range(a, b))
+
+    # The ordered diff represents a move as a deletion plus an insertion.
+    # Anchor on unique text, then follow equal neighbours, including repeated lines.
+    left, right = positions(before, removed), positions(after, added)
+    anchors = [(indices[0], right[line][0]) for line, indices in left.items()
+               if len(indices) == 1 and len(right.get(line, ())) == 1]
+    while anchors:
+        i, n = anchors.pop()
+        if i in removed and n in added and before[i] == after[n]:
+            current[n] = previous[i]
+            removed.remove(i)
+            added.remove(n)
+            anchors.extend(((i - 1, n - 1), (i + 1, n + 1)))
+
+    # Remember vanished occurrences with their neighbours, without storing source text.
+    archive = state.setdefault("removed", {}).setdefault(target, {})
+    for i in removed:
+        key = hashlib.sha256(before[i]).hexdigest()
+        neighbours = [previous[k] for k in (i - 1, i + 1) if 0 <= k < len(previous)]
+        archive.setdefault(key, {})[str(previous[i])] = [previous[i], neighbours]
     if source in snapshots:
         return
-    previous = list(origins(state, path, old, length))
+    used = set(current.values())
+    pending = [indices[0] for indices in positions(after, added).values() if len(indices) == 1]
+    unique = set(pending)
+    while pending:
+        n = pending.pop()
+        if n in current:
+            continue
+        candidates = archive.get(hashlib.sha256(after[n]).hexdigest(), {})
+        nearby = {current.get(n - 1), current.get(n + 1)}
+        matches = [tuple(identity) for identity, neighbours in candidates.values()
+                   if tuple(identity) not in used and any(tuple(p) in nearby for p in neighbours)]
+        if len(matches) == 1:
+            current[n] = matches[0]
+            used.add(matches[0])
+            pending.extend(k for k in (n - 1, n + 1) if k in unique)
+
     runs = []
-    for op, i, j, a, b in edits:
+    for _, i, j, a, b in edits:
         for n in range(a, b):
-            # Aligned replacements retain their location but get a different content key.
-            birth, index = previous[i + n - a] if n - a < j - i else (source, n)
+            identity = current.get(n)
+            if identity is None:
+                aligned = i + n - a
+                identity = previous[aligned] if aligned < j and previous[aligned] not in used else (source, n)
+            used.add(identity)
+            birth, index = identity
             if runs and runs[-1][1] == birth and runs[-1][2] + runs[-1][0] == index:
                 runs[-1][0] += 1
             else:
@@ -164,6 +219,8 @@ def update(root, head, state, read):
         before = {path: ages.pop(path, []) for _, path, *_ in edits}
         for _, path, target, old, new in edits:
             snapshots = state.setdefault("origins", {})
+            if target != path and path in state.get("removed", {}):
+                state["removed"][target] = state["removed"].pop(path)
             if old and (not new or path != target) and old + ":" + path not in snapshots:
                 snapshots[old + ":" + path] = [[len(read(old)), old + ":" + path, 0]]
             if not new:
@@ -185,7 +242,7 @@ def update(root, head, state, read):
             prior = expand(before[path], len(original))
             current = []
             diff = SequenceMatcher(None, original, after, autojunk=False).get_opcodes()
-            inherit(state, path, old, target, new, len(original), diff)
+            inherit(state, path, old, target, new, original, after, diff)
             for op, i, j, a, b in diff:
                 if op == "equal":
                     current.extend(prior[i:j])

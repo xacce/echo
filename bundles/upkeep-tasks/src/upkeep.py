@@ -49,12 +49,27 @@ def start(api, entries, validators, *, key=None, expected_commit=None):
 
 
 def result(api, tid):
+    return _result(api, tid, None)
+
+
+def picker_result(api, tid, key):
+    """Only reconciliation evidence for a clone picker holding its submission key."""
+    if api.unit.name != "upkeep" or not isinstance(key, str) or not re.fullmatch("upkeep-[0-9a-f]{32}", key):
+        raise EchoError("expected an upkeep picker key")
+    return _result(api, tid, key)
+
+
+def _result(api, tid, key):
     with Store(api, readonly=True, scoped=False) as store:
         if not store.exists:
             raise EchoError(f"no upkeep scan #{tid}")
+        if key is not None:
+            record = store.key_record(key)
+            if not record or record[0] != tid:
+                raise EchoError("upkeep submission key does not match the scan")
         scan = store.get(tid)
         caller = os.environ.get(SCOPE_ENV)
-        if caller and scan["fields"].get("upkeep_picker") != int(caller):
+        if key is None and caller and scan["fields"].get("upkeep_picker") != int(caller):
             # Other readers still need ordinary task visibility.
             with Store(api, readonly=True) as scoped:
                 scoped.get(tid)
@@ -91,6 +106,18 @@ def result(api, tid):
             doc = {**doc, "violations": doc["violations"] + additional}
         answer["unchecked"] = (doc["unchecked"] if doc else []) + unchecked
         answer["outcomes"] = checks.outcomes(fields["selection"], doc, proof, answer["unchecked"])
+        if key is not None:
+            summary = {k: answer[k] for k in ("id", "status", "commit", "work", "work_status", "land",
+                                             "land_status") if k in answer}
+            summary["set"] = (doc or {}).get("validator_set")
+            summary["excluded"] = {}
+            if doc and scan["status"] == "done" and not answer["unchecked"]:
+                paths = {entry["path"] for entry in doc["entries"]}
+                summary["excluded"] = {name: sorted(paths - set(covered))
+                                       for name, covered in doc.get("coverage", {}).items()}
+            summary["outcomes"] = [{k: row.get(k) for k in ("path", "ranges", "outcome")}
+                                   for row in answer["outcomes"]]
+            return summary
         return answer
 
 
@@ -194,7 +221,14 @@ def stale(cwd, selection, head):
     if any(path.encode("utf-8") in changed for path in paths):
         return True
     # A caller can use a filesystem alias, for example different casing on Windows.
-    return any(path.encode("utf-8") in changed for path in gates.canonical(cwd, paths).values())
+    if any(path.encode("utf-8") in changed for path in gates.canonical(cwd, paths).values()):
+        return True
+    # Deleted names cannot be resolved through the new checkout. With renames
+    # disabled the diff also holds their exact spelling from the expected tree.
+    if flow.git("config", "--bool", "core.ignorecase", cwd=cwd, check=False) == "true":
+        folded = {p.decode("utf-8", "surrogateescape").casefold() for p in changed}
+        return any(path.casefold() in folded for path in paths)
+    return False
 
 
 def scan(api, tid):
@@ -215,6 +249,7 @@ def scan(api, tid):
                 flow.set_field_file(task, "scan", {"stale": True, "commit": head})
             else:
                 doc = checks.run(api, cwd, fields["selection"])
+                doc["validator_set"] = api.set.hash
                 previous = fields.get("scan")
                 if previous and not previous.get("stale") and previous.get("commit", fields.get("commit")) == head:
                     checks.retain(doc, previous)

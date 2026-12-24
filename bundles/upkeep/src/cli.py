@@ -56,9 +56,11 @@ def recover(api, store, state, dry):
                 if not record:
                     continue
                 job["id"] = record[0]
-            draft = upkeep.result(api, job["id"])["status"] == "draft"
+            draft = upkeep.picker_result(api, job["id"], job["key"])["status"] == "draft"
             if draft and not dry:
-                submit(api, store, state, job)
+                # The originating task may differ. Release exactly the keyed draft.
+                flow.bind(api.of("matt-flow"))
+                flow.tasks("release", str(job["id"]), "--key", job["key"])
         pending.append(job)
     state["pending"] = pending
 
@@ -83,22 +85,11 @@ def in_progress(api, state, answer):
     return not stopped and answer["land_status"] != "done"
 
 
-def exclusions(api, answer, name):
-    """Only explicit negative coverage from a successful scan is evidence of filtering."""
-    if answer["status"] != "done" or answer["unchecked"]:
-        return set()
-    with Store(api, readonly=True, scoped=False) as tasks:
-        doc = tasks.get(answer["id"])["fields"].get("scan", {})
-    coverage = doc.get("coverage", {})
-    if name not in coverage:
-        return set()
-    return {entry["path"] for entry in doc["entries"]} - set(coverage[name])
-
-
 def reconcile(api, state, read, head):
+    """Collect only keyed scan evidence and retain reservations until the chain settles."""
     results = []
     for job in state["pending"]:
-        answer = upkeep.result(api, job["id"])
+        answer = upkeep.picker_result(api, job["id"], job["key"])
         results.append((job, answer, in_progress(api, state, answer)))
     # Map every intermediate blob, including a newer dev that a queued scan actually read.
     history.update(api.project.root, head, state, read)
@@ -110,7 +101,7 @@ def reconcile(api, state, read, head):
         if not commit or (active and commit == job["head"]):
             continue
         name = job["validator"]
-        filtered = set() if active else exclusions(api, answer, name)
+        filtered = set() if active else set(answer["excluded"].get(name, ()))
         landed = answer.get("land_status") == "done"
         rows = [row for row in answer["outcomes"] if active or row["outcome"] in ("clean", "false")
                 or (landed and row["outcome"] == "fixed") or row["path"] in filtered]
@@ -118,8 +109,13 @@ def reconcile(api, state, read, head):
             continue
         paths = history.tree(api.project.root, commit)
         version = job["version"]
-        if not active and commit != job["head"]:
-            version = validators.discover(api, commit, [name], paths)[0].version
+        if not active:
+            # Git can reconstruct local inputs but cannot restore an installed bundle.
+            same_inputs = answer["set"] and answer["set"] == job.get("set") and commit == job["head"]
+            if not same_inputs and answer["set"] == api.set.hash:
+                version = validators.discover(api, commit, [name], paths)[0].version
+            elif not same_inputs:
+                continue
         seen = state["seen"].setdefault(name, {})
         job["scanned"] = []
         for row in rows:
@@ -168,7 +164,7 @@ def schedule(api, store, dry):
         state["review"] = review
         state["turn"] += 1
         for job in picks:
-            job.update(head=head, key="upkeep-" + uuid.uuid4().hex)
+                job.update(head=head, key="upkeep-" + uuid.uuid4().hex, set=api.set.hash, guarded=True)
         state["pending"].extend(picks)
         store.write(FILE, json.dumps(state))
         for job in picks:

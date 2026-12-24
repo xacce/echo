@@ -3,6 +3,7 @@
  "chain": "chain/gates-upkeep",
  "areas": [],
  "tests": [
+  "echo:core/test_core.ProjectTests.test_exit_during_import_fails_only_that_handler",
   "echo:gates/alone",
   "echo:gates/test_gates.GateChoiceTest.test_empty_input_still_checks_the_installed_names",
   "echo:gates/test_gates.GateChoiceTest.test_equal_violations_are_one_and_different_ones_on_a_line_stay",
@@ -13,8 +14,10 @@
   "echo:gates/test_gates.IncompleteTest.test_a_malformed_process_reply_is_discarded_as_a_whole",
   "echo:gates/test_gates.IncompleteTest.test_a_missing_path_is_incomplete_when_nothing_else_is_wrong_or_asked",
   "echo:gates/test_gates.IncompleteTest.test_a_trailing_separator_requires_a_folder_even_before_a_range",
+  "echo:gates/test_gates.IncompleteTest.test_dot_components_must_traverse_real_directories",
   "echo:gates/test_gates.IncompleteTest.test_exit_zero_during_handler_import_still_produces_an_incomplete_report",
   "echo:gates/test_gates.IncompleteTest.test_git_failures_are_incomplete",
+  "echo:gates/test_gates.IncompleteTest.test_list_file_with_trailing_separator_is_unreadable",
   "echo:gates/test_gates.IncompleteTest.test_what_cannot_be_checked_wins_over_the_violations_and_both_are_listed",
   "echo:gates/test_gates.InputTest.test_a_full_path_with_spaces_and_cyrillic_is_read_the_same_from_everywhere",
   "echo:gates/test_gates.InputTest.test_a_name_that_is_not_utf8_is_incomplete_only_when_asked",

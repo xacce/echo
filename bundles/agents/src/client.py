@@ -366,7 +366,9 @@ class Invocation:
             return Admission(choice, answer, job, session.get("native") if session else None)
         self.wait_until = answer["free_at"]
         self.set_source(answer)
-        if session and job.get("model_tag") and session.get("filters") == selection.filters(job):
+        if session and answer.get("reason") == "session_account_changed":
+            self.result["reason"] = answer["reason"]
+        elif session and job.get("model_tag") and session.get("filters") == selection.filters(job):
             self.redirect = answer.get("redirect")
             self.skipped.add(session["instance"])
             self.earliest_wait(self.reserve(session["instance"], None))

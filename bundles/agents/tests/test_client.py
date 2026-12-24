@@ -241,6 +241,30 @@ class Calls(TestCase):
         result = client.call(self.config, api=api)
         self.assertEqual((result["instance"], result["model"]), ("slow", "base"))
 
+    def test_resume_refuses_a_known_account_switch_even_with_a_spare_instance(self):
+        primary = self.instance("one", limits={"account": "original", "remaining": 1})
+        api = self.configure({"one": primary})
+        first = client.call(self.config, api=api)
+        self.assertEqual(first["outcome"], "done")
+        resume = dict(self.config, session=first["session"])
+        self.p.write("one.json", '{"limits":{"account":null}}')
+        unavailable = client.call(resume, api=api)
+        self.assertEqual(unavailable["outcome"], "no_candidate")
+        self.assertNotEqual(unavailable.get("reason"), "session_account_changed")
+        self.p.write("one.json", '{"limits":{"account":"original","remaining":1}}')
+        restored = client.call(resume, api=api)
+        self.assertEqual((restored["outcome"], restored["session"]), ("done", first["session"]))
+
+        self.p.write("one.json", '{"limits":{"account":"replacement","remaining":1}}')
+        api = self.configure({"one": primary, "spare": self.instance("spare", 1)})
+        refused = client.call(resume, api=api)
+        self.assertEqual((refused["outcome"], refused.get("reason"), refused["hops"]),
+                         ("no_candidate", "session_account_changed", []))
+        self.p.write("one.json", '{"limits":{"account":"original","remaining":1}}')
+        restored = client.call(resume, api=api)
+        self.assertEqual((restored["outcome"], restored["session"], restored["instance"]),
+                         ("done", first["session"], "one"))
+
     def test_priority_belongs_to_the_tag(self):
         """opus first for high, astra first for review; each takes the other's place while it is limited."""
         self.models = {"opus": {"tags": {"high": 10, "review": 20}, "runs_on": {"demo": self.binding}},
@@ -4000,7 +4024,8 @@ from pathlib import Path
 
 kind, *args = sys.argv[1:]
 home = Path(os.environ[{"codex": "CODEX_HOME", "opencode": "XDG_DATA_HOME", "claude": "CLAUDE_CONFIG_DIR"}[kind]])
-assert home == (Path(__file__).parent.parent / ("account-" + kind)).resolve()  # the registry resolves homes
+# The registry resolves the home, including Windows short names in the temporary root.
+assert home == (Path(__file__).parent.parent / ("account-" + kind)).resolve()
 if os.environ.get("CHECK_ACCOUNT"):
     for key in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
         assert key not in os.environ
@@ -4657,6 +4682,22 @@ class FakeCLI(TestCase):
         result = client.call(dict(self.job, env={"FAKE_SERVER": "unsupported"}), api=api)
         self.assertEqual(result["outcome"], "done")
         self.assertIsNone(client.Machine(api).read()["limits"]["codex"]["account"])
+
+    def test_another_provider_does_not_prove_a_login_change_on_the_session_provider(self):
+        api = self.account("opencode", "test/native")
+        first = client.call(self.job, api=api)
+        self.assertEqual(first["outcome"], "done", first)
+        settings = self.p.home / "settings.json"
+        config = json.loads(settings.read_text(encoding="utf-8"))
+        config["agents"]["models"]["other"] = {
+            "tags": ["high"], "runs_on": {"opencode": {"model": "other/native", "effort": "high"}}}
+        settings.write_text(json.dumps(config), encoding="utf-8")
+        for connections, changed in (([], False), ([{"id": "replacement"}], True)):
+            providers = [{"id": "test", "connections": connections}, {"id": "other", "connections": [{"id": "b"}]}]
+            job = dict(self.job, session=first["session"], env={"FAKE_CONNECTIONS": json.dumps(providers)})
+            result = client.call(job, api=api)
+            self.assertEqual(result["outcome"], "no_candidate")
+            self.assertEqual(result.get("reason") == "session_account_changed", changed)
 
     def test_opencode_session_and_limit_belong_only_to_the_model_connection(self):
         api = self.account("opencode", "test/native")

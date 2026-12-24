@@ -302,6 +302,7 @@ def isolated(api, registry, name, interval, previous, *, models=None, call=None,
         inst = dict(registry.instances[name], **row["identity"])
         choice.candidates[name, row["model"]] = selection.Candidate(
             name, row["model"], inst, row["problem"], row["provider"],
-            connection_unavailable=row["model"] in response["unavailable"])
+            connection_unavailable=row["model"] in response["unavailable"],
+            session_account_changed=row.get("session_account_changed", False))
     updates = {tuple(k) if isinstance(k, list) else k: v for k, v in response["updates"]}
     return Prepared(choice, previous, updates)

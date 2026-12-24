@@ -1,5 +1,6 @@
 """Public interface for pickers: start(api, entries, validators, key=...) -> scan id, result(api, id) -> dict."""
 import json
+import os
 import uuid
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from echo_ext.gates import gates
 from echo_ext.matt_flow import flow
 from echo_ext.pr import pr
 from echo_ext.slots import slots
-from echo_ext.tasks.store import Store
+from echo_ext.tasks.store import SCOPE_ENV, Store
 
 from . import checks
 
@@ -25,10 +26,13 @@ def start(api, entries, validators, *, key=None):
         raise EchoError(f"no slot has the tag {TAG}. Assign it in configure.slots.tags")
     flow.bind(api.of("matt-flow"))
     keyed = ["--key", key] if key is not None else []
+    # Independent scans must not join (or extend) the picker's own released chain.
+    caller = os.environ.get(SCOPE_ENV)
+    owner = ["--field", f"upkeep_picker={int(caller)}"] if caller else []
     path = flow.temp_text(json.dumps(selection))
     try:
         added = flow.tasks("add", "Check upkeep entries", "--type", SCAN, "--field-file", f"selection={path}",
-                           "--field", f"priority={PRIORITY}", "--field", f"matt_flow_slot_tag={TAG}", *keyed)
+                           "--field", f"priority={PRIORITY}", "--field", f"matt_flow_slot_tag={TAG}", *owner, *keyed)
     finally:
         path.unlink(missing_ok=True)
     tid = added["id"]
@@ -38,10 +42,15 @@ def start(api, entries, validators, *, key=None):
 
 
 def result(api, tid):
-    with Store(api, readonly=True) as store:
+    with Store(api, readonly=True, scoped=False) as store:
         if not store.exists:
             raise EchoError(f"no upkeep scan #{tid}")
         scan = store.get(tid)
+        caller = os.environ.get(SCOPE_ENV)
+        if caller and scan["fields"].get("upkeep_picker") != int(caller):
+            # Other readers still need ordinary task visibility.
+            with Store(api, readonly=True) as scoped:
+                scoped.get(tid)
         if scan["type"] != SCAN:
             raise EchoError(f"#{tid} is not an upkeep scan")
         fields = scan["fields"]
@@ -49,9 +58,14 @@ def result(api, tid):
         answer = {"id": tid, "status": scan["status"], "commit": fields.get("commit")}
         proof = None
         unchecked = []
+        additional = []
         if plan:
             work = store.get(plan["tasks"]["fix"]["work"])
             land = store.get(plan["land"])
+            if (work["type"] != FIX or work["fields"].get("scan") != tid or land["type"] != "land"
+                    or not fields.get("token") or any(t["fields"].get("plan_token") != fields["token"]
+                                                      for t in (work, land))):
+                raise EchoError(f"unrelated repair plan for scan #{tid}")
             answer.update(work=work["id"], work_status=work["status"], chain=plan["chain"],
                           land=land["id"], land_status=land["status"])
             if work["status"] == "done":
@@ -59,8 +73,12 @@ def result(api, tid):
             answer["result"] = flow.section(work, "result")
             if proof:
                 answer["false"] = proof["false"]
+                answer["fixed"] = proof.get("fixed", [])
+            additional = work["fields"].get("additional", [])
             unchecked = work["fields"].get("unchecked", [])
         doc = fields.get("scan")
+        if doc and additional:
+            doc = {**doc, "violations": doc["violations"] + additional}
         answer["unchecked"] = (doc["unchecked"] if doc else []) + unchecked
         answer["outcomes"] = checks.outcomes(fields["selection"], doc, proof, answer["unchecked"])
         return answer
@@ -124,6 +142,8 @@ def make_plan(task, doc, commit):
     work = str(made["tasks"]["fix"]["work"])
     flow.tasks("edit", work, "--type", FIX)
     flow.tasks("field", work, "matt_flow_role", "work")
+    flow.tasks("field", work, "matt_flow_verify_head", "true")
+    flow.tasks("field", str(made["tasks"]["fix"]["tests"]), "matt_flow_arc_priority", "true")
     flow.tasks("field", work, "scan", str(tid))
     flow.set_field_file(task, "plan", made)
 
@@ -199,36 +219,61 @@ def verify(api, work, source):
     initial = source["scan"]["violations"]
     findings = initial + work["fields"].get("additional", [])
     reasons = checks.exceptions(work, findings)
-    doc = checks.run(api, cwd, source["selection"], source["commit"], source["scan"].get("aliases"))
+    tree = flow.git("rev-parse", "HEAD^{tree}", cwd=cwd)
+    original = flow.git("rev-parse", source["commit"] + "^{tree}", cwd=cwd)
+    # Stable finding numbers also index the trees on which a validator reported them.
+    seen = work["fields"].get("finding_trees", {})
+    for n in range(1, len(findings) + 1):
+        seen.setdefault(str(n), [original if n <= len(initial) else tree])
+    selection = source["selection"]
+    aliases = source["scan"].get("aliases") or {}
+    requested = {aliases.get(e["path"], e["path"]) for e in selection["entries"]}
+    extra = {v["path"] for v in findings if v["path"] not in requested and (cwd / v["path"]).is_file()}
+    if extra:
+        selection = {**selection, "entries": selection["entries"] + [{"path": p} for p in sorted(extra)]}
+    doc = checks.run(api, cwd, selection, source["commit"], aliases or None)
     numbers = {checks.identity(v): n for n, v in enumerate(findings, 1)}
-    left = []
     for v in doc["violations"]:
         key = checks.identity(v)
         if key not in numbers:
             findings.append(v)
             numbers[key] = len(findings)
-        if key not in reasons:
-            left.append(f"{numbers[key]}. {json.dumps(v, ensure_ascii=False)}")
+        trees = seen.setdefault(str(numbers[key]), [])
+        if tree not in trees:
+            trees.append(tree)
     if len(findings) > len(initial) + len(work["fields"].get("additional", [])):
         flow.set_field_file(work, "additional", findings[len(initial):])
+    flow.set_field_file(work, "finding_trees", seen)
     if doc["exit"] == gates.INCOMPLETE:
         flow.set_field_file(work, "unchecked", doc["unchecked"])
         why = "Incomplete validation: " + checks.reason(doc)
         flow.tasks("move", tid, "blocked", "--reason", why[:1500])
         return why
+    left, missed, fixed, false = [], [], [], []
+    for n, v in enumerate(findings, 1):
+        key = checks.identity(v)
+        if key in reasons:
+            false.append({**v, "number": n, "reason": reasons[key]})
+            continue
+        path, validator = v["path"], v["validator"]
+        if (cwd / path).is_file() and path not in doc["coverage"].get(validator, []):
+            missed.append({"path": path, "validator": validator, "why": f"finding {n} was not rechecked"})
+        elif tree in seen[str(n)]:
+            left.append(f"{n}. {json.dumps(v, ensure_ascii=False)}")
+        else:
+            fixed.append({**v, "number": n})
+    if missed:
+        flow.set_field_file(work, "unchecked", missed)
+        return "Restore validator coverage or explain the false findings:\n" + checks.reason({"unchecked": missed})
     if "unchecked" in work["fields"]:
         flow.tasks("field", tid, "unchecked", "--remove")
     if left:
         return f"Fix the remaining findings ({', '.join(doc['reports'])}):\n" + "\n".join(left)
     if commit != flow.git("rev-parse", "HEAD", cwd=cwd) or flow.dirty(cwd):
         return "The work changed during validation. Commit and check it again."
-    false = [{**v, "number": n, "reason": reasons[checks.identity(v)]}
-             for n, v in enumerate(findings, 1) if checks.identity(v) in reasons]
-    unchanged = flow.git("rev-parse", "HEAD^{tree}", cwd=cwd) == flow.git(
-        "rev-parse", source["commit"] + "^{tree}", cwd=cwd)
-    if unchanged and any(checks.identity(v) not in reasons for v in initial):
-        return "No fix committed. Explain each false positive in the result."
+    unchanged = tree == original
     flow.set_field_file(work, "verified", {"commit": commit, "false": false, "report": doc["report"],
+                                           "fixed": fixed,
                                            "unchanged": unchanged, "reports": doc["reports"],
                                            "result": flow.section(work, "result")})
     return ""

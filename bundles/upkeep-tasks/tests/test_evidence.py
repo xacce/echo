@@ -72,6 +72,32 @@ class Evidence(TestCase):
         self.assertEqual([("file.txt", "clean"), ("file.txt", "not checked")],
                          [(r["path"], r["outcome"]) for r in rows])
 
+    def test_silence_on_the_same_tree_and_lost_coverage_do_not_resolve_an_additional_finding(self):
+        p = self.p
+        initial = report(["a", "b"], [finding("a")])
+        source = {"selection": self.pick, "commit": p.git("rev-parse", "HEAD"), "scan": initial}
+        p.git("switch", "-qc", "task/2")
+        fields = {"slot": str(p.root)}
+        work = {"id": 2, "fields": fields, "sections": [{"name": "result", "text": "false 1: example"}]}
+        skipped = report(["a", "b"], [])
+        skipped["coverage"]["b"] = []
+        attempts = [report(["a", "b"], [finding("b")]), report(["a", "b"], []),
+                    skipped, report(["a", "b"], [])]
+        with patch.object(self.flow, "tasks"), patch.object(self.checks, "attempt", side_effect=attempts):
+            for _ in range(2):
+                self.assertIn("2. ", self.unit.verify(self.api, work, source))
+                self.assertNotIn("verified", fields)
+            p.write("File.txt", "repaired\n")
+            p.git("commit", "-qam", "repair")
+            self.assertIn("not rechecked", self.unit.verify(self.api, work, source))
+            self.assertNotIn("verified", fields)
+            rows = self.checks.outcomes(self.pick, initial, None, fields["unchecked"])
+            self.assertEqual("not checked", rows[1]["outcome"])
+            self.assertEqual("", self.unit.verify(self.api, work, source))
+        rows = self.checks.outcomes(self.pick, initial, fields["verified"], [])
+        self.assertEqual(["false", "fixed"], [r["outcome"] for r in rows])
+        self.assertEqual(2, rows[1]["fixed"][0]["number"])
+
     def test_owner_commit_is_checked_and_an_additional_false_finding_is_preserved(self):
         p, flow = self.p, self.flow
         initial = report(["a", "b"], [finding("a")])

@@ -147,7 +147,11 @@ def outcomes(selection, initial, proof, unchecked):
             false = [v for v in proof["false"] if (v["path"], v["validator"]) == (path, name)] if proof else []
             if false:
                 row["false"] = false
-            if found and proof and set(map(identity, found)) - set(map(identity, false)):
+            fixed = [v for v in proof.get("fixed", []) if (v["path"], v["validator"]) == (path, name)] if proof else []
+            if fixed:
+                row["fixed"] = fixed
+                row["outcome"] = "fixed"
+            elif found and proof and "fixed" not in proof and set(map(identity, found)) - set(map(identity, false)):
                 row["outcome"] = "fixed"
             elif false:
                 row["outcome"] = "false"

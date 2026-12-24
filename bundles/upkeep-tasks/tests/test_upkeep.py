@@ -211,6 +211,24 @@ class Upkeep(TestCase):
         self.assertIn("no slot has the tag Upkeep", r.stderr)
         self.assertFalse(self.log.exists())
 
+    def test_scoped_picker_can_read_its_scan_and_repair_but_another_task_cannot(self):
+        self.setup_project("OK\nEXAMPLE\n")
+        picker, other = [str(json.loads(self.call("tasks", "add", title, "--model-tag", "medium", "--json"))["id"])
+                         for title in ("Picker", "Other")]
+        self.env["ECHO_TASK_SCOPE"] = picker
+        tid = self.start()
+        args = ("upkeep-tasks", "result", str(tid))
+        self.assertEqual("open", json.loads(self.call(*args))["status"])
+        del self.env["ECHO_TASK_SCOPE"]
+        self.drain(tid)
+        self.env["ECHO_TASK_SCOPE"] = picker
+        answer = json.loads(self.call(*args))
+        self.assertEqual("done", answer["work_status"])
+        self.assertEqual("false", answer["outcomes"][0]["outcome"])
+        denied = self.p.run(*args, env={"ECHO_TASK_SCOPE": other})
+        self.assertNotEqual(0, denied.returncode)
+        self.assertNotIn("quoted example", denied.stdout + denied.stderr)
+
     def test_false_positive_needs_no_dummy_commit(self):
         self.setup_project("OK\nEXAMPLE\n")
         answer = self.drain(self.start())

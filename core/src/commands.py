@@ -222,6 +222,8 @@ def git_hook(rt, argv) -> int:
     hook, args = argv[0], argv[1:]
     qname = f"core:git-{hook}"
     owner, spec = rt.point_spec(qname)
+    if not rt.settings("core")["git_hooks"]:
+        return 0  # the hooks folder is the clone's: another worktree's dispatcher runs here too
     stdin = sys.stdin.read() if hook in STDIN_HOOKS and not sys.stdin.isatty() else ""
     point = Api(rt, "core").point(qname)
     payload = {"args": args, "stdin": stdin}

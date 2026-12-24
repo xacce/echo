@@ -3,6 +3,114 @@
   "since": "c1f84036dfbd35d707dff55587b52304ee0c9434",
   "why": "failed at 73be81d636, before the change of #618 (ARC #654)"
  },
+ "echo:agents/test_client.FakeCLI.test_auth_overrides_from_both_parent_and_call_are_removed": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_claude_disallows_tools_that_defer_work": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_claude_rejection_carries_its_own_reset_even_on_zero_exit": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_claude_requires_explicit_login_but_email_is_optional": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_cli_that_exits_after_its_final_event_is_not_stopped": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_codex_cannot_reuse_or_forget_an_identity_on_failed_app_server_reads": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_codex_without_tools_runs_where_no_tool_can_act": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_empty_claude_answer_is_a_result": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_every_cli_is_stopped_after_its_answer_lingers": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_explicitly_unsupported_codex_identity_allows_an_unidentified_new_account": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_final_error_event_that_lingers_still_classifies_as_failed": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_native_sessions_answers_and_limits": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_network_after_acceptance_resumes_without_replaying_the_request": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_network_and_other_errors_do_not_block_the_account": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_network_before_acceptance_repeats_prompt_file_as_a_fresh_start": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_opencode_checks_the_specific_provider_and_preserves_input": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_opencode_go_runs_on_the_opencode_connection_beside_another_provider": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_opencode_model_of_another_provider_runs_on_the_one_connection_that_opencode_lists_it_for": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_opencode_session_and_limit_belong_only_to_the_model_connection": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_opencode_without_tools_runs_as_an_agent_with_every_permission_denied": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_reactive_accounts_retry_once_after_each_refusal_then_recover": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_reactive_limit_blocks_another_call_until_reset": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_rejected_network_continuation_recovers_the_original_input_and_diff": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_returning_to_a_blocked_account_keeps_its_reset_and_isolates_a_late_exit": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_successful_low_window_without_reset_allows_one_trial_and_rearms": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_terminal_errors_override_answer_and_tool_text": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:agents/test_client.FakeCLI.test_zero_exit_needs_complete_protocol_even_for_an_empty_answer": {
+  "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
+  "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
  "echo:tests/test_machine_load.CloseTests.test_a_run_closes_it_when_psutil_is_importable": {
   "since": "d834f0c44dfde84375ae48dff5163de1b2d1d4dc",
   "why": "failed at 41cb1a680b, before the change of #963 (ARC #987) and failed at 1440c9c6c7, before the change of #970 (ARC #994, since 70c3002db3989adc3e45306a853a30ae8dc7b561) and before the change of #956 (ARC #995, since dac9fa9c2731936cc8bf5005a7009ffdcbcc3fad)"

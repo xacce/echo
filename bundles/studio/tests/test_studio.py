@@ -12,6 +12,7 @@ import socket
 import struct
 import sys
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -20,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
+from echo import detach
 from echo.testkit import TestCase, environ, module
 
 server = module("studio.server")
@@ -257,8 +259,73 @@ def until(fact, what: str, seconds: float = 60):
     return got
 
 
+def kill(pid: int) -> None:
+    """The process ended and gone."""
+    subprocess.run(["taskkill", "/F", "/PID", str(pid)] if os.name == "nt" else ["kill", "-9", str(pid)],
+                   capture_output=True)
+    until(lambda: not alive(pid), f"{pid} killed", 10)
+
+
 def pid_in(file: Path) -> int:
     return int(until(lambda: file.exists() and file.read_text().strip(), f"{file.name} written"))
+
+
+# A Studio's process in a session's job (killed when it closes, no breakaway), WMI refused: a call that detaches a
+# runner and is then timed out while its starter still lives.
+IN_SESSION = '''import ctypes, ctypes.wintypes as w, json, subprocess, sys, time
+from pathlib import Path
+sys.path += sys.argv[1:3]
+import calls
+tmp = Path(sys.argv[3])
+k = ctypes.WinDLL("kernel32")
+k.CreateJobObjectW.restype = k.OpenProcess.restype = w.HANDLE
+job = w.HANDLE(k.CreateJobObjectW(None, None))
+info = (ctypes.c_byte * 144)()
+info[16:20] = (0x2000).to_bytes(4, "little")  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+assert k.SetInformationJobObject(job, 9, info, 144) and k.AssignProcessToJobObject(job, w.HANDLE(-1))
+RUNNER = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(300)"
+STARTER = """
+import os, sys, time
+from pathlib import Path
+sys.path.append(sys.argv[1])
+import detach
+detach.via_wmi = lambda *a: False
+tmp = Path(sys.argv[2])
+(tmp / "starter").write_text(str(os.getpid()))
+note = detach.start([sys.executable, "-c", sys.argv[3], str(tmp / "runner")], tmp)
+(tmp / "note").write_text(note or "none")
+time.sleep(300)
+"""
+
+
+def read(name):
+    end = time.time() + 60
+    while time.time() < end:
+        if (tmp / name).exists() and (tmp / name).read_text():
+            return (tmp / name).read_text()
+        time.sleep(0.05)
+    raise SystemExit(f"{name} never appeared")
+
+
+def alive(pid):
+    h = w.HANDLE(k.OpenProcess(0x100000, False, pid))  # SYNCHRONIZE
+    return bool(h) and k.WaitForSingleObject(h, 1000) == 258  # WAIT_TIMEOUT: a second on, it still runs
+
+
+def wait(tree, timeout):
+    read("runner"), read("note")
+    raise subprocess.TimeoutExpired("start", timeout)
+
+
+calls.Tree.wait = wait
+try:
+    calls.run([sys.executable, "-c", STARTER, sys.argv[2], str(tmp), RUNNER], 20, cwd=tmp)
+except subprocess.TimeoutExpired:
+    pass
+starter, runner = int(read("starter")), int(read("runner"))
+print(json.dumps({"runner": runner, "note": read("note"), "starter_alive": alive(starter),
+                  "runner_alive": alive(runner)}))
+'''
 
 
 @tags("cpu-low")
@@ -375,8 +442,7 @@ class SlowProjectTests(TestCase):
             self.assertTrue(replied.wait(60), "the reply to the asker that left failed")
 
     def kill_later(self, pid: int) -> None:
-        self.addCleanup(subprocess.run, ["taskkill", "/F", "/PID", str(pid)] if os.name == "nt"
-                        else ["kill", "-9", str(pid)], capture_output=True)
+        self.addCleanup(kill, pid)
 
     def timed_out(self, once) -> contextlib.AbstractContextManager:
         """Calls whose time is up as soon as `once` returns: a real tree at the moment that matters, no guessed
@@ -432,15 +498,32 @@ class CallTests(unittest.TestCase):
 
     def test_the_call_ends_with_its_client_whoever_still_holds_the_output(self):
         """A child left behind with the output open: neither an end nor a timeout waits for it."""
-        child = "import time; time.sleep(8)"
+        child = "import time; time.sleep(120)"
         leave = f"import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', {child!r}]).pid)"
         began = time.monotonic()
         r = calls.run([sys.executable, "-c", leave], 60)
-        self.assertLess(time.monotonic() - began, 8)
-        self.assertTrue(r.stdout.strip().isdigit(), r)
+        self.addCleanup(kill, int(r.stdout))
+        self.assertLess(time.monotonic() - began, 60)
+        self.assertTrue(alive(int(r.stdout)), "the child was to hold the output")
         with self.assertRaises(subprocess.TimeoutExpired):
             calls.run([sys.executable, "-c", leave + "; import time; time.sleep(60)"], 1)
-        self.assertLess(time.monotonic() - began, 30)
+        self.assertLess(time.monotonic() - began, 60)
+
+    @unittest.skipUnless(os.name == "nt", "Windows jobs")
+    def test_a_runner_that_cannot_leave_the_session_still_outlives_a_timeout_of_its_call(self):
+        """Studio in a session's job that allows no breakaway, no WMI: detach's last way. The runner is out of the
+        call, lives while the session does, and the warning says it dies with it."""
+        tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        script = Path(tmp) / "session.py"
+        script.write_text(IN_SESSION, encoding="utf-8")
+        r = subprocess.run([sys.executable, str(script), str(Path(calls.__file__).parent),
+                            str(Path(detach.__file__).parent), tmp], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout)
+        self.addCleanup(kill, got["runner"])
+        self.assertEqual((got["starter_alive"], got["runner_alive"]), (False, True), got)
+        self.assertIn("dies with the session", got["note"])
+        until(lambda: not alive(got["runner"]), "the runner ended with the session, as warned", 10)
 
     def test_a_program_that_is_not_there_is_an_os_error(self):
         with self.assertRaises(OSError):
@@ -765,8 +848,8 @@ class PipelineSourceTests(unittest.TestCase):
         self.assertIn('"pipeline", "overview"', studio)  # the first tab
         self.assertIn('url.get("tab") || "pipeline"', studio)  # and the page's first screen
         self.assertIn("/api/status", studio)
-        self.assertNotRegex(studio, r"every\(\d+, loadPipeline")  # refreshed on load and on the button only
-        self.assertIn("every(8000, loadTasks)", studio)  # how a poll is written
+        self.assertNotRegex(studio, r"every\(\d+, \"status\"")  # refreshed on load and on the button only
+        self.assertIn('every(8000, "tasks", loadTasks)', studio)  # how a poll is written
 
 
 @tags("cpu-low")
@@ -1391,6 +1474,12 @@ class PageTests(unittest.TestCase):
         self.assertEqual((got["answered"], got["pause"]), (once, once))  # the next poll is timed from the answer
         self.assertEqual(got["next"], {k: 2 for k in once})  # a failed read (tasks) goes on as well
         self.assertEqual(got["most"], 1)
+
+    def test_the_pause_is_whole_after_every_read_whoever_asked_it(self):
+        got = self.scenario("pace")
+        # asked by: the page opening; held 15,999 ms; 7,999 ms after its answer; 8,000; a click between turns; the same
+        self.assertEqual(got["answered"], [1, 1, 1, 2, 2, 3, 4])
+        self.assertEqual(got["failed"], got["answered"])
 
     def test_another_runner_or_studio_is_asked_at_once_whatever_is_in_flight(self):
         got = self.scenario("slow")

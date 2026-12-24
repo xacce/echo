@@ -21,7 +21,7 @@ if os.name == "nt":
 
     CREATE_SUSPENDED = 0x4
     EXTENDED_LIMITS = 9  # JobObjectExtendedLimitInformation
-    BREAKAWAY_OK, SILENT_BREAKAWAY_OK = 0x800, 0x1000
+    BREAKAWAY_OK = 0x800
 
     class _Basic(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
         _fields_ = [("times", ctypes.c_int64 * 2), ("flags", wintypes.DWORD), ("working_set", ctypes.c_size_t * 2),
@@ -34,12 +34,8 @@ if os.name == "nt":
     _k = ctypes.WinDLL("kernel32", use_last_error=True)
     _k.CreateJobObjectW.argtypes, _k.CreateJobObjectW.restype = [ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE
     _k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    _k.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
-                                             ctypes.c_void_p]
     _k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     _k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    _k.GetCurrentProcess.restype = wintypes.HANDLE
-    _k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
     _k.CloseHandle.argtypes = [wintypes.HANDLE]
     _nt = ctypes.WinDLL("ntdll")
     _nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
@@ -48,22 +44,13 @@ if os.name == "nt":
         if not ok:
             raise ctypes.WinError(ctypes.get_last_error())
 
-    def _may_leave() -> bool:
-        """This process's children may leave its own job (or it is in none)."""
-        inside, limits = wintypes.BOOL(), _Limits()
-        _check(_k.IsProcessInJob(_k.GetCurrentProcess(), None, ctypes.byref(inside)))
-        if not inside.value:
-            return True
-        _check(_k.QueryInformationJobObject(None, EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits), None))
-        return bool(limits.basic.flags & (BREAKAWAY_OK | SILENT_BREAKAWAY_OK))
-
     def _new_job() -> int:
-        """A job a detached process may leave, only while it can leave Studio's own job too: else Windows would keep
-        it in that one without a word, and `api.detach` must be refused to take its other way out (WMI)."""
+        """A job a detached process may leave. Whether it can leave Studio's own job too is `api.detach`'s to see:
+        it takes its other way out (WMI) or warns, and is out of this job in any case."""
         job = _k.CreateJobObjectW(None, None)
         _check(job)
         try:
-            limits = _Limits(_Basic(flags=BREAKAWAY_OK if _may_leave() else 0))
+            limits = _Limits(_Basic(flags=BREAKAWAY_OK))
             _check(_k.SetInformationJobObject(job, EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)))
         except BaseException:
             _k.CloseHandle(job)

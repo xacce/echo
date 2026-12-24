@@ -41,6 +41,11 @@ IN_JOB = textwrap.dedent("""
     info[16:20] = (0x2000).to_bytes(4, "little")  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     assert k.SetInformationJobObject(w.HANDLE(job), 9, info, 144)
     assert k.AssignProcessToJobObject(w.HANDLE(job), w.HANDLE(-1))
+    if "nested" in sys.argv:  # a call's own job inside the session's: this one lets a breakaway go
+        inner = k.CreateJobObjectW(None, None)
+        info[16:20] = (0x800).to_bytes(4, "little")  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        assert k.SetInformationJobObject(w.HANDLE(inner), 9, info, 144)
+        assert k.AssignProcessToJobObject(w.HANDLE(inner), w.HANDLE(-1))
     out, sleeper, log = sys.argv[2], sys.argv[3], sys.argv[4]
     print(detach.start([sys.executable, sleeper, out], cwd=Path(log).parent, log=Path(log),
                        env={**os.environ, "ECHO_DETACH_TEST": "yes"}))
@@ -84,9 +89,16 @@ class DetachWindowsTests(TestCase):
         self.addCleanup(lambda: subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True))
 
     def test_outlives_the_session_that_started_it(self):
+        self.outlives()
+
+    def test_outlives_the_session_from_a_job_nested_in_its_job(self):
+        """The inner job lets a breakaway go, the session's keeps it without an error: seen, and WMI taken."""
+        self.outlives("nested")
+
+    def outlives(self, *jobs):
         out, log = self.tmp / "sleeper.json", self.tmp / "sleeper.log"
         r = subprocess.run([sys.executable, str(self.tmp / "in_job.py"), str(HERE), str(out),
-                            str(self.tmp / "sleeper.py"), str(log)], capture_output=True, text=True, timeout=90)
+                            str(self.tmp / "sleeper.py"), str(log), *jobs], capture_output=True, text=True, timeout=90)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "")  # left the job: nothing to warn about
         s = wait_file(out)

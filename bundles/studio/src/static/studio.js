@@ -70,6 +70,7 @@ async function readOne(kind, ask) {
   try { d = await ask(mine.signal); } catch { d = {error: NO_ANSWER}; }
   if (READING.get(kind) !== mine) return undefined;
   READING.delete(kind);
+  pause(kind);
   return d;
 }
 function drop(...kinds) {
@@ -79,10 +80,18 @@ function drop(...kinds) {
     if (r) r.abort();
   }
 }
-// Polling: the next turn is timed from the end of the last one, so a slow machine gets its pause however long a read
-// takes.
-function every(ms, load) {
-  setTimeout(async () => { try { await load(); } finally { every(ms, load); } }, ms);
+// Polling, by kind: a turn every `ms`, and the whole of it again from the end of every read of the kind, whoever asked
+// it (a turn, the page's first read, a click) and however it ended: a slow machine always gets its pause.
+const POLLS = new Map();
+function every(ms, kind, load) {
+  POLLS.set(kind, {ms, load, timer: null});
+  pause(kind);
+}
+function pause(kind) {
+  const p = POLLS.get(kind);
+  if (!p) return;  // read on demand only
+  clearTimeout(p.timer);
+  p.timer = setTimeout(() => { pause(kind); p.load(); }, p.ms);
 }
 // why an answer is no read: its error, or the error of its one part that matters (`inner`: the runner's command
 // failed, e.g. tasks timed out); "" for a read
@@ -798,8 +807,8 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.task) 
 
 // an unread list proves nothing: the Studio shown stays until a list read says it is gone
 loadRemotes().then((read) => { if (!(read && dropUnknown())) { saveUrl(); loadList(); } });
-every(3000, () => S.remotesStale && loadRemotes().then((read) => read && dropUnknown()));
-every(3000, loadList);
-every(5000, loadDetail);
-every(8000, loadTasks);
-every(30000, loadTests);
+every(3000, "remotes", () => S.remotesStale && loadRemotes().then((read) => read && dropUnknown()));
+every(3000, "runners", loadList);
+every(5000, "details", loadDetail);
+every(8000, "tasks", loadTasks);
+every(30000, "tests", loadTests);

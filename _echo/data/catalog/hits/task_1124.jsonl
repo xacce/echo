@@ -1,1 +1,4 @@
 {"time": "2026-12-24T18:32:38.487251+00:00", "sha": "1642a30c25619b3274c3ffdbf52a7c198092fdef", "areas": ["bundles", "tasks"], "tags": ["code", "tests", "feature"], "served": [["*", "code"], ["*", "tests"], ["bundles", null], ["bundles", "code"], ["tasks", null]], "missing": [["bundles", "feature"], ["tasks", "feature"]]}
+{"time": "2026-12-24T18:41:43.404736+00:00", "sha": "de81192781b0dad1e974aacc507e1d83bed30fd2", "areas": ["tasks"], "tags": ["merge", "tests"], "served": [["*", "merge"], ["*", "tests"], ["tasks", null]], "missing": []}
+{"time": "2026-12-24T18:42:11.222663+00:00", "sha": "de81192781b0dad1e974aacc507e1d83bed30fd2", "areas": [], "tags": ["merge"], "served": [["*", "merge"]], "missing": []}
+{"time": "2026-12-24T18:42:17.322182+00:00", "sha": "de81192781b0dad1e974aacc507e1d83bed30fd2", "areas": [], "tags": ["merge"], "served": [["*", "merge"]], "missing": []}

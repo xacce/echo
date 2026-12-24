@@ -41,7 +41,8 @@ async function page({search = "", storage = {}, routes = () => undefined}) {
     localStorage: {getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); },
                    removeItem: (k) => { delete store[k]; }},
     URLSearchParams, AbortController, console, confirm: () => true,
-    setTimeout: (run, ms) => { timers.push({at: clock + ms, run}); return timers.length; },
+    setTimeout: (run, ms) => { const t = {at: clock + ms, run}; timers.push(t); return t; },
+    clearTimeout: (t) => { if (timers.includes(t)) timers.splice(timers.indexOf(t), 1); },
     FormData: class { constructor(form) { this.values = form.values; } [Symbol.iterator]() { return Object.entries(this.values)[Symbol.iterator](); } },
     fetch: async (url, init) => {
       const body = init && init.body ? JSON.parse(init.body) : undefined;
@@ -281,6 +282,37 @@ const SCENARIOS = {
     for (const h of held) h.open(h.kind === "runners" ? [] : {tasks: [{id: 1}]});  // too late for all of them
     await p.tick(8000);
     return {...out, studio_shown: state(p).studio, tasks: p.run("everyTask().length"), polled: asked(p, "/api/remote/4/runners")};
+  },
+
+  // the page's first read, then one a click asks, each answered (or failed) just before a turn of the poll: the next
+  // one is asked a whole interval after the answer, no sooner
+  async pace() {
+    const out = {};
+    for (const [name, answer] of [["answered", {tasks: []}], ["failed", new Error("down")]]) {
+      const gates = [];
+      const p = await page({search: "?studio=3&tab=tasks", storage: {"runner@3": "/b"}, routes: (u) => {
+        if (!u.startsWith("/api/remote/3/tasks?")) return undefined;
+        gates.push(gate());
+        return gates[gates.length - 1].p;
+      }});
+      const asked = [gates.length];
+      const step = async (ms) => { await p.tick(ms); asked.push(gates.length); };
+      await step(15999);
+      gates[0].open(answer);
+      await flush();
+      await step(7999);
+      await step(1);
+      gates[1].open(answer);
+      await flush();
+      await step(7000);
+      p.run("loadTasks()");  // between two turns, answered at once
+      gates[2].open(answer);
+      await flush();
+      await step(7999);
+      await step(1);
+      out[name] = asked;
+    }
+    return out;
   },
 
   // reads asked before a stop was done never land after it: they are asked anew, though the old ones never answered

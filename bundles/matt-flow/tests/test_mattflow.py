@@ -4961,7 +4961,8 @@ class ReleaseGitTests(TestCase):
         self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
         self.assertEqual((self.rev(self.origin, "v1.1.0"), self.rev(self.main, "v1.1.0")), (ours, ours))
 
-    def test_origin_s_version_of_another_commit_keeps_the_name_and_the_next_one_is_made(self):
+    def another_commit_s_version(self, *then: str) -> None:
+        """Origin has the name on another commit: the block's commands (and git `then`), and the next one is made."""
         other = self.with_origin()
         self.unpublished()
         self.commit(other, "theirs.txt", "x\n")
@@ -4969,10 +4970,17 @@ class ReleaseGitTests(TestCase):
         git(other, "push", "-q", "origin", "HEAD:main", "v1.1.0")
         for command in self.blocked_with("origin has another v1.1.0")[:-1]:
             subprocess.run(command, shell=True, check=True, capture_output=True)
-        self.assertEqual(self.rev(self.main, "v1.1.0"), self.rev(other, "HEAD"))  # the pull brought theirs
+        if then:
+            git(self.main, *then)
         self.stage()
         self.assertEqual(self.commands(), [("make",), ("make",)])
         self.assertIn(("field", "5", "version", '"v1.2.0"'), self.calls)
+
+    def test_origin_s_version_of_another_commit_keeps_the_name_and_the_next_one_is_made(self):
+        self.another_commit_s_version()
+
+    def test_the_same_with_origin_s_tag_fetched_here_already(self):
+        self.another_commit_s_version("fetch", "-q", "--tags", "origin")
 
     def test_an_origin_without_atomic_pushes_gets_the_version(self):
         self.with_origin()

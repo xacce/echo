@@ -117,16 +117,26 @@ def logs(folder: Path) -> Path:
     return Path(tempfile.mkdtemp(prefix="run-", dir=folder / RUNS))
 
 
+def _publish(source: Path, target: Path):
+    """Expose the complete file without replacing a name created during the run."""
+    if os.name == "nt":
+        source.rename(target)
+    else:
+        os.link(source, target)  # POSIX rename would overwrite an existing file.
+
+
 def write(folder: Path, doc: dict) -> tuple[Path, Path]:
-    """Both files. A name that is not UTF-8 is written with its bytes escaped."""
+    """Publish hashes before either report becomes visible to a concurrent worktree snapshot."""
     texts = {MD: markdown(doc), JSON: json.dumps(doc, ensure_ascii=False, indent=1) + "\n"}
-    hashes = {}
-    for name, text in texts.items():
-        data = text.encode("utf-8", "backslashreplace")
-        with (folder / name).open("xb") as f:
-            f.write(data)
-        hashes[name] = hashlib.sha256(data).hexdigest()
-    with tempfile.NamedTemporaryFile(dir=folder / RUNS, delete=False) as f:
-        f.write(json.dumps(hashes).encode())
-    os.replace(f.name, folder / RUNS / MANIFEST)
+    with tempfile.TemporaryDirectory(dir=folder / RUNS) as tmp:
+        stage = Path(tmp)
+        hashes = {}
+        for name, text in texts.items():
+            data = text.encode("utf-8", "backslashreplace")
+            (stage / name).write_bytes(data)
+            hashes[name] = hashlib.sha256(data).hexdigest()
+        (stage / MANIFEST).write_bytes(json.dumps(hashes).encode())
+        (stage / MANIFEST).replace(folder / RUNS / MANIFEST)
+        for name in texts:
+            _publish(stage / name, folder / name)
     return folder / MD, folder / JSON

@@ -2,6 +2,8 @@
 import json
 import os
 import subprocess
+import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from enum import Enum
@@ -10,6 +12,10 @@ from pathlib import Path
 from .. import history, process, selection
 from . import tools
 from ..session import INDEX_ENV, JOB_ENV, context
+
+# How long one CLI command of an availability check may take. A healthy CLI can be slow:
+# `opencode auth list` and `opencode models` each take about 12 s on Windows.
+CLI_SECONDS = 30
 
 
 class Failure(Enum):
@@ -52,14 +58,33 @@ def budget(inst, maximum):
     return maximum if deadline is None else min(maximum, max(0, deadline - time.monotonic()))
 
 
+def stop_late(inst, proc, seconds, finished):
+    """Stop the CLI's whole tree once its time is up or the check is given up, unless it finished first."""
+    cancel = inst.get("_cancel")
+    end = time.monotonic() + budget(inst, seconds)
+    while not finished():
+        left = end - time.monotonic()
+        if left <= 0 or (cancel and cancel.is_set()):
+            process.stop(proc)
+            return True
+        time.sleep(min(.05, left))
+    return False
+
+
 def probe(inst, env, *args):
     exe = tools.find_exe(inst["type"])
     if not exe:
         return None
-    result = subprocess.run([exe, *args], env=env, cwd=inst.get("_call", {}).get("cwd"),
-                            stdin=subprocess.DEVNULL, capture_output=True, timeout=budget(inst, 10),
-                            encoding="utf-8", errors="replace")
-    return result.stdout if result.returncode == 0 else None
+    # A file, not a pipe: a shim's descendant which keeps the output open cannot hold us past the limit.
+    with tempfile.TemporaryFile() as output:
+        with subprocess.Popen([exe, *args], env=env, cwd=inst.get("_call", {}).get("cwd"),
+                              stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL) as proc:
+            if stop_late(inst, proc, CLI_SECONDS, lambda: proc.poll() is not None):
+                raise subprocess.TimeoutExpired(proc.args, CLI_SECONDS)
+        if proc.returncode:
+            return None
+        output.seek(0)
+        return output.read().decode("utf-8", "replace").replace("\r\n", "\n")
 
 
 def prompt(inst, call, session, include_context=False):

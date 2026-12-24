@@ -190,7 +190,7 @@ def stop(proc):
             pass
 
 
-def guarded_json(api, argv, payload, timeout, deadline):
+def guarded_json(api, argv, payload, timeout, deadline, cancel=None):
     """Run a bounded request and refuse results delivered after the caller's deadline."""
     end = time.monotonic() + timeout
     if deadline is not None:
@@ -202,6 +202,15 @@ def guarded_json(api, argv, payload, timeout, deadline):
         # private diagnostics to stderr even when it succeeds.
         proc = spawn(guarded(argv, end), api.project.root, output, api.env(), json.dumps(payload),
                      stderr=subprocess.DEVNULL)
+        while cancel and proc.poll() is None:
+            if cancel.wait(.05):
+                # The guard's child has a session of its own on POSIX: stop by descent, not by group.
+                if os.name == "nt":
+                    stop(proc)
+                else:
+                    stop_descendants(proc.pid)
+                proc.wait()
+                raise TimeoutError("agent operation abandoned")
         code = proc.wait()
         if code == TIMEOUT_CODE or time.monotonic() >= end:
             raise TimeoutError("agent operation timed out")

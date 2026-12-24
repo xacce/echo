@@ -3741,6 +3741,35 @@ def limits(inst):
         x, = [r for r in selection_event["candidates"] if r["instance"] == "x"]
         self.assertIn("TimeoutError", x["detail"])
 
+    def test_a_slow_poll_does_not_hold_back_a_ready_instance_and_publishes_later(self):
+        adapter = self.p.write("slow.py", CUSTOM + """
+def limits(inst):
+    release = Path(inst["home"]).with_suffix(".release")
+    end = time.monotonic() + 20
+    while not release.exists() and time.monotonic() < end:
+        time.sleep(.05)
+    return {"remaining": .5}
+""")
+        self.settings["instances"]["x"]["adapter"] = str(adapter)
+        (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+        poller = self.machine.poller = broker.Poller(self.api, self.machine, Event())
+        waiting = []
+
+        def exchange(address, request):
+            reply = self.machine.dispatch(request, broker=123)
+            if request["op"] == "admit":
+                waiting.append((reply["chosen"], bool(poller.flights)))
+                (self.p.root / "x.release").touch()
+            return reply
+
+        with mock.patch.object(transport, "discover", return_value={"version": 2}), \
+                mock.patch.object(transport, "exchange", side_effect=exchange), \
+                mock.patch.object(client.polling, "PATIENCE_SECONDS", .5):
+            answer = client.call(self.job, api=self.api)
+        self.assertEqual(waiting, [(["y", "m"], True)])
+        self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))
+        self.until(lambda: self.state()["limits"].get("x", {}).get("remaining") == .5)
+
     def test_active_polling_is_faster_and_remote_instances_are_never_probed(self):
         adapter = Path(self.settings["instances"]["x"]["adapter"])
         with adapter.open("a") as out:
@@ -3963,6 +3992,14 @@ def after_answer():
     if delay := os.environ.get("FAKE_CLI_LINGER"):
         time.sleep(float(delay))
 
+if args[0] in ("auth", "login", "models"):
+    time.sleep(float(os.environ.get("FAKE_SLOW_" + kind.upper(), 0)))
+    if os.environ.get("FAKE_HANG") in (kind, args[0]):
+        # A .cmd or shell shim leaves the real CLI as a descendant which holds the output open.
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        Path(__file__).with_name("hung.pid").write_text(str(child.pid))
+        time.sleep(60)
+
 if args[0] == "auth":
     if kind == "claude":
         print(os.environ.get("FAKE_AUTH") or json.dumps({"loggedIn": True, "email": "a@example.org"}))
@@ -4060,6 +4097,73 @@ else:
     emit(type="step_finish", part={"reason": "stop"})
     after_answer()
 """
+
+
+class SlowCLI(TestCase):
+    """2026-12-24: `opencode auth list` took 11.5 s on Windows, so every OpenCode instance was refused."""
+    tags = ("cpu-low", "disk-low")
+    setUp = FakeCLI.setUp
+    account = FakeCLI.account
+
+    def both(self):
+        """An OpenCode instance preferred over a Claude one."""
+        self.job["tools"] = True
+        instances = {kind: {"type": kind, "home": str(self.p.tmp / ("account-" + kind)), "priority": rank,
+                            "tags": [kind]}
+                     for rank, kind in enumerate(("opencode", "claude"))}
+        model = {"tags": ["high"], "runs_on": {kind: {"model": "native", "effort": "high"} for kind in instances}}
+        config = {"agents": {"instances": instances, "models": {"m": model}}}
+        (self.p.home / "settings.json").write_text(json.dumps(config), encoding="utf-8")
+        return self.p.api("agents")
+
+    def assert_hung_cli_stopped(self):
+        pid = int(Path(self.executables["opencode"]).with_name("hung.pid").read_text())
+        end = time.monotonic() + 5
+        while client.process.birth(pid) and time.monotonic() < end:
+            time.sleep(.05)
+        self.assertFalse(client.process.birth(pid))
+
+    def timed(self, job, api):
+        began = time.monotonic()
+        result = client.call(job, api=api)
+        return result, time.monotonic() - began
+
+    def test_a_check_which_answers_after_more_than_ten_seconds_is_healthy(self):
+        api = self.account("opencode")
+        result = client.call(dict(self.job, env={"FAKE_SLOW_OPENCODE": "11"}), api=api)
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "opencode"), result)
+
+    def test_a_hung_cli_is_refused_and_its_whole_tree_stopped(self):
+        api = self.account("opencode")
+        with mock.patch.object(adapters.common, "CLI_SECONDS", 3):
+            result, took = self.timed(dict(self.job, env={"FAKE_HANG": "opencode"}), api)
+        self.assertEqual(result["outcome"], "no_candidate", result)
+        self.assertIn("health: opencode", result["why"])
+        self.assertLess(took, 9)
+        self.assert_hung_cli_stopped()
+
+    def test_a_hung_model_list_refuses_the_instance_and_does_not_fail_the_call(self):
+        api = self.account("opencode", "go/native")
+        with mock.patch.object(adapters.common, "CLI_SECONDS", 3):
+            result = client.call(dict(self.job, env={"FAKE_HANG": "models"}), api=api)
+        self.assertEqual(result["outcome"], "no_candidate", result)
+        self.assertIn("health: opencode", result["why"])
+
+    def test_a_hung_instance_does_not_delay_a_ready_one(self):
+        api = self.both()
+        result, took = self.timed(dict(self.job, env={"FAKE_HANG": "opencode"}), api)
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "claude"), result)
+        self.assertLess(took, 15)
+        self.assert_hung_cli_stopped()
+
+    def test_a_slow_instance_is_awaited_when_the_ready_one_is_limited(self):
+        api = self.both()
+        hit = client.call(dict(self.job, agent_tags=["claude"], env={"FAKE_CLI_ERROR": "Usage limit reached"}),
+                          api=api)
+        self.assertEqual(hit["instance"], "claude", hit)
+        with mock.patch.object(client.polling, "PATIENCE_SECONDS", .5):
+            result = client.call(dict(self.job, env={"FAKE_SLOW_OPENCODE": "3"}), api=api)
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "opencode"), result)
 
 
 class SafePoints(TestCase):

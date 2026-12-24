@@ -3961,7 +3961,8 @@ from pathlib import Path
 
 kind, *args = sys.argv[1:]
 home = Path(os.environ[{"codex": "CODEX_HOME", "opencode": "XDG_DATA_HOME", "claude": "CLAUDE_CONFIG_DIR"}[kind]])
-assert home == Path(__file__).parent.parent / ("account-" + kind)
+# The registry resolves the home, including Windows short names in the temporary root.
+assert home == (Path(__file__).parent.parent / ("account-" + kind)).resolve()
 if os.environ.get("CHECK_ACCOUNT"):
     for key in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
         assert key not in os.environ
@@ -4614,7 +4615,7 @@ class FakeCLI(TestCase):
     def test_another_provider_does_not_prove_a_login_change_on_the_session_provider(self):
         api = self.account("opencode", "test/native")
         first = client.call(self.job, api=api)
-        self.assertEqual(first["outcome"], "done", client.Machine(api).journal(None, None, 1))
+        self.assertEqual(first["outcome"], "done", first)
         settings = self.p.home / "settings.json"
         config = json.loads(settings.read_text(encoding="utf-8"))
         config["agents"]["models"]["other"] = {

@@ -744,7 +744,7 @@ def start(inst, model, call):
         result = client.call(dict(job, cwd=str(other.root)), api=api)
         self.assertEqual((result["outcome"], result["error"], result["hops"]), ("failed", "EchoError", []))
         event = next(e for e in self.events() if e["event"] == "worktree")
-        self.assertEqual((Path(event["root"]), event["in_git"]), (other.root, True))
+        self.assertEqual((Path(event["root"]).resolve(), event["in_git"]), (other.root.resolve(), True))
         self.assertIn("worktree of the calling clone", result["reason"])
         self.assertEqual(self.events()[-1]["result"]["reason"], result["reason"])
 
@@ -1792,12 +1792,17 @@ def export(inst, session):
     def test_custom_adapter_final_event_is_stopped_within_isolation(self):
         self.configure({"x": {}}, extra="""
 def final_event(inst, log):
+    import os
+    log_event(inst, "final_event", os.getpid())
     return Path(log).read_text().strip().startswith("start")
 """)
         self.p.write("worker.py", "import time\nprint('start', flush=True)\ntime.sleep(30)\n")
         with mock.patch.object(supervision, "LINGER_SECONDS", .2):
-            result = self.invoke(timeout=8)
+            result = self.invoke()
         self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        probes = [row[2] for row in self.rows if row[1] == "final_event"]
+        self.assertTrue(probes)
+        self.assertNotIn(os.getpid(), probes)
         self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
 
     def test_completed_note_resume_lingers_and_is_stopped_after_grace(self):
@@ -2789,8 +2794,10 @@ def opened(inst, session, log):
     def test_target_disappears_or_cannot_launch_and_selection_reuses_the_note(self):
         self.configure({"x": {"live": True}, "y": {"disappear": True},
                         "z": {"broken": True}, "last": {}})
-        result = self.invoke()
+        # Two extra isolated import and revalidation rounds before the successful handoff.
+        result = self.invoke(timeout=2 * CALL_DEADLINE)
         self.assertEqual((result["outcome"], result["instance"]), ("done", "last"))
+        self.assertEqual([r[0] for r in self.rows if r[1] == "resume"], ["z", "last"])
         self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
         self.assertIn("private progress", self.rows[-1][-1])
         self.assertEqual([e["instance"] for e in self.events if e["event"] == "reserved"], ["y", "z", "last"])
@@ -3937,7 +3944,8 @@ from pathlib import Path
 
 kind, *args = sys.argv[1:]
 home = Path(os.environ[{"codex": "CODEX_HOME", "opencode": "XDG_DATA_HOME", "claude": "CLAUDE_CONFIG_DIR"}[kind]])
-assert home == Path(__file__).parent.parent / ("account-" + kind)
+# The registry resolves the account home even when TEMP uses a Windows short name.
+assert home == Path(__file__).resolve().parent.parent / ("account-" + kind)
 if os.environ.get("CHECK_ACCOUNT"):
     for key in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
         assert key not in os.environ
@@ -3952,6 +3960,8 @@ def check_session(initial_flag, resume_flag):
 
 
 def emit(**event):
+    if "type" in event and (pidfile := os.environ.pop("FAKE_CLI_PIDFILE", None)):
+        Path(pidfile).write_text(str(os.getpid()))
     print(json.dumps(event), flush=True)
 
 
@@ -4289,9 +4299,15 @@ class FakeCLI(TestCase):
             for kind in ("claude", "codex", "opencode"):
                 with self.subTest(kind=kind):
                     api = self.account(kind)
+                    pidfile = self.p.root / (kind + ".pid")
+                    env = {"FAKE_CLI_LINGER": "30", "FAKE_CLI_PIDFILE": str(pidfile)}
                     started = time.monotonic()
-                    result = client.call(dict(self.job, env={"FAKE_CLI_LINGER": "30"}), api=api)
+                    result = client.call(dict(self.job, env=env), api=api)
                     self.assertLess(time.monotonic() - started, 8)
+                    pid = int(pidfile.read_text())
+                    while client.process.birth(pid) is not None and time.monotonic() - started < 8:
+                        time.sleep(.025)
+                    self.assertIsNone(client.process.birth(pid))
                     self.assertEqual((result["outcome"], result["code"]), ("done", 0), result)
                     self.assertEqual(self.answer(result), "private prompt")
                     events = client.Machine(api).journal(None, None, 1)

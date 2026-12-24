@@ -1,0 +1,2 @@
+{"time": "2026-12-24T12:14:25.451401+00:00", "sha": "62dbc3fe790e2b777c1d24b9867083cb84afd905", "areas": ["install", "tasks"], "tags": ["code", "feature", "tests", "design"], "served": [["*", "code"], ["*", "tests"], ["*", "design"], ["install", null], ["install", "code"], ["tasks", null]], "missing": [["install", "feature"], ["tasks", "feature"]]}
+{"time": "2026-12-24T12:14:28.343023+00:00", "sha": "62dbc3fe790e2b777c1d24b9867083cb84afd905", "areas": ["tasks.plan"], "tags": [], "served": [["tasks.plan", null]], "missing": []}

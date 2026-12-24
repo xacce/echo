@@ -70,6 +70,17 @@ def _jobs(root, entries, prompt, cfg, settings, folder):
 
 
 def _snapshot(root):
+    """A concurrent run can remove old reports after git lists them, even during the ownership check.
+    Refresh the whole listing on disappearance. A persistently unstable tree makes the check incomplete."""
+    for _ in range(2):
+        try:
+            return _snapshot_once(root)
+        except FileNotFoundError:
+            continue
+    return _snapshot_once(root)
+
+
+def _snapshot_once(root):
     """Include dirty contents: a second edit need not change git's two status letters.
 
     What gates runs write inside the project is no change of the agents': this run's --out may lie there, and another
@@ -101,6 +112,9 @@ def _snapshot(root):
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
                     h.update(block)
             digest = h.digest()
+        elif rows[name] == ["?"]:
+            # A tracked deletion has a status of its own. An untracked entry must still exist.
+            path.lstat()
         state[name] = (rows[name], digest)
     return state
 

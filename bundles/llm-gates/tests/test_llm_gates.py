@@ -286,6 +286,55 @@ def run(api, payload):
         doc = self.gates(FILE, code=11, REVIEW_MODE="change")
         self.assertIn("changed the working tree", doc["unchecked"][0]["why"])
 
+    def test_snapshot_refreshes_when_another_run_removes_listed_reports(self):
+        self.start()
+        prompts = module("llm-gates.prompts")
+        report = module("gates.report")
+        folder = self.p.root / "beside"
+        doc = dict(result="clean", exit=0, only=None, entries=[], validators=[], violations=[], unchecked=[])
+        with report.output(folder):
+            report.write(folder, doc)
+        before = prompts._snapshot(self.p.root)
+        inputs = prompts.gates.inputs
+        listings = []
+
+        def reuse(root, names):
+            listings.append(set(names))
+            if len(listings) == 1:
+                with report.output(folder):
+                    return inputs(root, names)
+            return inputs(root, names)
+
+        with patch.object(prompts.gates, "inputs", reuse):
+            self.assertEqual(before, prompts._snapshot(self.p.root))
+        reports = {"beside/report.md", "beside/report.json"}
+        self.assertTrue(reports <= listings[0])
+        self.assertTrue(reports.isdisjoint(listings[1]))
+        with report.output(folder):
+            report.write(folder, doc)
+        (folder / "report.md").write_text("edited", encoding="utf-8")
+        self.assertEqual({"beside/report.md"}, prompts._snapshot(self.p.root).keys() - before.keys())
+
+    def test_snapshot_retries_if_report_disappears_during_hash_check(self):
+        self.start()
+        prompts = module("llm-gates.prompts")
+        report = module("gates.report")
+        folder = self.p.root / "beside"
+        before = prompts._snapshot(self.p.root)
+        with report.output(folder):
+            report.write(folder, dict(result="clean", exit=0, only=None, entries=[], validators=[],
+                                      violations=[], unchecked=[]))
+        read = Path.read_bytes
+
+        def remove_before_read(path):
+            if path == folder / "report.md":
+                path.unlink()
+            return read(path)
+
+        with patch.object(Path, "read_bytes", remove_before_read):
+            self.assertEqual(before, prompts._snapshot(self.p.root))
+        self.assertFalse((folder / "report.md").exists())
+
     def test_snapshot_between_publications_ignores_only_unedited_reports(self):
         self.start()
         prompts = module("llm-gates.prompts")

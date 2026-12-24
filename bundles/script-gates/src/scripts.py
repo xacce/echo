@@ -33,12 +33,14 @@ class Broken(Exception):
 def run(api, payload) -> dict:
     """The answer to `gates:kinds`."""
     only, said = payload["only"], api.settings["validators"]
-    found = _validators(api)
+    found, off = _validators(api)
     held, violations, unchecked = [], [], []
     for name in sorted(found.keys() | said.keys()):
         if only is not None and name not in only:
             continue
         if name not in found:
+            if name in off:  # the project disabled its files: what it says about it may stay
+                continue
             unchecked.append({"validator": name, "why": f"configure.script-gates.validators.{name}: no validator of "
                                                         f"this name"})
             continue
@@ -68,24 +70,30 @@ def run(api, payload) -> dict:
 
 # what the set holds ------------------------------------------------------------------------------------------------
 
-def _validators(api) -> dict[str, dict[str, dict[str, tuple[str, Path]]]]:
-    """name -> unit -> {".json"/".py": (file id, file)}. A validator one of whose files the project disabled is off."""
-    found: dict = {}
-    for fid, path in api.point(POINT).files():
-        unit, _, rel = fid.partition(":")
-        rel = rel.partition("/")[2]
-        name, suffix = os.path.splitext(rel)
-        if "/" not in rel and suffix in (PASSPORT, SCRIPT):
-            found.setdefault(name, {}).setdefault(unit, {})[suffix] = (fid, path)
-    for name, units in list(found.items()):
-        for unit, files in list(units.items()):
-            # One half listed and the other beside it: `disable` left that one out.
-            if len(files) == 1 and next(iter(files.values()))[1].with_suffix(
-                    SCRIPT if PASSPORT in files else PASSPORT).is_file():
-                del units[unit]
-        if not units:
-            del found[name]
-    return found
+def _validators(api) -> tuple[dict[str, dict[str, dict[str, tuple[str, Path]]]], set[str]]:
+    """(name -> unit -> {".json"/".py": (file id, file)}, the names the project disabled). `disable` of either file
+    takes a unit's validator out.
+
+    What is disabled is what lies in a unit and the point does not give: compared by id, so by the names as the disk
+    spells them (on Windows `is_file` finds `Foo.py` for `foo.py`), and wherever `override` took a file from."""
+    point = api.point(POINT)
+    given = dict(point.files())
+    found, off = {}, set()
+    for unit in api.units():
+        folder = unit.path / point.spec["dir"]
+        if not folder.is_dir():
+            continue
+        halves: dict[str, list[tuple[str, str]]] = {}
+        for file in folder.iterdir():
+            name, suffix = os.path.splitext(file.name)
+            if suffix in (PASSPORT, SCRIPT) and file.is_file():
+                halves.setdefault(name, []).append((suffix, f"{unit.name}:{folder.name}/{file.name}"))
+        for name, files in halves.items():
+            if all(fid in given for _, fid in files):
+                found.setdefault(name, {})[unit.name] = {suffix: (fid, given[fid]) for suffix, fid in files}
+            else:
+                off.add(name)
+    return found, off
 
 
 def _shown(api, fid: str, path: Path) -> str:

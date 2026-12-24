@@ -76,8 +76,9 @@ def main(root: Path, set_path: Path, argv: list[str]) -> int:
             rt.close()
 
 
-def from_tree(root: Path, tree: Path, argv: list[str]) -> int:
-    """Build `tree`'s units over the project's set, then run `argv` on that dev set with the built core."""
+def from_tree(root: Path, tree: Path, argv: list[str], entry: str = "echo.boot") -> int:
+    """Build `tree`'s units over the project's set, then run `argv` on that dev set with the built core (`entry`:
+    the tree-internal module, echo.boot unless a private entry point)."""
     try:
         set_path, core_py = trees.dev_set(root, tree)
     except EchoError as e:
@@ -85,7 +86,11 @@ def from_tree(root: Path, tree: Path, argv: list[str]) -> int:
         return 1
     env = {**os.environ, "PYTHONPATH": str(core_py), "PYTHONDONTWRITEBYTECODE": "1", "ECHO_BUILD": str(set_path)}
     env.pop("ECHO_FROM", None)
-    return subprocess.run([*python_m("echo.boot"), str(root), str(set_path), *argv], env=env).returncode
+    if entry == "echo.boot":
+        cmd = [*python_m("echo.boot"), str(root), str(set_path), *argv]
+    else:
+        cmd = [*python_m(entry), str(root), str(set_path), *argv]
+    return subprocess.run(cmd, env=env).returncode
 
 
 if __name__ == "__main__":

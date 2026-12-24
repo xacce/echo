@@ -20,7 +20,7 @@ The rules every part of echo is built on. Schemas: `unit.schema.json`, `pin.sche
 | point | a named extension slot a unit offers: `<owner>:<point>` |
 | contribution | what a unit gives to another unit's point; id `<unit>:<id>` |
 | store (data) | a named data location a unit owns: `<unit>:<store>`, scope git, clone or machine |
-| release | a GitHub Release of the echo repo: every artifact + `manifest.json`, built locally by `echo release` |
+| release | a GitHub Release of the echo repo: every artifact + `manifest.json`, built locally by `versions make` (or `echo release`) |
 
 ## Places
 
@@ -57,4 +57,4 @@ The rules every part of echo is built on. Schemas: `unit.schema.json`, `pin.sche
 | run your own tree | `--from <tree>` (a dev build) |
 | test | `echo test [unit]`, temporary `ECHO_HOME` and project |
 | verify everything | `echo check`, the same run in the PR check |
-| release echo | in the echo repo: `versions make` (the version from the `changes/` notes, the tag), then `echo release` publishes the tag, by the owner |
+| release echo | in the echo repo: `versions make` on staging (the version from the `changes/` notes, the tag, its GitHub Release through the local `versions:published` handler); `echo release [VERSION]` by hand finishes or republishes one behind the owner's gate |

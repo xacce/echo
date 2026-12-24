@@ -50,6 +50,12 @@
         "run": "repo:new_version"
       }
     ],
+    "versions:published": [
+      {
+        "id": "release",
+        "run": "repo:publish"
+      }
+    ],
     "catalog:bindings": [
       {
         "id": "binding-code-review-any-merge",

@@ -100,6 +100,13 @@ class TestingTests(TestCase):
         with self.assertRaisesRegex(EchoError, "no unit zz"):
             self.face("--list", "zz")
 
+    def test_a_root_not_in_its_resolved_form_lists_the_same_files(self):
+        # a root reached by another spelling (`..`, a link, a Windows 8.3 short name) is still the files' root
+        root = self.p.root / "bundles" / ".."
+        self.assertNotEqual(root, root.resolve())
+        listed = testing.Tree(root, common_dir(self.p.root)).list(["c"])
+        self.assertEqual([(t["id"], t["file"]) for t in listed], [("c/alone", "bundles/c/unit.json")])
+
     def test_discovery_failures_are_marked_incomplete_but_ordinary_skips_are_complete(self):
         self.p.write("bundles/b/tests/test_skipmod.py", "import unittest\nraise unittest.SkipTest('optional dep')\n")
         self.p.write("bundles/b/tests/test_skip_method.py",

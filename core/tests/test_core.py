@@ -69,6 +69,33 @@ class BuildTests(Tmp):
         self.assertEqual(build.verify(out), h)
         self.assertTrue((out / "py" / "echo_ext" / "x" / "m.py").is_file())
 
+    def test_a_transient_windows_lock_delays_artifact_publication(self):
+        u = units.read(unit_dir(self.tmp, {"name": "x"}))
+        denied = PermissionError("access denied")
+        denied.winerror = 5
+        replace = build.os.replace
+
+        def locked_once(src, dest):
+            if publish.call_count == 1:
+                raise denied
+            replace(src, dest)
+
+        with mock.patch.object(build.os, "replace", side_effect=locked_once) as publish:
+            h, out = build.build(u, {"x": u}, set(), self.tmp / "store")
+        self.assertEqual(build.verify(out), h)
+
+    def test_a_persistent_windows_lock_fails_and_cleans_up_the_build(self):
+        u = units.read(unit_dir(self.tmp, {"name": "x"}))
+        denied = PermissionError("access denied")
+        denied.winerror = 5
+        with mock.patch.object(build.os, "replace", side_effect=denied) as publish, mock.patch.object(build.time, "sleep"):
+            with self.assertRaises(PermissionError):
+                build.build(u, {"x": u}, set(), self.tmp / "store")
+        self.assertGreater(publish.call_count, 1)
+        tmp, dest = publish.call_args.args
+        self.assertFalse(tmp.exists())
+        self.assertFalse(dest.exists())
+
     def _build_refused(self, times: int, meanwhile=None):
         """Build a unit while the rename into place is refused `times` times (Windows: something holds a file of the
         temp dir open for a moment); `meanwhile(src, dst)` runs at each refusal. Returns (build's result or the error

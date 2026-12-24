@@ -193,9 +193,10 @@ def _put(tmp: Path, dest: Path) -> None:
             os.replace(tmp, dest)
             return
         except OSError as e:
-            if dest.is_dir():
+            if dest.is_dir():  # another builder won the race with the same contents
                 return
-            if not isinstance(e, PermissionError) or attempt == RENAME_TRIES:
+            retryable = isinstance(e, PermissionError) or getattr(e, "winerror", None) in (5, 32)
+            if not retryable or attempt == RENAME_TRIES:
                 raise
         time.sleep(0.05)
 

@@ -13,13 +13,15 @@ another commit is refused before anything is published.
 """
 import io
 import json
+import os
 import re
 import subprocess
 import tempfile
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
-from . import build, schema, sets, trees
+from . import build, schema, sets, stores, trees
 from .errors import EchoError
 from .host import gh_command, git, owner_confirm
 
@@ -34,11 +36,15 @@ USAGE = "usage: release [VERSION] | release check [REV] [--since BASE]"
 # assets -------------------------------------------------------------------------------------------------------------
 
 def pack(artifact: Path) -> bytes:
-    """An artifact directory as a zip with fixed timestamps: the same artifact gives the same bytes."""
+    """An artifact directory as a zip with fixed timestamps and Unix metadata, entries in POSIX path order: the
+    same artifact gives the same bytes on every platform."""
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p in sorted(q for q in artifact.rglob("*") if q.is_file()):
+        files = sorted((q for q in artifact.rglob("*") if q.is_file()),
+                       key=lambda q: q.relative_to(artifact).as_posix())
+        for p in files:
             info = zipfile.ZipInfo(p.relative_to(artifact).as_posix(), date_time=(1980, 1, 1, 0, 0, 0))
+            info.create_system = 3  # Unix, never the host's platform metadata
             info.external_attr = 0o644 << 16
             zf.writestr(info, p.read_bytes(), zipfile.ZIP_DEFLATED)
     return out.getvalue()
@@ -211,13 +217,24 @@ def changes(prev: dict | None, found: dict, notes: dict, prev_tag: str | None) -
 
 # the release --------------------------------------------------------------------------------------------------------
 
+def github_repo(root: Path) -> str | None:
+    """The `owner/name` of origin when origin is a GitHub URL, else None."""
+    url = git(root, "remote", "get-url", "origin")
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
+    return m.group(1) if m else None
+
+
 class Gh:
     def __init__(self, root: Path):
         self.root = root
+        self.repo = github_repo(root)
 
     def __call__(self, *args: str) -> subprocess.CompletedProcess:
+        if self.repo and args[:1] == ["release"] and len(args) >= 3:
+            args = (*args[:3], "--repo", self.repo, *args[3:])
+        env = {k: v for k, v in os.environ.items() if k not in ("GH_REPO", "GITHUB_REPOSITORY")}
         return subprocess.run([*gh_command(), *args], cwd=self.root, capture_output=True, text=True,
-                              encoding="utf-8")
+                              encoding="utf-8", env=env)
 
     def published(self, tag: str) -> tuple[bool, dict[str, dict]] | None:
         """(is draft, {asset name: asset}) of the GitHub Release `tag`; None when it is confirmed missing, an
@@ -225,7 +242,7 @@ class Gh:
         r = self("release", "view", tag, "--json", "assets,isDraft")
         if r.returncode != 0:
             said = "\n".join(x for x in (r.stdout.strip(), r.stderr.strip()) if x)
-            if "release not found" in said.lower():
+            if said.strip().lower() == "release not found":
                 return None
             raise EchoError(f"cannot read GitHub Release {tag}: {said or f'exit code {r.returncode}'}")
         try:
@@ -234,6 +251,16 @@ class Gh:
             raise EchoError(f"cannot read GitHub Release {tag}: {e}: {(r.stdout or r.stderr).strip()}")
         return bool(doc.get("isDraft")), {a["name"]: a for a in doc.get("assets", []) if isinstance(a, dict) and "name" in a}
 
+    def download(self, tag: str, names: list[str], dest: Path) -> None:
+        """Download the named assets of `tag` into `dest`."""
+        dest.mkdir(parents=True, exist_ok=True)
+        args = ["release", "download", tag, "--dir", str(dest), "--clobber"]
+        for name in names:
+            args += ["--pattern", name]
+        r = self(*args)
+        if r.returncode != 0:
+            raise EchoError(f"cannot download retained assets of {tag}: {(r.stderr or r.stdout).strip()}")
+
 
 def complete_asset(asset: dict) -> bool:
     """An asset that finished uploading: not a starter placeholder and not empty."""
@@ -241,6 +268,59 @@ def complete_asset(asset: dict) -> bool:
         return False
     size = asset.get("size")
     return size is None or int(size) > 0
+
+
+def asset_digest(asset: dict) -> str | None:
+    digest = asset.get("digest")
+    if isinstance(digest, str) and digest.lower().startswith("sha256:"):
+        return digest.split(":", 1)[1].strip().lower()
+    return None
+
+
+@contextmanager
+def tag_lock(root: Path, tag: str):
+    """Serialize repairs of the same release tag across processes (a file lock outside the worktree)."""
+    common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    release_dir = common / "echo" / "locks" / "release"
+    store = stores.Store("core", "release", {}, release_dir, release_dir / "release.lock")
+    with store.lock(key=tag):
+        yield
+
+
+def verify_retained(gh: Gh, tag: str, retained: dict[str, dict], out: Path, tmp: Path, manifest: Path, sig: Path,
+                    tree: Path) -> None:
+    """Verify every asset kept on GitHub against the signed manifest/local release before publishing: downloaded
+    bytes or their sha256 digest must match; a mismatch stops the publication."""
+    if not retained:
+        return
+    local = {n: (out / n).read_bytes() for n in retained}
+    fetched = tmp / "retained"
+    need = []
+    for name in sorted(retained):
+        want = build.sha(local[name])
+        got = asset_digest(retained[name])
+        if got is None:
+            need.append(name)
+        elif name == "manifest.json.sig":
+            if got != want:
+                need.append(name)  # verify its signature over the manifest below
+        elif got != want:
+            raise EchoError(f"retained asset {name} of {tag} does not match the release: sha256 {got[:12]}, "
+                            f"expected {want[:12]}")
+    if need:
+        gh.download(tag, need, fetched)
+    for name in need:
+        data = (fetched / name).read_bytes()
+        if name == "manifest.json.sig":
+            verify(local["manifest.json"], data, tree / SIGNERS)
+        elif build.sha(data) != build.sha(local[name]):
+            raise EchoError(f"retained asset {name} of {tag} does not match the release: "
+                            f"sha256 {build.sha(data)[:12]}, expected {build.sha(local[name])[:12]}")
+    doc = json.loads(local["manifest.json"])
+    for entry in [doc["core"], *doc["units"].values()]:
+        data = (out / entry["asset"]).read_bytes()
+        if build.sha(data) != entry["sha256"]:
+            raise EchoError(f"release asset {entry['asset']} does not match its manifest checksum")
 
 
 def remote_tag(root: Path, tag: str) -> tuple[bool, str]:
@@ -340,7 +420,7 @@ def _publish(rt, wanted: str | None, commit: str | None, agreed: bool, confirm=o
         raise EchoError(f"origin has {tag} at {remote_commit[:12]}, not {commit[:12]} (this clone's tag): "
                         "nothing was done")
     gh = Gh(root)
-    with tempfile.TemporaryDirectory(prefix="echo-release-") as tmp_:
+    with tag_lock(root, tag), tempfile.TemporaryDirectory(prefix="echo-release-") as tmp_:
         tmp = Path(tmp_)
         tree, found, prev_tag, found_notes, changed = releasable(root, commit, tmp, below=tag)
         state = gh.published(tag)
@@ -360,6 +440,7 @@ def _publish(rt, wanted: str | None, commit: str | None, agreed: bool, confirm=o
         else:
             missing, broken = set(names), set()
         upload = missing | broken
+        retained = {n: published_assets[n] for n in names if existing and n not in upload}
         lines = [f"publish echo {version} ({tag} at {commit[:12]}, since {prev_tag or 'the start'}):",
                  *(f"  {c}" for c in changed),
                  f"  push {tag} to origin" + (" (there already)" if on_origin else ""),
@@ -383,6 +464,7 @@ def _publish(rt, wanted: str | None, commit: str | None, agreed: bool, confirm=o
         core_entry = json.loads(manifest.read_text(encoding="utf-8"))["core"]
         (out / "get-echo.py").write_text(get_echo(tree, version, core_entry, _releases_url(root)), encoding="utf-8",
                                          newline="\n")
+        verify_retained(gh, tag, retained, out, tmp / "retained", manifest, sig, tree)
         notes_file = tmp / "notes.md"
         notes_file.write_text(body(version, found_notes, [u.name for u in members]), encoding="utf-8", newline="\n")
         if agreed and confirm is owner_confirm:
@@ -399,15 +481,18 @@ def _publish(rt, wanted: str | None, commit: str | None, agreed: bool, confirm=o
             if r.returncode != 0:
                 raise EchoError(f"the push of {tag} failed: {(r.stderr or r.stdout).strip()}\n  fix it, then "
                                 f"`versions publish {version} {commit}` or `echo release {version}` again")
-        files = [str(out / n) for n in sorted(upload if existing else names)]
         if not existing:
+            files = [str(out / n) for n in sorted(names)]
             r = gh("release", "create", tag, "--verify-tag", "--title", tag, "--notes-file", str(notes_file), *files)
             if r.returncode != 0:
                 raise EchoError(f"{tag} is on origin, the GitHub Release failed: {(r.stderr or r.stdout).strip()}\n"
                                 f"  `versions publish {version} {commit}` or `echo release {version}` again publishes it")
         else:
-            if files:
-                r = gh("release", "upload", tag, *(["--clobber"] if broken else []), *files)
+            for group, clobber in ((missing, False), (broken, True)):
+                if not group:
+                    continue
+                files = [str(out / n) for n in sorted(group)]
+                r = gh("release", "upload", tag, *(["--clobber"] if clobber else []), *files)
                 if r.returncode != 0:
                     raise EchoError(f"{tag} is on origin, the GitHub Release failed: {(r.stderr or r.stdout).strip()}\n"
                                     f"  `versions publish {version} {commit}` or `echo release {version}` again "
@@ -460,9 +545,8 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
 
 def _releases_url(root: Path) -> str:
     """Where the release's assets are downloaded from: origin's GitHub releases."""
-    url = git(root, "remote", "get-url", "origin")
-    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
-    if not m:
+    repo = github_repo(root)
+    if not repo:
         from .install import RELEASES
         return RELEASES
-    return f"https://github.com/{m.group(1)}/releases/download"
+    return f"https://github.com/{repo}/releases/download"

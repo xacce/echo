@@ -1,17 +1,19 @@
 """echo release: an echo source repo (the core under test + a small bundle) with a bare origin, a release key and a
 gh stand-in that keeps Releases in a folder; get-echo.py installs such a release on a new machine."""
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 from echo import build, install, release, trees, units
 from echo.errors import EchoError
 from echo.testkit import TestCase, environ, under_test
 
-FAKE_GH = """import json, os, shutil, sys
+FAKE_GH = """import hashlib, json, os, shutil, sys
 from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as f:
@@ -20,10 +22,14 @@ if os.environ.get("FAKE_GH_ENV_LOG"):
     with open(os.environ["FAKE_GH_ENV_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps({"args": args, "token": os.environ.get("GH_TOKEN"),
                             "owner": os.environ.get("ECHO_OWNER"),
-                            "consent": os.environ.get("ECHO_RELEASE_CONSENT")}) + "\\n")
+                            "consent": os.environ.get("ECHO_RELEASE_CONSENT"),
+                            "repo_env": os.environ.get("GH_REPO")}) + "\\n")
 if args[:2] == ["auth", "token"]:
     if os.environ.get("FAKE_GH_NO_AUTH"):
-        sys.exit("not logged in")
+        if os.environ.get("FAKE_GH_NO_AUTH_OUT"):
+            print(os.environ["FAKE_GH_NO_AUTH_OUT"])
+        msg = os.environ.get("FAKE_GH_NO_AUTH_MSG")
+        sys.exit(msg if msg else 1)
     print(os.environ.get("FAKE_GH_TOKEN", "token-" + args[-1]))
     sys.exit(0)
 fail = os.environ.get("FAKE_GH_FAIL")
@@ -34,6 +40,15 @@ if fail == "1" or (fail == "create" and args[:2] in (["release", "create"], ["re
     sys.exit(message)
 d = Path(os.environ["FAKE_GH_RELEASES"])
 url = "https://github.com/x/echo/releases/tag/"
+def values(rest, flag):
+    out = []
+    for i, a in enumerate(rest):
+        if a == flag and i + 1 < len(rest):
+            out.append(rest[i + 1])
+    return out
+def files_of(rest):
+    return [a for i, a in enumerate(rest)
+            if not a.startswith("-") and not (i > 0 and rest[i - 1] in ("--repo", "--dir", "--pattern"))]
 if args[:2] == ["release", "view"]:
     if os.environ.get("FAKE_GH_VIEW_ERROR"):
         sys.exit(os.environ["FAKE_GH_VIEW_ERROR"])
@@ -42,13 +57,28 @@ if args[:2] == ["release", "view"]:
     assets = []
     for p in (d / args[2]).iterdir():
         size = p.stat().st_size
-        assets.append({"name": p.name, "size": size, "state": "uploaded" if size else "starter"})
+        a = {"name": p.name, "size": size, "state": "uploaded" if size else "starter"}
+        if not os.environ.get("FAKE_GH_NO_DIGEST"):
+            a["digest"] = "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
+        assets.append(a)
     print(json.dumps({"assets": assets, "isDraft": (d / (args[2] + ".draft")).exists()}))
+    sys.exit(0)
+if args[:2] == ["release", "download"]:
+    rest = args[3:]
+    dest = Path(values(rest, "--dir")[0])
+    dest.mkdir(parents=True, exist_ok=True)
+    src = d / args[2]
+    if not src.is_dir():
+        sys.exit("release not found")
+    patterns = values(rest, "--pattern") or ["*"]
+    for pat in patterns:
+        for p in src.glob(pat):
+            shutil.copyfile(p, dest / p.name)
     sys.exit(0)
 if args[:2] == ["release", "edit"]:
     if os.environ.get("FAKE_GH_EDIT_ERROR"):
         sys.exit(os.environ["FAKE_GH_EDIT_ERROR"])
-    if args[3:] == ["--draft=false"]:
+    if "--draft=false" in args[3:]:
         (d / (args[2] + ".draft")).unlink(missing_ok=True)
     print(url + args[2])
     sys.exit(0)
@@ -60,7 +90,7 @@ if args[:2] == ["release", "create"]:
     shutil.copyfile(args[i + 1], d / (args[2] + ".notes.md"))
     files = args[i + 2:]
 else:
-    files = [a for a in args[3:] if a != "--clobber"]
+    files = files_of(args[3:])
 for f in files:
     shutil.copy(f, d / args[2])
 print(url + args[2])
@@ -235,12 +265,23 @@ class ReleaseTests(TestCase):
         self.assertFalse(self.on_origin("v0.1.0"))
         self.assertFalse(any(a == ["release", "create"] for a in self.gh_calls()))
         for said in ("Get https://api.github.com/repos/x/y/releases/tags/v0.1.0: dial tcp: lookup: no such host",
-                     "HTTP 404: Not Found (https://api.github.com/repos/x/y/releases/tags/v0.1.0)"):
+                     "HTTP 404: Not Found (https://api.github.com/repos/x/y/releases/tags/v0.1.0)",
+                     "proxy error: release not found in cache (HTTP 503)"):
             with environ({"FAKE_GH_VIEW_ERROR": said}):
                 with self.assertRaisesRegex(EchoError, "cannot read GitHub Release v0.1.0"):
                     self.release()
         self.assertFalse(self.on_origin("v0.1.0"))
         self.assertFalse(any(a == ["release", "create"] for a in self.gh_calls()))
+
+    def test_artifact_zipping_is_identical_across_platforms(self):
+        artifact = self.p.root / "core"
+        data = release.pack(artifact)
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            infos = zf.infolist()
+            names = [i.filename for i in infos]
+            self.assertEqual(names, sorted(names))
+            self.assertTrue(all(i.create_system == 3 for i in infos), [i.create_system for i in infos])
+        self.assertEqual(data, release.pack(artifact))
 
     def test_no_tag_or_no_yes_nothing_is_published(self):
         with self.assertRaisesRegex(EchoError, "no version tag in HEAD: a version is made by `versions make`"):
@@ -600,3 +641,83 @@ class RepoPublishTests(TestCase):
         self.assertEqual(len(uploads), 1, actions)
         self.assertIn("--clobber", uploads[0])
         self.assertEqual([Path(x).name for x in uploads[0][4:]], ["get-echo.py"])
+
+    def test_missing_files_and_placeholders_are_uploaded_separately(self):
+        env = self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog))
+        r = self.p.run("versions", "make", "--bump", "minor", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        head = self.p.git("rev-parse", "HEAD")
+        release_dir = self.releases / "v0.1.0"
+        core_zip = next(release_dir.glob("core-*.zip"))
+        (release_dir / "get-echo.py").unlink()
+        core_zip.write_bytes(b"")
+        before = len(self.release_actions())
+        r = self.p.run("versions", "publish", "0.1.0", head, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((release_dir / "get-echo.py").is_file())
+        self.assertGreater(core_zip.stat().st_size, 0)
+        actions = self.release_actions()[before:]
+        uploads = [a for a in actions if a[:2] == ["release", "upload"]]
+        self.assertEqual(len(uploads), 2, actions)
+        plain = next(a for a in uploads if "--clobber" not in a)
+        clobber = next(a for a in uploads if "--clobber" in a)
+        self.assertEqual([Path(x).name for x in plain[3:]], ["get-echo.py"])
+        self.assertEqual([Path(x).name for x in clobber[4:]], [core_zip.name])
+
+    def test_a_retained_asset_mismatch_stops_publication(self):
+        env = self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog))
+        r = self.p.run("versions", "make", "--bump", "minor", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        head = self.p.git("rev-parse", "HEAD")
+        release_dir = self.releases / "v0.1.0"
+        manifest = (release_dir / "manifest.json").read_bytes()
+        sig = release_dir / "manifest.json.sig"
+        saved_sig = sig.read_bytes()
+        (release_dir / "manifest.json").write_text('{"made": "up"}\n', encoding="utf-8", newline="\n")
+        sig.unlink()
+        (self.releases / "v0.1.0.draft").write_text("", encoding="utf-8")
+        r = self.p.run("versions", "publish", "0.1.0", head, env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("retained asset manifest.json of v0.1.0 does not match", r.stderr)
+        self.assertFalse(sig.exists())
+        self.assertTrue((self.releases / "v0.1.0.draft").exists())
+        (release_dir / "manifest.json").write_bytes(manifest)
+        sig.write_bytes(saved_sig)
+        core_zip = next(release_dir.glob("core-*.zip"))
+        core_zip.write_bytes(core_zip.read_bytes() + b"x")
+        r = self.p.run("versions", "publish", "0.1.0", head, env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"retained asset {core_zip.name} of v0.1.0 does not match", r.stderr)
+        self.assertTrue((self.releases / "v0.1.0.draft").exists())
+
+    def test_gh_release_commands_use_the_origin_repository(self):
+        self.p.git("remote", "set-url", "origin", "https://github.com/owner/echo.git")
+        gh = release.Gh(self.p.root)
+        with environ({"GH_REPO": "other/fork", "FAKE_GH_ENV_LOG": str(self.envlog)}):
+            gh("release", "view", "v0.1.0", "--json", "assets,isDraft")
+        calls = [json.loads(x) for x in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls[-1][:3], ["release", "view", "v0.1.0"])
+        self.assertEqual(calls[-1][3:5], ["--repo", "owner/echo"])
+        entries = self.gh_entries()
+        self.assertIsNone(entries[-1]["repo_env"])
+
+    def test_a_login_failure_hides_raw_credential_output(self):
+        r = self.p.run("versions", "make", "--bump", "minor",
+                       env=self.repo_env(FAKE_GH_NO_AUTH="1", FAKE_GH_NO_AUTH_OUT="standin-secret-xyz"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("versions:published failed", r.stderr)
+        self.assertIn("gh: account echo-bot", r.stderr)
+        self.assertIn("not logged in", r.stderr)
+        self.assertNotIn("standin-secret-xyz", r.stdout + r.stderr)
+        self.assertFalse((self.releases / "v0.1.0").exists())
+
+    def test_retained_assets_are_checked_by_download_without_digests(self):
+        env = self.repo_env(FAKE_GH_ENV_LOG=str(self.envlog), FAKE_GH_NO_DIGEST="1")
+        r = self.p.run("versions", "make", "--bump", "minor", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        head = self.p.git("rev-parse", "HEAD")
+        (self.releases / "v0.1.0" / "get-echo.py").unlink()
+        r = self.p.run("versions", "publish", "0.1.0", head, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((self.releases / "v0.1.0" / "get-echo.py").is_file())
+        self.assertTrue(any(a[:2] == ["release", "download"] for a in self.release_actions()))

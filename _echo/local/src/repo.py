@@ -67,8 +67,14 @@ def publish(api, payload: dict) -> None:
     try:
         account = gh.env(api)
     except api.EchoError as e:
-        raise api.EchoError(_clean(str(e), os.environ.get("GH_TOKEN", ""))) from None
+        text = str(e)
+        first = text.splitlines()[0] if text else ""
+        if "not logged in" in first:
+            raise api.EchoError(first) from None  # keep the account error, drop raw auth output
+        raise api.EchoError(_clean(text, os.environ.get("GH_TOKEN", ""))) from None
     env = api.env()
+    for name in ("GH_REPO", "GITHUB_REPOSITORY"):
+        env.pop(name, None)
     token = account.get("GH_TOKEN", "")
     if token:
         env["GH_TOKEN"] = token

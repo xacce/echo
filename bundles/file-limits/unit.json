@@ -2,7 +2,7 @@
  "name": "file-limits",
  "description": "A source file has at most max_lines lines; the line counting the other limits build on.",
  "api": 2,
- "requires": {"script-gates": ">=1"},
+ "requires": {"script-gates": ">=2"},
  "exports": {"modules": ["lines"]},
  "commands": {"gate": "gate:run"},
  "settings": {

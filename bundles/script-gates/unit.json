@@ -1,12 +1,12 @@
 {
  "name": "script-gates",
  "description": "Gates that are scripts: a validator is a passport and a Python script, and `gates run` runs it. No agents, no login.",
- "api": 1,
- "requires": {"gates": ">=2"},
+ "api": 2,
+ "requires": {"gates": ">=3"},
  "points": {
   "validators": {
    "mode": "data", "dir": "script-validators",
-   "description": "Script validators. One is two files right in script-validators/ of a unit (the project's: _echo/local/script-validators/): <name>.json, its passport, and <name>.py; nothing is written in unit.json. A name is given by one unit only. Subfolders and other files are the scripts' own. Passport: `kinds` (the rules it checks), `grades` (the grades it gives, A the gravest), `description`; optional `extensions` (only files with these endings; none: files of every kind) and `exclude` (paths it never gets; a path, a folder or a glob from the root, . is the root, * crosses folders, **/ is any number of folders, none too). The script runs with echo's Python in the project root. stdin: JSON {root, entries: [{path, ranges}], all_files, settings}; `ranges` null is the whole file, `settings` is configure.script-gates.validators.<name>.settings. stdout: one violation a line, JSON {path, line (optional), kind, grade, why}, `path` as in all_files; anything else it prints goes to stderr. It exits 0, also with violations. A crash, a timeout or a bad record makes the run incomplete; the valid records are kept."
+   "description": "Script validators. One is two files right in script-validators/ of a unit (the project's: _echo/local/script-validators/): <name>.json, its passport, and <name>.py; nothing is written in unit.json. A name is given by one unit only. Subfolders and other files are the scripts' own. Passport: `kinds` (the rules it checks), `grades` (the grades it gives, A the gravest), `description`; optional `extensions` (only files with these endings; none: files of every kind) and `exclude` (paths it never gets; a path, a folder or a glob from the root, . is the root, * crosses folders, **/ is any number of folders, none too). The script runs with echo's Python in the project root. stdin: JSON {root, entries: [{path, ranges}], all_files, settings}; `ranges` null is the whole file, `settings` is configure.script-gates.validators.<name>.settings. stdout: one violation a line, JSON {path, line (optional), kind, grade, why, inputs (optional, the selected files behind a group finding)}, `path` as in all_files; anything else it prints goes to stderr. It exits 0, also with violations. A crash, a timeout or a bad record makes the run incomplete; the valid records are kept."
   }
  },
  "contrib": {

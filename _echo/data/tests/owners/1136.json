@@ -1,0 +1,14 @@
+{
+ "task": 1136,
+ "chain": "chain/release-publish",
+ "areas": [],
+ "tests": [
+  "echo:core/test_release.RepoPublishTests.test_a_caller_core_older_than_the_tree_still_publishes",
+  "echo:core/test_release.RepoPublishTests.test_a_gh_failure_keeps_its_cause_without_the_token",
+  "echo:core/test_release.RepoPublishTests.test_a_plain_release_is_still_refused_without_a_terminal_or_echo_owner",
+  "echo:core/test_release.RepoPublishTests.test_a_refused_push_fails_the_handler_with_its_cause_and_no_token",
+  "echo:core/test_release.RepoPublishTests.test_no_release_key_fails_the_handler_with_its_cause",
+  "echo:core/test_release.RepoPublishTests.test_published_already_succeeds_and_missing_assets_are_uploaded",
+  "echo:core/test_release.RepoPublishTests.test_versions_make_publishes_the_version_with_every_asset"
+ ]
+}

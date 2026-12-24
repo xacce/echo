@@ -7,15 +7,23 @@ from echo.testkit import STAND_COMMANDS, STAND_PY, TestCase, stand_registry
 PROFILE = {"grades": ["A", "B"], "kinds": ["DROP", "HIDE"], "sources": ["input"]}
 FILE = "src/два слова.cs"
 AGENT = r'''
-import json, re, sys
+import json, os, re, sys, time
 from pathlib import Path
 
 text = sys.stdin.read()
-assert "Review the input." in text
+mode = os.environ.get("REVIEW_MODE")
 out = Path(re.search(r"^OUT: (.+)$", text, re.M)[1].strip())
 own = re.findall(r"^- (.+)$", text.split("OWN:")[-1].split("OUT: ")[0], re.M)
 lines = json.loads(re.search(r"^LINES: (.+)$", text, re.M)[1])
 assert sorted(lines) == sorted(own)
+if mode == "change":
+    Path(own[0]).write_text("changed\n", encoding="utf-8")
+if mode == "missing":
+    sys.exit(0)
+if mode == "hang":
+    with open(os.environ["STARTS"], "a") as f:
+        f.write("x")
+    time.sleep(60)
 records = []
 for path in own:
     source = Path(path).read_text(encoding="utf-8").splitlines()
@@ -23,17 +31,27 @@ for path in own:
         for n in range(first, last + 1):
             records.append(dict(type="problem", grade="A", kind="DROP", source="input", path=path,
                                 line=n, check=source[n-1], reachable="parse", why="value lost"))
-records.append(dict(type="summary", candidates=len(records), problems=len(records), keep=0, normal=0, findings=0))
+if mode == "kinds":
+    records.extend([dict(records[0], grade="B"), dict(records[0], kind="HIDE")])
+if mode == "reject" or (mode == "flaky" and not out.with_suffix(".try1.jsonl").exists()):
+    records.extend([dict(records[0], check="absent"), dict(records[0], path="outside.cs"), {"type": []}])
+if mode == "copy":
+    assert "AMBIGUOUS-FAILURE" in text
+    records[0].update(kind="AMBIGUOUS-FAILURE", source="external input", line=1, check="one", returns=[2, 4])
+if mode != "summary":
+    records.append(dict(type="summary", candidates=len(records), problems=len(records), keep=0, normal=0, findings=0))
 out.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+if mode == "fail":
+    sys.exit(5)
 '''
 
 
 class PromptGates(TestCase):
     tags = ("cpu-low", "disk-low")
 
-    def start(self, profile=PROFILE, files=None, **settings):
+    def start(self, profile=PROFILE, files=None, extra=None, **settings):
         cfg = {"models": [{"model_tag": "review"}], "retries": 0, **settings}
-        self.p = self.project(units=["llm-gates"], local={
+        self.p = self.project(units=["llm-gates"], extra=extra, local={
             "requires": {"llm-gates": ">=1"}, "configure": {"llm-gates": cfg}, "commands": STAND_COMMANDS},
             files={"_echo/local/src/stand.py": STAND_PY, "_echo/local/stand/review.py": AGENT,
                    "_echo/local/llm-gates/check.md": "Review the input.",
@@ -55,3 +73,93 @@ class PromptGates(TestCase):
         self.assertEqual(["check"], doc["validators"])
         self.assertEqual([1, 4, 5, 6], [v["line"] for v in doc["violations"]])
         self.assertEqual(2, len(list(self.out.rglob("*.jsonl"))))
+
+    def test_bundle_and_script_share_a_report_even_if_local_passport_is_broken(self):
+        bundle = self.temp_root() / "rules"
+        (bundle / "llm-gates").mkdir(parents=True)
+        (bundle / "llm-gates/rule.json").write_text(json.dumps(PROFILE), encoding="utf-8")
+        (bundle / "llm-gates/rule.md").write_text("Review the input.", encoding="utf-8")
+        (bundle / "unit.json").write_text(json.dumps({
+            "name": "rules", "description": "Review inputs.", "api": 1, "requires": {"llm-gates": ">=1"}}),
+            encoding="utf-8")
+        script = self.temp_root() / "script"
+        (script / "src").mkdir(parents=True)
+        (script / "unit.json").write_text(json.dumps({
+            "name": "script", "description": "Report a word.", "api": 1, "requires": {"gates": ">=1"},
+            "contrib": {"gates:kinds": [{"id": "words", "run": "words:run"}]}}), encoding="utf-8")
+        (script / "src/words.py").write_text("""
+def run(api, payload):
+    v = dict(validator="words", path=payload["entries"][0]["path"], kind="word", grade="B", why="long")
+    return dict(validators=["words"], violations=[v], unchecked=[])
+""", encoding="utf-8")
+        self.start(extra=[bundle, script], files={"_echo/local/llm-gates/check.json": "{"})
+        doc = self.gates(FILE + ":1-1", code=11)
+        self.assertEqual(["check"], [u["validator"] for u in doc["unchecked"]])
+        self.assertEqual(["rule", "words"], [v["validator"] for v in doc["violations"]])
+
+    def test_whole_file_split_and_two_kinds_survive_in_project_output(self):
+        self.start(max_lines=3)
+        self.out = self.p.root / "artifacts"
+        doc = self.gates(FILE, REVIEW_MODE="kinds")
+        self.assertEqual(2, len(list(self.out.rglob("*.jsonl"))))
+        self.assertEqual([1, 4], [v["line"] for v in doc["violations"] if v["kind"] == "HIDE"])
+        self.assertEqual(["A"] * 8, [v["grade"] for v in doc["violations"]])
+
+    def test_analysis_profile_copied_unchanged_can_report_the_function_head(self):
+        profile = Path(__file__).resolve().parents[2] / "analysis/analysis-profiles"
+        self.start(files={f"_echo/local/llm-gates/copied{ext}":
+                          (profile / ("defensive-checks" + ext)).read_text(encoding="utf-8")
+                          for ext in (".md", ".json")})
+        doc = self.gates(FILE + ":4-4", "--only", "copied", REVIEW_MODE="copy")
+        self.assertEqual(["copied"], doc["validators"])
+        self.assertEqual([1], [v["line"] for v in doc["violations"]])
+
+    def test_passport_replaces_defaults_project_narrows_and_disables(self):
+        self.start({**PROFILE, "extensions": [".rift"], "exclude": []},
+                   {"src/Tests/a.rift": "abc", "src/b.rift": "bad", "other/c.rift": "bad",
+                    "_echo/local/llm-gates/disabled.json": "broken", "_echo/local/llm-gates/disabled.md": "skip"},
+                   validators={"check": {"paths": ["src"], "exclude": ["src/b.rift"],
+                                         "models": [{"model_tag": "review"}]}, "disabled": {"off": True}},
+                   models=[{"model_tag": "unknown"}])
+        doc = self.gates("src", "other")
+        self.assertEqual(["check"], doc["validators"])
+        self.assertEqual(["src/Tests/a.rift"], [v["path"] for v in doc["violations"]])
+
+    def test_no_matching_files_still_answers_for_the_name(self):
+        self.start(files={"Tests/a.cs": "test", "src/a.rift": "ignored"})
+        doc = self.gates("Tests", "src/a.rift", code=0)
+        self.assertEqual(["check"], doc["validators"])
+        self.assertFalse(list(self.out.rglob("jobs.json")))
+
+    def test_retries_rejected_majority_and_retains_final_valid_records(self):
+        self.start(retries=1)
+        doc = self.gates(FILE + ":1-1", code=11, REVIEW_MODE="reject")
+        self.assertIn("rejected 3 of 4", doc["unchecked"][0]["why"])
+        self.assertEqual(1, len(doc["violations"]))
+        self.assertEqual(2, len(list(self.out.rglob("*.jsonl"))))
+
+    def test_successful_retry_replaces_bad_output(self):
+        self.start(retries=1)
+        doc = self.gates(FILE + ":1-1", REVIEW_MODE="flaky")
+        self.assertEqual([], doc["unchecked"])
+        self.assertEqual(2, len(list(self.out.rglob("*.jsonl"))))
+
+    def test_agent_failures_are_incomplete(self):
+        self.start()
+        for mode, why in [("missing", "no output"), ("summary", "no summary"), ("fail", "agent exit code")]:
+            with self.subTest(mode=mode):
+                doc = self.gates(FILE + ":1-1", code=11, REVIEW_MODE=mode)
+                self.assertIn(why, doc["unchecked"][0]["why"])
+
+    def test_timeout_is_not_retried(self):
+        self.start(timeout=10, retries=1)
+        starts = self.p.tmp / "starts"
+        doc = self.gates(FILE, code=11, REVIEW_MODE="hang", STARTS=str(starts))
+        self.assertIn("timed out", doc["unchecked"][0]["why"])
+        self.assertEqual("x", starts.read_text())
+
+    def test_change_even_to_an_already_modified_file_is_incomplete(self):
+        self.start()
+        self.p.write(FILE, "dirty\n")
+        doc = self.gates(FILE, code=11, REVIEW_MODE="change")
+        self.assertIn("changed the working tree", doc["unchecked"][0]["why"])

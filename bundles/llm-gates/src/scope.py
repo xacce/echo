@@ -84,4 +84,3 @@ def split(root, entries, limit):
             packed.append((size, lines))
     for _, lines in packed:
         yield lines
-

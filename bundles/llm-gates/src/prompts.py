@@ -1,5 +1,7 @@
 """llm-gates:validators supplies files. gates:kinds gets the answers of the enabled validators."""
+import hashlib
 import json
+import subprocess
 from pathlib import Path, PurePosixPath
 
 from echo_ext.agents import client as agents
@@ -51,6 +53,40 @@ def _jobs(root, entries, prompt, cfg, settings, folder):
                    "timeout": cfg["timeout"], "log": str(folder / f"{jid}.log")}, lines
 
 
+def _snapshot(root, folder):
+    """Include dirty contents: a second edit need not change git's two status letters.
+
+    With --out inside the project, the agent's own output and logs are expected writes.
+    """
+    status = subprocess.run(["git", "status", "--porcelain=v2", "--branch", "--no-renames", "-z",
+                             "--untracked-files=all"], cwd=root, check=True, stdout=subprocess.PIPE)
+    state = {}
+    for row in status.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not row:
+            continue
+        if row.startswith("# "):
+            if row.startswith(("# branch.oid ", "# branch.head ")):
+                state[row.split()[1]] = row
+            continue
+        # Ordinary entries have eight fixed fields, unmerged ten, untracked one.
+        info = row.split(" ", {"1": 8, "u": 10, "?": 1}[row[0]])
+        name = info[-1]
+        path = root / name
+        if name.startswith("_echo/data/") or path.is_relative_to(folder):
+            continue
+        digest = None
+        if path.is_symlink():
+            digest = str(path.readlink())
+        elif path.is_file():
+            h = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    h.update(block)
+            digest = h.digest()
+        state[name] = (info[:-1], digest)
+    return state
+
+
 def _check(api, payload, name, owners, settings, folder, answer):
     prompt, profile = _profile(owners)
     cfg, root = api.settings, api.project.root
@@ -65,7 +101,10 @@ def _check(api, payload, name, owners, settings, folder, answer):
     (folder / "jobs.json").write_text(json.dumps(own, indent=1), encoding="utf-8")
     src = records.Source(root, set(payload["files"]))
     for attempt in range(cfg["retries"] + 1):
-        results, changed = agents.batch(api, jobs, cfg["parallel"], str(root))
+        before = _snapshot(root, folder)
+        results, _ = agents.batch(api, jobs, cfg["parallel"])
+        after = _snapshot(root, folder)
+        changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
         if changed:
             answer["unchecked"].append({"validator": name, "why": "agents changed the working tree: "
                                         + ", ".join(changed)})

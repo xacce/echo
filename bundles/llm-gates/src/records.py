@@ -27,7 +27,11 @@ class Source:
             return None
         if rel not in self.cache:
             f = self.root / rel
-            self.cache[rel] = f.read_text(encoding="utf-8", errors="replace").splitlines() if f.is_file() else None
+            if f.is_file():
+                with f.open(encoding="utf-8", errors="replace", newline="\n") as stream:
+                    self.cache[rel] = stream.readlines()
+            else:
+                self.cache[rel] = None
         return self.cache[rel]
 
     def verify(self, rel: str, line: int, check: str):
@@ -138,4 +142,3 @@ def read(output: Path, schema, src, own):
     if len(rejected) > accepted:
         errors.append(f"rejected {len(rejected)} of {len(rejected) + accepted} records ({rejected[0]})")
     return problems, rejected, errors
-

@@ -143,15 +143,17 @@ version versions made: versions computes the version (semver, the biggest `bump:
 staging branch and the tag, and its local handler runs the tree's internal `echo.publish` entry point
 (`client.py --from TREE --publish VERSION COMMIT`) (so a repo pinned to an older core publishes with its tree's
 release code); the version and commit are arguments, never environment, and validate to an `X.Y.Z` version before
-dispatch. It publishes through pr's `gh_user` account (`echo_ext.pr.gh.env`). Releasing a release task is the owner's
-consent to publish what it makes, no second `yes`. `echo release` has no publication shortcut: it is always behind the
-owner's gate.
+dispatch. It publishes through pr's `gh_user` account (`echo_ext.pr.gh.env`); a login failure keeps the account error
+without raw credential output. Every `gh release` call names the repository derived from origin as `--repo`, so
+`GH_REPO` cannot redirect publication. Releasing a release task is the owner's consent to publish what it makes, no
+second `yes`. `echo release` has no publication shortcut: it is always behind the owner's gate.
 
 `python _echo/client/echo.py release [VERSION]` (default: the last release tag `HEAD` holds) publishes or finishes a
 tag by hand, behind the owner's gate (`api.owner_confirm`); it still refuses without a terminal or `ECHO_OWNER=1`.
-Every unit of the tag's commit (`git archive`: nothing of the worktree) is built once. The tag on origin is resolved
-to its commit (annotated tags peeled) and refused when it is at another commit than the local tag; a failed GitHub
-Release view is an error unless its diagnostic is gh's `release not found`.
+Every unit of the tag's commit (`git archive`: nothing of the worktree) is built once; its zip assets carry fixed
+Unix metadata and POSIX path order so the bytes are the same on every platform. The tag on origin is resolved to its
+commit (annotated tags peeled) and refused when it is at another commit than the local tag; a failed GitHub Release
+view is an error unless its trimmed diagnostic is exactly gh's `release not found`.
 
 1. The last release before it: the highest tag `vX.Y.Z` below it in its history. An echo 1 tag (no
    `core/unit.json` in it) counts for the version only: the release is a first one.
@@ -166,8 +168,10 @@ Release view is an error unless its diagnostic is gh's `release not found`.
    environment: `GH_TOKEN`; the repo's `versions:published` handler sets it from pr's `gh_user`). No GitHub Actions.
 
 The push and the GitHub Release are each made only when missing: after a failure, `versions publish VERSION COMMIT`
-or `echo release VERSION` again finishes it. Only missing assets and failed upload placeholders are uploaded: completed
-assets are left untouched, missing ones without `--clobber`, placeholders selectively with `--clobber`. A complete
+or `echo release VERSION` again finishes it. Repairs of one tag are serialized. Before publishing, retained assets are
+verified (by digest, or by downloading them when no digest is given) together with the replacement files against the
+signed manifest; a mismatch stops the publication. Only missing assets are sent without `--clobber`; confirmed failed
+placeholders are replaced separately, selectively, with `--clobber`, leaving completed assets untouched. A complete
 draft is published (`gh release edit --draft=false`) before success is reported; a Release with every complete asset
 and not a draft: nothing to do. The consent of `versions:published` is for exactly that publication and travels only
 in the tree-internal `--publish VERSION COMMIT` arguments, never in the environment or through `echo release`;

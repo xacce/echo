@@ -8,8 +8,10 @@ clean project, signs a manifest of its artifacts and puts them on a GitHub Relea
 
 A publication that stopped half way is finished by `echo release VERSION` (or `versions publish VERSION COMMIT`)
 again: the push of the tag and the GitHub Release are each made only when missing, only missing or failed placeholder
-assets are uploaded (placeholders replaced selectively), and a draft is published once complete. A tag on origin at
-another commit is refused before anything is published.
+assets are uploaded (missing without `--clobber`, placeholders replaced separately with `--clobber`), and a draft is
+published once complete. Repairs of one tag are serialized; retained assets are verified against the signed manifest
+before anything changes, and a mismatch stops. Every `gh` release call names the repository derived from origin as
+`--repo`, so `GH_REPO` cannot redirect it. A tag on origin at another commit is refused before anything is published.
 """
 import io
 import json

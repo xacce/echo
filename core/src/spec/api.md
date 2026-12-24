@@ -75,8 +75,9 @@ merge base with `since` instead, and no change is fine: a PR's check. The echo r
 and commit versions tagged it runs the tree's internal `echo.publish` entry point via
 `client.py --from TREE --publish VERSION COMMIT` (the version and commit are arguments, not environment; an `X.Y.Z`
 version is validated before dispatch, so no other command such as `check` is selected) with `GH_TOKEN` of pr's
-`gh_user` (`echo_ext.pr.gh.env`). `echo release` has no publication shortcut and still passes `api.owner_confirm`;
-`ECHO_OWNER` stays dropped from every child.
+`gh_user` (`echo_ext.pr.gh.env`; a login error keeps its account line and drops raw credential output). Every
+`gh release` call names origin's GitHub repository with `--repo`. `echo release` has no publication shortcut and still
+passes `api.owner_confirm`; `ECHO_OWNER` stays dropped from every child.
 
 ## Import (core:import, points.md)
 

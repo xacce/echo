@@ -159,6 +159,9 @@ def _check(api, payload, name, owners, settings, folder, best, unchecked):
 def run(api, payload):
     only, said = payload["only"], api.settings["validators"]
     found, off = _validators(api)
+    if not payload["entries"]:
+        enabled = sorted(name for name in found if not said.get(name, {}).get("off"))
+        return {"validators": enabled, "violations": [], "unchecked": []}
     held, violations, unchecked = [], [], []
     for index, name in enumerate(sorted(found.keys() | said.keys()), 1):
         if only is not None and name not in only:
@@ -172,8 +175,6 @@ def run(api, payload):
         if settings.get("off"):
             continue
         held.append(name)
-        if not payload["entries"]:
-            continue
         best = {}
         try:
             _check(api, payload, name, found[name], settings, Path(payload["out"]) / str(index), best, unchecked)

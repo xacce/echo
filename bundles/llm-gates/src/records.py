@@ -109,11 +109,16 @@ def read(output: Path, schema, src, own):
     """Return all valid problems, rejection diagnostics and reasons to retry this job."""
     if not output.is_file():
         return [], [], ["no output file"]
+    with output.open(encoding="utf-8-sig", errors="replace", newline="\n") as stream:
+        return _read(stream, schema, src, own)
+
+
+def _read(stream, schema, src, own):
     problems, rejected, errors = [], [], []
     summary = False
     seen = dict.fromkeys(LIMITS, 0)
     accepted = 0
-    for n, raw in enumerate(output.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
+    for n, raw in enumerate(stream, 1):
         if not raw.strip():
             continue
         try:

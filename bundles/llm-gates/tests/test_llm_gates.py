@@ -46,6 +46,14 @@ if mode == "reject" or (mode == "flaky" and not out.with_suffix(".try1.jsonl").e
 if mode == "copy":
     assert "AMBIGUOUS-FAILURE" in text
     records[0].update(kind="AMBIGUOUS-FAILURE", source="external input", line=1, check="one", returns=[2, 4])
+if mode == "separator":
+    records = records[:1]
+    records[0]["why"] = "value\u2028lost"
+    records.extend([dict(type="keep", path=path, line=2, check="two", reason="used"),
+                    dict(type="finding", path=path, line=3, check="three", what="read"),
+                    dict(type="summary", candidates=3, problems=1, keep=1, normal=0, findings=1)])
+    out.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records), encoding="utf-8-sig")
+    sys.exit(0)
 if mode != "summary":
     records.append(dict(type="summary", candidates=len(records), problems=len(records), keep=0, normal=0, findings=0))
 out.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
@@ -160,6 +168,29 @@ def run(api, payload):
         doc = self.gates(FILE, code=11)
         self.assertEqual(["check"], [u["validator"] for u in doc["unchecked"]])
         self.assertIn("configure.llm-gates.validators.check.paths is empty", doc["unchecked"][0]["why"])
+
+    def test_explicit_patterns_match_from_the_root_with_case_preserved(self):
+        patterns = ["*/Tests/*", "src/foo.cs"]
+        self.start({**PROFILE, "exclude": patterns},
+                   files={"Tests/a.cs": "a", "src/Tests/b.cs": "b", "src/Foo.cs": "c", "src/bar.cs": "d"},
+                   validators={"check": {"paths": ["Tests", "src/Foo.cs", "src/Tests", "src/BAR.cs"],
+                                         "exclude": ["*/Tests/*", "src/FOO.cs"]}})
+        doc = self.gates("Tests", "src")
+        self.assertCountEqual(["Tests/a.cs", "src/Foo.cs"], [v["path"] for v in doc["violations"]])
+
+    def test_empty_selection_only_discovers_enabled_names(self):
+        self.start(validators={"chekc": {}, "skip": {"off": True}},
+                   files={"_echo/local/llm-gates/skip.json": "broken", "_echo/local/llm-gates/skip.md": "skip"})
+        doc = self.gates("--changed-from", "HEAD", "--only", "check", code=0)
+        self.assertEqual(([], []), (doc["entries"], doc["unchecked"]))
+        for name in ("skip", "chekc"):
+            doc = self.gates("--changed-from", "HEAD", "--only", name, code=11)
+            self.assertEqual([name], [u["validator"] for u in doc["unchecked"]])
+
+    def test_unicode_line_separator_inside_json_string_preserves_violation(self):
+        self.start()
+        doc = self.gates(FILE + ":1-3", REVIEW_MODE="separator")
+        self.assertEqual(["value\u2028lost"], [v["why"] for v in doc["violations"]])
 
     def test_settings_of_an_unknown_validator_are_incomplete_unless_only_leaves_it_out(self):
         self.start(validators={"chekc": {"paths": ["src"]}})

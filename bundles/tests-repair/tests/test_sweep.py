@@ -859,7 +859,10 @@ class SweepTests(TestCase):
         self.clock += self.sweep.timedelta(seconds=40)
         self.head = NEW
         self.rows = [row("py:t2"), row("py:t3")]
-        self.begin()
+        self.assertEqual(self.rounds(1), 20)  # on time; it wakes for the quota, sooner than the listing's POLL
+        self.assertEqual(self.state()["current"]["commit"], NEW)
+        self.list_done(max(self.reqs))
+        self.rounds(1)
         self.assertEqual(self.state()["current"]["tests"], ["py:t3"])
         self.rounds(1)
         self.finish(max(self.reqs), **{"py:t3": "timeout"})

@@ -279,6 +279,35 @@ class ServeLogTests(TestCase):
         self.assertEqual(request(port, "GET", "/api/health")[0], 200)
         self.assertEqual(request(port, "GET", "/")[0], 200)
 
+    def run_client_without_streams(self, p, *client_args, env=None):
+        """The project's client in a process whose stdout and stderr are None, as under pythonw."""
+        client = str(p.root / "_echo/client/echo.py")
+        script = ("import runpy, sys\n"
+                  "client = sys.argv[1]\n"
+                  "sys.stdout = sys.stderr = None\n"
+                  "sys.argv = [client, *sys.argv[2:]]\n"
+                  "runpy.run_path(client, run_name='__main__')\n")
+        return subprocess.run([sys.executable, "-c", script, client, *client_args], cwd=self.temp_root(),
+                              env=p.env(**(env or {})), capture_output=True, text=True, encoding="utf-8", timeout=60)
+
+    def test_a_client_bootstrap_failure_without_console_is_in_the_studio_log(self):
+        p = self.project(units=["studio"])
+        machine(p, port=free_port(), autostart=False)
+        api = p.api("studio")
+        empty = self.temp_root()
+        r = self.run_client_without_streams(p, "studio", "serve", env={"PATH": str(empty)})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("echo: git not found", studio_log(api))
+
+    def test_a_missing_pinned_set_without_console_is_in_the_studio_log(self):
+        p = self.project(units=["studio"])
+        machine(p, port=free_port(), autostart=False)
+        api = p.api("studio")
+        p.set_path.unlink()
+        r = self.run_client_without_streams(p, "studio", "serve")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("the pinned set is not installed", studio_log(api))
+
 
 def no_std_handles():
     """What Windows gives a process started by the Run key: no standard handles, so pythonw sets no streams."""
@@ -341,6 +370,13 @@ class AutostartWindowsTests(TestCase):
                            startupinfo=no_std_handles(), close_fds=True)
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"port {self.port} is taken", studio_log(self.api))
+
+    def test_a_bootstrap_failure_without_git_is_in_the_studio_log(self):
+        empty = self.temp_root()
+        r = subprocess.run(self.command(), cwd=self.cwd, env=self.p.env(PATH=str(empty)), timeout=60,
+                           startupinfo=no_std_handles(), close_fds=True)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("echo: git not found", studio_log(self.api))
 
 
 class OffTests(TestCase):

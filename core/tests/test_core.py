@@ -1,4 +1,6 @@
 """Core: schema, builder, sets, runtime, points, settings, stores, local, client — through real projects."""
+import importlib.util
+import io
 import json
 import shutil
 import subprocess
@@ -477,20 +479,27 @@ class ClientTests(TestCase):
     def somewhere(self) -> Path:
         return self.temp_root()  # not inside any git worktree
 
-    def test_outside_a_worktree_the_client_takes_the_project_its_file_lies_in(self):
+    def where_project(self):
         p = self.project(units=[], local={"commands": {"where": "where:where"}})
         p.write("_echo/local/src/where.py", self.WHERE)
         p.git("add", "-A")
         p.git("commit", "-qm", "where")
+        return p
+
+    def load_client(self, p):
+        spec = importlib.util.spec_from_file_location("echo_client_under_test", p.root / "_echo/client/echo.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_outside_a_worktree_the_client_takes_the_project_its_file_lies_in(self):
+        p = self.where_project()
         r = self.where(p, self.somewhere())
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(Path(r.stdout.strip()).resolve(), p.root.resolve())
 
     def test_inside_a_worktree_the_worktree_is_the_project(self):
-        p = self.project(units=[], local={"commands": {"where": "where:where"}})
-        p.write("_echo/local/src/where.py", self.WHERE)
-        p.git("add", "-A")
-        p.git("commit", "-qm", "where")
+        p = self.where_project()
         other = p.tmp / "other-tree"
         p.git("worktree", "add", "-q", "--detach", str(other))
         r = self.where(p, other)  # the first worktree's client, run inside the second one
@@ -521,6 +530,42 @@ class ClientTests(TestCase):
         r = p.run("context", cwd=empty, env={"PATH": str(empty)})
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertEqual(r.stderr.strip(), "echo: git not found")
+
+    def test_only_no_repository_falls_back_to_the_clients_own_project(self):
+        p = self.where_project()
+        client = self.load_client(p)
+        root = p.root.resolve()
+        not_repo = subprocess.CompletedProcess(["git"], 128, stdout="",
+                                               stderr="fatal: not a git repository (or any of the parent directories): .git\n")
+
+        def fake(*args):
+            if args[:1] == ("-C",):
+                return subprocess.CompletedProcess(args, 0, stdout=str(root) + "\n", stderr="")
+            return not_repo
+
+        with mock.patch.object(client, "git", side_effect=fake):
+            self.assertEqual(client.toplevel().resolve(), root)
+
+    def test_a_repository_error_fails_closed_instead_of_falling_back(self):
+        p = self.where_project()
+        client = self.load_client(p)
+        dubious = subprocess.CompletedProcess(
+            ["git"], 128, stdout="", stderr="fatal: detected dubious ownership in repository at '/other'\n")
+        err = io.StringIO()
+        with mock.patch.object(client, "git", return_value=dubious), mock.patch.object(sys, "stderr", err):
+            with self.assertRaises(SystemExit) as e:
+                client.toplevel()
+        self.assertEqual(e.exception.code, 3)
+        self.assertIn("dubious ownership", err.getvalue())
+
+    def test_a_cyrillic_project_root_is_read_from_git_as_utf8(self):
+        p = self.where_project()
+        cyr = p.tmp / "тест"
+        p.root.rename(cyr)
+        p.root = cyr
+        r = p.run("local", "where", cwd=self.somewhere(), env={"PYTHONUTF8": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(r.stdout.strip()).resolve(), cyr.resolve())
 
 
 class ProjectTemplateTests(TestCase):

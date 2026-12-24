@@ -18,23 +18,35 @@ def fail(message: str) -> None:
     sys.exit(EXIT_MISSING)
 
 
-def git_flags() -> dict:
-    """Windows: git under pythonw (autostart) gets no console window of its own."""
-    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-
-
 def git(*args: str) -> subprocess.CompletedProcess:
+    """Git in UTF-8 (its paths are UTF-8, not the Windows locale), in C so its errors can be told apart, and with no
+    console window under pythonw."""
+    flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    env = {**os.environ, "LC_ALL": "C"}
     try:
-        return subprocess.run(["git", *args], capture_output=True, text=True, **git_flags())
+        return subprocess.run(["git", *args], capture_output=True, encoding="utf-8", errors="replace", env=env,
+                              **flags)
     except FileNotFoundError:
         fail("git not found")
+
+
+def no_repository(r: subprocess.CompletedProcess) -> bool:
+    """Git failed because the current folder lies in no repository; any other failure is a repository error."""
+    return r.returncode != 0 and "not a git repository" in (r.stderr or "").casefold()
+
+
+def fail_git(r: subprocess.CompletedProcess) -> None:
+    detail = next((line.strip() for line in (r.stderr or "").splitlines() if line.strip()), "")
+    fail(f"not in a git worktree: {detail}" if detail else "not in a git worktree")
 
 
 def toplevel() -> Path:
     r = git("rev-parse", "--show-toplevel")
     if r.returncode == 0:
         return Path(r.stdout.strip())
-    # Started outside any worktree: the installed client (<root>/_echo/client/echo.py) belongs to the project it
+    if not no_repository(r):
+        fail_git(r)  # a repository error (dubious ownership, bad config): fail closed, never another project
+    # Started outside any repository: the installed client (<root>/_echo/client/echo.py) belongs to the project it
     # lies in, if that project is a worktree of its own.
     here = Path(__file__).resolve()
     if here.name == "echo.py" and here.parent.name == "client" and here.parent.parent.name == "_echo":
@@ -42,7 +54,31 @@ def toplevel() -> Path:
         r = git("-C", str(root), "rev-parse", "--show-toplevel")
         if r.returncode == 0 and Path(r.stdout.strip()).resolve() == root:
             return root
+        if r.returncode != 0 and not no_repository(r):
+            fail_git(r)
     fail("not in a git worktree")
+
+
+def studio_serve(argv: list[str]) -> bool:
+    rest = argv[2:] if argv[:1] == ["--from"] and len(argv) >= 2 else argv
+    return rest[:2] == ["studio", "serve"]
+
+
+def capture_studio_log(argv: list[str], home: Path) -> None:
+    """pythonw (autostart) starts `studio serve` with no stdout or stderr: open Studio's machine log before project
+    discovery, so bootstrap failures (git missing, no worktree, missing pin or core) land there too."""
+    if not studio_serve(argv) or (sys.stdout is not None and sys.stderr is not None):
+        return
+    log = home / "state" / "studio" / "log" / "studio.log"
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        stream = open(log, "a", encoding="utf-8", errors="replace", buffering=1)
+    except OSError:
+        return
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
 
 
 def common_dir(root: Path) -> Path:
@@ -62,8 +98,9 @@ def load_echo(src: Path) -> None:
 def main() -> None:
     sys.dont_write_bytecode = True
     argv = sys.argv[1:]
-    root = toplevel()
     home = Path(os.environ.get("ECHO_HOME") or Path.home() / ".echo")
+    capture_studio_log(argv, home)
+    root = toplevel()
     roots = [home / "store", common_dir(root) / "echo" / "build"]
     if argv[:1] == ["--from"]:
         if len(argv) < 2:

@@ -333,7 +333,15 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
         out = tmp / "assets"
         manifest = assets(version, commit, members, tmp / "head" / "build", out)
         names = {p.name for p in out.iterdir()} | {"manifest.json.sig", "get-echo.py"}
+        on_origin = bool(git(root, "ls-remote", "--tags", "origin", f"refs/tags/{tag}"))
+        lines = [f"publish echo {version} ({tag} at {commit[:12]}, since {prev_tag or 'the start'}):",
+                 *(f"  {c}" for c in changed),
+                 f"  push {tag} to origin" + (" (there already)" if on_origin else ""),
+                 f"  GitHub Release {tag} with {len(names)} assets through gh"
+                 + (" (exists: its missing assets)" if published is not None else "")]
         if published is not None and names <= published:
+            if not agreed and not confirm(lines):
+                raise EchoError("nothing was done")
             print(f"release: {tag} is published already")
             return NOTHING
         consumer = Project(under=(sets.document(members), tmp / "head" / "build"))
@@ -350,12 +358,6 @@ def make(rt, argv: list[str], confirm=owner_confirm) -> int:
                                          newline="\n")
         notes_file = tmp / "notes.md"
         notes_file.write_text(body(version, found_notes, [u.name for u in members]), encoding="utf-8", newline="\n")
-        on_origin = bool(git(root, "ls-remote", "--tags", "origin", f"refs/tags/{tag}"))
-        lines = [f"publish echo {version} ({tag} at {commit[:12]}, since {prev_tag or 'the start'}):",
-                 *(f"  {c}" for c in changed),
-                 f"  push {tag} to origin" + (" (there already)" if on_origin else ""),
-                 f"  GitHub Release {tag} with {len(names)} assets through gh"
-                 + (" (exists: its missing assets)" if published is not None else "")]
         if agreed and confirm is owner_confirm:
             print("\n".join(lines))
             print(f"publish of {tag}: the release task is the owner's consent, going on")

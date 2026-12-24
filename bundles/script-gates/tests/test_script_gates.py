@@ -51,6 +51,18 @@ class ScriptCase(TestCase):
                               local={"requires": {"script-gates": ">=1"}, **(local or {})}, **kw)
         self.runs = 0
 
+    def unit(self, files: dict) -> Path:
+        """The source of a unit `word-rules` holding `files` as its validators."""
+        tmp = temp_root()
+        self.addCleanup(remove_tree, tmp)
+        unit = tmp / "word-rules"
+        files = {"unit.json": json.dumps({"name": "word-rules", "description": "validators.", "api": 1,
+                                          "requires": {"script-gates": ">=1"}}), **files}
+        for rel, text in files.items():
+            (unit / rel).parent.mkdir(parents=True, exist_ok=True)
+            (unit / rel).write_text(text, encoding="utf-8")
+        return unit
+
     def configure(self, **settings):
         doc = self.p.local_doc()
         doc["configure"] = {"script-gates": settings}
@@ -88,15 +100,7 @@ class RunTest(ScriptCase):
         self.assertEqual(root, Path(given["cwd"]).resolve())
 
     def test_a_unit_brings_validators_with_no_agents_unit(self):
-        tmp = temp_root()
-        self.addCleanup(remove_tree, tmp)
-        unit = tmp / "word-rules"
-        files = {"unit.json": json.dumps({"name": "word-rules", "description": "validators.", "api": 1,
-                                          "requires": {"script-gates": ">=1"}}),
-                 **validator("no-bad", at="script-validators")}
-        for rel, text in files.items():
-            (unit / rel).parent.mkdir(parents=True, exist_ok=True)
-            (unit / rel).write_text(text, encoding="utf-8")
+        unit = self.unit(validator("no-bad", at="script-validators"))
         self.start({"a.txt": "BAD\n"}, extra=[unit])
         doc = self.gates("a.txt", code=10)
         self.assertEqual([("no-bad", "a.txt", 1)], self.found(doc))
@@ -212,15 +216,15 @@ class BrokenTest(ScriptCase):
         doc = self.gates("a.txt", code=11)
         self.assertCountEqual(["no-script", "no-passport"], [u["validator"] for u in doc["unchecked"]])
 
+    def test_names_that_differ_in_case_are_two_halves_alone(self):
+        self.start({**validator("no-bad"), f"{DIR}/Foo.json": passport(), f"{DIR}/foo.py": "", "a.txt": "BAD\n"})
+        doc = self.gates("a.txt", code=11)
+        self.assertEqual([("no-bad", "a.txt", 1)], self.found(doc))
+        self.assertCountEqual(["Foo", "foo"], [u["validator"] for u in doc["unchecked"]])
+        self.assertIn("has no Foo.py beside it", self.reasons(doc))
+
     def test_one_name_from_two_units_is_run_by_neither(self):
-        tmp = temp_root()
-        self.addCleanup(remove_tree, tmp)
-        unit = tmp / "word-rules"
-        (unit / "script-validators").mkdir(parents=True)
-        (unit / "unit.json").write_text(json.dumps({"name": "word-rules", "description": "validators.", "api": 1,
-                                                    "requires": {"script-gates": ">=1"}}), encoding="utf-8")
-        for rel, text in validator("no-bad", at="script-validators").items():
-            (unit / rel).write_text(text, encoding="utf-8")
+        unit = self.unit(validator("no-bad", at="script-validators"))
         self.start({**validator("no-bad"), "a.txt": "BAD\n"}, extra=[unit])
         doc = self.gates("a.txt", code=11)
         self.assertEqual([], doc["violations"])
@@ -236,6 +240,29 @@ class EchoTest(ScriptCase):
                    local={"disable": ["local:script-validators/one.py", "local:script-validators/two.json"]})
         doc = self.gates("a.txt", code=10)
         self.assertEqual(["no-bad"], doc["validators"])
+
+    def test_the_settings_of_a_disabled_validator_are_no_fault(self):
+        unit = self.unit(validator("theirs", "raise SystemExit(5)", at="script-validators"))
+        self.start({**validator("no-bad"), **validator("two", "raise SystemExit(5)"), "a.txt": "BAD\n"}, extra=[unit],
+                   local={"disable": ["local:script-validators/two.json",
+                                      "word-rules:script-validators/theirs.json",
+                                      "word-rules:script-validators/theirs.py"]})
+        self.configure(validators={"two": {"exclude": ["gen"]}, "theirs": {"exclude": ["gen"]}})
+        self.assertEqual(["no-bad"], self.gates("a.txt", code=10)["validators"])
+
+    def test_disable_of_one_file_turns_off_a_validator_whose_other_file_is_overridden(self):
+        unit = self.unit({**validator("rule", "raise SystemExit(5)", at="script-validators"),
+                          **validator("other", "raise SystemExit(5)", at="script-validators")})
+        self.start({**validator("no-bad"), "_echo/local/mine.py": "raise SystemExit(5)",
+                    "_echo/local/mine.json": passport(), "a.txt": "BAD\n"}, extra=[unit])
+        doc = self.p.local_doc()
+        doc["disable"], doc["override"] = [], {}
+        for name, gone, mine in (("rule", "json", "py"), ("other", "py", "json")):
+            base = build.sha(build.content(unit / "script-validators" / f"{name}.{mine}"))
+            doc["disable"].append(f"word-rules:script-validators/{name}.{gone}")
+            doc["override"][f"word-rules:script-validators/{name}.{mine}"] = {"file": f"mine.{mine}", "base": base}
+        self.p.write("_echo/local/unit.json", json.dumps(doc))
+        self.assertEqual(["no-bad"], self.gates("a.txt", code=10)["validators"])
 
     def test_override_replaces_the_script(self):
         self.start({**validator("no-bad", "raise SystemExit(5)"), "_echo/local/mine.py": FINDS_BAD, "a.txt": "BAD\n"})

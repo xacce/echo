@@ -97,7 +97,9 @@ class Picker(TestCase):
             files={FILE: "0\n" if loop else "".join(f"line {i}\n" for i in range(1, 31)),
                    SCRIPT: LOOP if loop else "# clean\n",
                    SCRIPT[:-2] + "json": json.dumps(PASSPORT)})
-        cmd = testkit.stand_in(p, "agent", AGENT if loop else "raise AssertionError('unexpected model call')")
+        unexpected = (f"from pathlib import Path\nPath({str(p.tmp / 'model-called')!r}).touch()\n"
+                      "raise AssertionError('unexpected model call')")
+        cmd = testkit.stand_in(p, "agent", AGENT if loop else unexpected)
         testkit.stand_registry(p, dict.fromkeys(["medium", "review", "high", "text"], cmd),
                                ["upkeep-tasks", "matt-flow"], in_process=True)
         p.git("add", "-A")
@@ -133,6 +135,28 @@ class Picker(TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("absent", result.stderr)
         self.assertEqual([], self.call("tasks", "list", "--json"))
+
+    def test_daily_edits_leave_room_for_old_code_while_previous_scans_are_open(self):
+        self.setup_project(size=5)
+        p = self.p
+        # An earlier edit remains eligible throughout. Each newer edit must lead its portion.
+        p.write(FILE, (p.root / FILE).read_text().replace("line 7\n", "earlier\n"))
+        p.git("commit", "-qam", "earlier")
+        requested = set()
+        for day, line in enumerate((26, 19, 12), 1):
+            p.write(FILE, (p.root / FILE).read_text().replace(f"line {line}\n", f"day {day}\n"))
+            p.git("commit", "-qam", f"day {day}")
+            job, = self.call("upkeep", "run")["picks"]
+            entry, = job["entries"]
+            self.assertEqual(("changed", line), (job["why"][0]["reason"], job["why"][0]["first"]))
+            chosen = {n for a, b in entry["ranges"] for n in range(a, b + 1)}
+            self.assertEqual(5, len(chosen))
+            self.assertIn(day, chosen)
+            self.assertNotIn(7, chosen)
+            self.assertTrue(requested.isdisjoint(chosen))
+            requested.update(chosen)
+        next_job, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertEqual(7, next_job["why"][0]["first"])
 
     def test_budget_is_shared_by_distinct_validators_and_respects_their_passports(self):
         self.setup_project(size=8, names=["words", "short", "words"])
@@ -190,6 +214,12 @@ class Picker(TestCase):
         due = self.call("upkeep", "run", "--dry-run")["picks"][0]
         self.assertEqual("older validator", due["why"][0]["reason"])
         self.assertEqual([[1, 30]], due["entries"][0]["ranges"])
+        p.git("revert", "--no-edit", "HEAD")
+        self.assertEqual([], self.call("upkeep", "run")["picks"])
+        p.write(SCRIPT[:-2] + "json", json.dumps(dict(PASSPORT, description="Revised rules")))
+        p.git("commit", "-qam", "passport only")
+        revised, = self.call("upkeep", "run", "--dry-run")["picks"]
+        self.assertEqual(due["entries"], revised["entries"])
 
     def test_incomplete_answer_releases_the_pick(self):
         self.setup_project(size=50)
@@ -200,6 +230,29 @@ class Picker(TestCase):
         answer = self.call("upkeep-tasks", "result", str(job["id"]))
         self.assertEqual("blocked", answer["status"])
         self.assertEqual(job["entries"], self.call("upkeep", "run")["picks"][0]["entries"])
+
+    def test_idle_run_has_no_side_effects_on_tasks_or_agents_and_lost_memory_only_rechecks(self):
+        self.setup_project(size=50)
+        p = self.p
+        first, = self.call("upkeep", "run")["picks"]
+        self.drain()
+        task = self.call("tasks", "show", str(first["id"]), "--json")
+        self.assertEqual("done", task["status"])
+        before = self.call("tasks", "list", "--json")
+        idle = self.call("upkeep", "run")
+        self.assertEqual([], idle["picks"])
+        self.assertEqual("Nothing to check", idle["message"])
+        self.assertEqual(before, self.call("tasks", "list", "--json"))
+        self.assertFalse((p.tmp / "model-called").exists())
+
+        # Simulate loss of just this unit's store. The project's task history survives.
+        memory = p.api("upkeep").store("memory").path
+        memory.rename(p.tmp / "lost-memory")
+        repeated, = self.call("upkeep", "run")["picks"]
+        self.assertEqual(first["entries"], repeated["entries"])
+        self.assertNotEqual(first["id"], repeated["id"])
+        self.assertEqual("done", self.call("tasks", "show", str(first["id"]), "--json")["status"])
+        self.assertEqual([], self.call("upkeep", "run")["picks"])
 
     def test_third_consecutive_repair_needs_a_person_until_an_outside_edit(self):
         self.setup_project(loop=True)

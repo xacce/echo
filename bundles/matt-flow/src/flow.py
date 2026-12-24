@@ -3851,7 +3851,7 @@ def into_staging(task: dict, where: Path, dev: str, staging: str, commit: str) -
     tid, key = str(task["id"]), version_key(task, commit)
     made = made_version(task, where, staging, key)
     if made:
-        return publish_again(task, where, dev, staging, commit, *made)
+        return publish_again(task, where, dev, staging, commit, made)
     if has_origin(where):
         git("pull", "-q", "--ff-only", "origin", staging, cwd=where)
     before = git("rev-parse", "HEAD", cwd=where)
@@ -3874,14 +3874,13 @@ def into_staging(task: dict, where: Path, dev: str, staging: str, commit: str) -
     made = version_made(where, key)
     if r.returncode != 0:
         if made:
-            raise unpublished(task, where, staging, *made, r)
+            raise unpublished(task, where, staging, made, r)
         raise FlowError(f"{dev} is merged into {staging} in {where} (before: {before[:12]}), but `versions make` "
                         f"failed:\n{out}")
     if not made:
         raise FlowError(f"`versions make` passed, but `versions made {key}` knows no version:\n{out}")
-    tag, at = made
-    set_field(task, "version", tag)
-    released(task, where, key, f"{dev} at {commit[:12]} merged into {staging}; {tag} at {at[:12]}")
+    set_field(task, "version", made.tag)
+    released(task, where, key, f"{dev} at {commit[:12]} merged into {staging}; {made.tag} at {made.at[:12]}")
     return git("rev-parse", "HEAD", cwd=where)
 
 
@@ -3896,130 +3895,148 @@ def version_key(task: dict, commit: str) -> str:
     return f"release-{task['id']}-{commit}"
 
 
-def version_made(where: Path, key: str) -> tuple[str, str] | None:
-    """The version made with the key: (its tag, the tagged commit). versions writes that together with the tag, so a
-    tag of another release, of another clone or made by hand is never answered."""
+class Made(NamedTuple):
+    """The version a release made."""
+    tag: str
+    at: str  # the tagged commit
+    held: str  # what the tag holds: a signed tag's own object, else the commit
+
+
+def version_made(where: Path, key: str) -> Made | None:
+    """The version made with the key. versions writes that together with the tag, so a tag of another release, of
+    another clone or made by hand is never answered."""
     r = version_cmd(where, "made", key)
     if r.returncode == NOTHING:
         return None
     if r.returncode != 0:
         raise FlowError(f"versions made: {(r.stdout + r.stderr).strip()}")
     said = json.loads(r.stdout)
-    return f"v{said['version']}", said["commit"]
+    return Made(f"v{said['version']}", said["commit"], said["tag"])
 
 
-def made_version(task: dict, where: Path, staging: str, key: str) -> tuple[str, str] | None:
-    """The version this release made and did not finish: (its tag, the tagged commit), the tag in place: gone here,
-    it is taken from origin when origin's is this very version. None: none made, or a person dropped it."""
+def made_version(task: dict, where: Path, staging: str, key: str) -> Made | None:
+    """The version this release made and did not finish, its very tag in place: gone here while origin has a tag of
+    that commit, it is put back (`held` is kept as long as the key's note). None: none made, or a person dropped it,
+    the tag is gone or origin's version of another commit has its name. Any other tag in its place blocks."""
     made = version_made(where, key)
     if not made:
         return None
-    tag, at = made
-    here = git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}", cwd=where, check=False)
-    if here == at:
+    ref = f"refs/tags/{made.tag}"
+    here = git("rev-parse", "--verify", "--quiet", ref, cwd=where, check=False)
+    if here == made.held:
         return made
+    theirs = theirs_at = None
     if has_origin(where):
         try:
-            on_origin = origin_refs(where, staging, tag)[1]
-            if on_origin == at and not here:
-                git("fetch", "-q", "origin", f"refs/tags/{tag}:refs/tags/{tag}", cwd=where)
-                here = git("rev-parse", f"refs/tags/{tag}^{{commit}}", cwd=where)
-                if here != at:
-                    raise FlowError(f"origin's {tag} moved to {here[:12]} while it was fetched")
-                return made
+            _, theirs, theirs_at = origin_refs(where, staging, made.tag)
         except FlowError as e:
-            raise unpublished(task, where, staging, tag, at, e)
-        if on_origin == at:
-            raise FlowError(f"{tag} here is not the version this release made: origin's {tag} at {at[:12]} is. "
-                            f"Drop the one here, `git tag -d {tag}`, then `{FINISH} {task['id']}` publishes it")
+            raise unpublished(task, where, staging, made, e)
+    if not here and theirs_at == made.at:  # another tag of that commit there: origin_lacks says so
+        git("update-ref", ref, made.held, "", cwd=where)
+        return made
+    if here and (here != theirs or theirs_at == made.at):
+        raise FlowError(f"{made.tag} here is not the tag this release made at {made.at[:12]}: "
+                        f"`git -C \"{person_folder(task, where)}\" update-ref {ref} {made.held}` puts that one back, "
+                        f"then `{FINISH} {task['id']}` publishes it")
     version_cmd(where, "made", key, "--forget")
     return None
 
 
-def publish_again(task: dict, where: Path, dev: str, staging: str, commit: str, tag: str, at: str) -> str:
+def publish_again(task: dict, where: Path, dev: str, staging: str, commit: str, made: Made) -> str:
     """The version this release made, pushed where origin lacks it and published again. -> staging's commit that goes
     back into dev."""
-    head = at
+    head = made.at
     if has_origin(where):
         try:
-            lacks, head, never = origin_lacks(where, staging, tag, at)
+            lacks, head, never = origin_lacks(task, where, staging, made)
         except FlowError as e:
-            raise unpublished(task, where, staging, tag, at, e)
+            raise unpublished(task, where, staging, made, e)
         if never:
-            raise FlowError(reconcile(task, where, staging, tag, at, never))
+            raise FlowError(never)
         if lacks:
             r, _ = versions.push(where, lacks, "-q", env={**os.environ, **push_env()})
             if r.returncode != 0:
-                raise unpublished(task, where, staging, tag, at, r)
-    r = version_cmd(where, "publish", tag[1:], at)
+                raise unpublished(task, where, staging, made, r)
+    r = version_cmd(where, "publish", made.tag[1:], made.at)
     if r.returncode != 0:
-        raise unpublished(task, where, staging, tag, at, r)
-    set_field(task, "version", tag)
-    released(task, where, version_key(task, commit),
-             f"{dev} at {commit[:12]} merged into {staging}; {tag} at {at[:12]}, published by a later run")
+        raise unpublished(task, where, staging, made, r)
+    set_field(task, "version", made.tag)
+    released(task, where, version_key(task, commit), f"{dev} at {commit[:12]} merged into {staging}; {made.tag} at "
+             f"{made.at[:12]}, published by a later run")
     return head
 
 
-def origin_refs(where: Path, staging: str, tag: str) -> tuple[str | None, str | None]:
-    """Origin's staging branch and the commit of its tag, as they are now. Raises when origin cannot be read."""
+def origin_refs(where: Path, staging: str, tag: str) -> tuple[str | None, str | None, str | None]:
+    """Origin's staging branch, what its tag holds and the commit that is, as they are now. Raises when origin cannot
+    be read."""
+    ref = f"refs/tags/{tag}"
     refs = dict(reversed(line.split("\t")) for line in git(
-        "ls-remote", "origin", f"refs/heads/{staging}", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}",
-        cwd=where).splitlines())
-    return refs.get(f"refs/heads/{staging}"), refs.get(f"refs/tags/{tag}^{{}}") or refs.get(f"refs/tags/{tag}")
+        "ls-remote", "origin", f"refs/heads/{staging}", ref, f"{ref}^{{}}", cwd=where).splitlines())
+    return refs.get(f"refs/heads/{staging}"), refs.get(ref), refs.get(f"{ref}^{{}}") or refs.get(ref)
 
 
-def origin_lacks(where: Path, staging: str, tag: str, at: str) -> tuple[list[str], str, str]:
+def origin_lacks(task: dict, where: Path, staging: str, made: Made) -> tuple[list[str], str, str]:
     """What to push for origin to have the version (refspecs: staging before the tag), staging's commit origin has
-    then, and why origin cannot take it as it is (empty: it can). Staging goes as the version's commit; when origin
-    moved on and a person merged that into staging here, as that merge."""
-    head, tagged = origin_refs(where, staging, tag)
-    if tagged and tagged != at:
-        return [], at, f"origin has another {tag}"
-    lacks = [] if tagged else [f"refs/tags/{tag}"]
+    then, and the block when origin cannot take it as it is (empty: it can). Staging goes as the version's commit;
+    when origin moved on and a person merged that into staging here, as that merge. The tag goes as the object this
+    release made, whatever took its name here meanwhile."""
+    head, theirs, theirs_at = origin_refs(where, staging, made.tag)
+    if theirs and theirs != made.held:
+        return [], made.at, reconcile(task, where, staging, made, theirs_at)
+    lacks = [] if theirs else [f"{made.held}:refs/tags/{made.tag}"]
     if head:
-        git("fetch", "-q", "origin", staging, cwd=where)
-        if is_ancestor(at, head, where):  # maybe with more on top, e.g. the merge an earlier try pushed
+        git("fetch", "-q", "origin", f"refs/heads/{staging}", cwd=where)
+        head = git("rev-parse", "FETCH_HEAD", cwd=where)  # it may have moved on since origin_refs
+        if is_ancestor(made.at, head, where):  # maybe with more on top, e.g. the merge an earlier try pushed
             return lacks, head, ""
-    for new in (at, git("rev-parse", f"refs/heads/{staging}", cwd=where)):
-        if is_ancestor(at, new, where) and (not head or is_ancestor(head, new, where)):
+    for new in (made.at, git("rev-parse", f"refs/heads/{staging}", cwd=where)):
+        if is_ancestor(made.at, new, where) and (not head or is_ancestor(head, new, where)):
             return [f"{new}:refs/heads/{staging}", *lacks], new, ""
-    return [], at, f"origin/{staging} moved on without it"
+    return [], made.at, reconcile(task, where, staging, made)
 
 
-def reconcile(task: dict, where: Path, staging: str, tag: str, at: str, why: str) -> str:
-    """The block of a version origin cannot take as it is: a person merges what origin has. Nothing is rewound:
-    staging may hold commits of theirs."""
-    on = "" if where != Path(task["fields"]["slot"]) else f"with {staging} checked out, "
-    folder = where if where != Path(task["fields"]["slot"]) else root()  # the slot goes back to the release's branch
+def person_folder(task: dict, where: Path) -> Path:
+    """The folder a person runs a block's commands in: the slot goes back to the release's branch, the root stays."""
+    return where if where != Path(task["fields"]["slot"]) else root()
+
+
+def reconcile(task: dict, where: Path, staging: str, made: Made, theirs_at: str | None = None) -> str:
+    """The block of a version origin cannot take as it is: another tag has its name there (`theirs_at`: its commit),
+    else staging moved on there. A person decides; no commit is rewound: staging may hold some of theirs."""
+    folder, tag, finish = person_folder(task, where), made.tag, f"`{FINISH} {task['id']}`"
+    on = f"with {staging} checked out, " if folder != where else ""
     pull = f'{on}`git -C "{folder}" pull --no-rebase --no-edit origin {staging}`'
-    if why == f"origin has another {tag}":
-        return (f"{tag} is tagged at {at[:12]} but {why}: `git -C \"{folder}\" tag -d {tag}`, then {pull}, then "
-                f"`{FINISH} {task['id']}` makes the next version")
-    return (f"{tag} is tagged at {at[:12]} but not pushed: {why}. Merge it into {staging}: {pull}, then "
-            f"`{FINISH} {task['id']}` pushes and publishes {tag}")
+    if theirs_at == made.at:
+        return (f"{tag} is tagged at {made.at[:12]} but origin has another tag {tag} of that commit, not the one this "
+                f"release made. When that one may go: `git -C \"{folder}\" push origin --delete refs/tags/{tag}`, "
+                f"then {finish} pushes and publishes this release's")
+    if theirs_at:
+        return (f"{tag} is tagged at {made.at[:12]} but origin has another {tag}: `git -C \"{folder}\" tag -d {tag}`, "
+                f"then {pull}, then {finish} makes the next version")
+    return (f"{tag} is tagged at {made.at[:12]} but not pushed: origin/{staging} moved on without it. Merge it into "
+            f"{staging}: {pull}, then {finish} pushes and publishes {tag}")
 
 
-def unpublished(task: dict, where: Path, staging: str, tag: str, at: str, failed) -> FlowError:
+def unpublished(task: dict, where: Path, staging: str, made: Made, failed) -> FlowError:
     """The version is made, its push or its publishing failed (`failed`: the command's result, or the error of reading
     origin): the whole output goes into the section `release`, the block's reason names the state, the one command
     that finishes it and the cause."""
-    tid = str(task["id"])
+    tid, state = str(task["id"]), f"tagged at {made.at[:12]}"
     out = str(failed) if isinstance(failed, FlowError) else (failed.stdout + failed.stderr).strip()
-    tasks("section", tid, "release", f"{tag} is tagged at {at[:12]}, not published:\n{out[-TAIL:]}")
-    state = f"tagged at {at[:12]}"
+    tasks("section", tid, "release", f"{made.tag} is {state}, not published:\n{out[-TAIL:]}")
     if isinstance(failed, FlowError):
         state += " (pushed or not: unknown)"
     elif has_origin(where):
         try:
-            lacks, _, never = origin_lacks(where, staging, tag, at)
+            lacks, _, never = origin_lacks(task, where, staging, made)
             if never:
-                return FlowError(reconcile(task, where, staging, tag, at, never))
+                return FlowError(never)
             state += " but not pushed" if lacks else " and pushed"
         except FlowError:
             state += " (pushed or not: unknown)"
     said = VERSION_FAILED.search(out)
     cause = said.group(1).strip() if said else getattr(failed, "stderr", "").strip() or out
-    head = f"{tag} is {state}: `{FINISH} {tid}` publishes it when this is fixed:\n"
+    head = f"{made.tag} is {state}: `{FINISH} {tid}` publishes it when this is fixed:\n"
     return FlowError(head + cause[-(REASON - len(head)):])
 
 

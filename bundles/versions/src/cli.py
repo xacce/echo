@@ -5,7 +5,8 @@
   next [--bump B]               the project's next version (semver: --bump, else a patch when versions:notes names anything)
   make [--bump B] [--key K]     make it on the staging branch: versions:new-version, tag, push, versions:published;
                                 --key: `made K` answers with it from the tag on, whatever fails after
-  made K [--forget]             the version `make --key K` tagged, as JSON {version, commit}; --forget: drop that note
+  made K [--forget]             the version `make --key K` tagged, as JSON {version, commit, tag: the object the tag
+                                held, a signed tag's own or the commit}; --forget: drop that note
   publish VERSION COMMIT        versions:published again (after a failed publish or a push by hand)
 
 `next` and `make` exit with 3 when there is nothing to release, `made` when K made no version."""
@@ -72,7 +73,7 @@ def made_(api, argv) -> int:
     if found is None:
         print(f"{a.key} made no version", file=sys.stderr)
         return versions.NOTHING_EXIT
-    print(json.dumps({"version": found[0], "commit": found[1]}))
+    print(json.dumps(dict(zip(("version", "commit", "tag"), found))))
     return 0
 
 

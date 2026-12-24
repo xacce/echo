@@ -4702,6 +4702,7 @@ class ReleaseGitTests(TestCase):
         self.commit(self.slot, "dev.txt", "dev\n")
         self.flow = f = load_flow()
         self.calls, self.made, self.make_code, self.keys, self.fail_publish = [], [], 0, {}, False
+        self.tag_with = ()  # `git tag`'s options
         self.task = {"id": 5, "fields": {"slot": str(self.slot)}, "sections": []}
         f.tasks = lambda *a: self.calls.append(a)
         f.root = lambda: main
@@ -4720,7 +4721,7 @@ class ReleaseGitTests(TestCase):
         `make --key` made answered by `made`. The calls but `made` are kept in self.made, without the key."""
         if args[0] == "made":
             found = self.keys.pop(args[1], None) if "--forget" in args else self.keys.get(args[1])
-            said = json.dumps({"version": found[0], "commit": found[1]}) if found else ""
+            said = json.dumps(dict(zip(("version", "commit", "tag"), found))) if found else ""
             return types.SimpleNamespace(returncode=0 if found or "--forget" in args else 3, stdout=said, stderr="")
         key = args[args.index("--key") + 1] if "--key" in args else None
         self.made.append((where, args[:args.index("--key")] if key else args))
@@ -4731,8 +4732,9 @@ class ReleaseGitTests(TestCase):
                 return types.SimpleNamespace(returncode=1, stdout="", stderr=f"HEAD is already {tagged[0]}")
             version = f"1.{sum(a[0] == 'make' for _, a in self.made)}.0"
             self.commit(where, "VERSION", version + "\n")
-            git(where, "tag", "v" + version)
-            self.keys[key], out = (version, self.rev(where, "HEAD")), f"made {version}"
+            git(where, "tag", *self.tag_with, "v" + version)
+            self.keys[key] = version, self.rev(where, "HEAD"), self.rev(where, f"refs/tags/v{version}")
+            out = f"made {version}"
         if self.fail_publish and not code:
             code, err = 1, "v is made; versions:published failed:\nno network\nrun it again when fixed: `x`"
         return types.SimpleNamespace(returncode=code, stdout=out, stderr=err)
@@ -4865,7 +4867,7 @@ class ReleaseGitTests(TestCase):
         with self.assertRaisesRegex(self.flow.FlowError, "(?s)^v1.1.0 is tagged at .*finish-release 5`.*no network$"):
             self.stage()
         self.fail_publish = False
-        return self.rev(self.main, "v1.1.0")
+        return self.rev(self.main, "v1.1.0^{commit}")
 
     def with_origin(self) -> Path:
         """An origin with main and dev as they are, and another clone of it."""
@@ -4915,23 +4917,62 @@ class ReleaseGitTests(TestCase):
         self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
         self.assertEqual(self.rev(self.main, "v1.1.0"), made)
 
-    def test_a_tag_that_cannot_be_fetched_back_keeps_the_tag_the_command_and_the_cause(self):
-        self.with_origin()
+    def test_a_commit_pushed_on_the_version_while_origin_is_read_goes_back_into_dev(self):
+        other = self.with_origin()
         made, real = self.unpublished(), self.flow.git
         git(self.main, "push", "-q", "origin", "main", "v1.1.0")
-        git(self.main, "tag", "-d", "v1.1.0")
+        git(other, "pull", "-q", "origin", "main")
+        self.commit(other, "theirs.txt", "x\n")
 
-        def reset(*args, **kw):
-            if args[0] == "fetch" and "refs/tags/v1.1.0" in args[-1]:
-                raise self.flow.FlowError("git fetch: connection reset")
-            return real(*args, **kw)
-        self.flow.git = reset
-        with self.assertRaisesRegex(self.flow.FlowError, rf"(?s)^v1.1.0 is tagged at {made[:12]} .*"
-                                    "finish-release 5`.*connection reset$"):
-            self.stage()
-        self.flow.git = real
+        def moving(*args, **kw):
+            said = real(*args, **kw)
+            if args[0] == "ls-remote":  # right after it: before the fetch
+                git(other, "push", "-q", "origin", "HEAD:main")
+            return said
+        self.flow.git = moving
         self.stage()
         self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
+        self.assertTrue(self.contains(self.origin, "dev", self.rev(other, "HEAD")))
+
+    def blocked_with(self, said: str) -> list[str]:
+        """The staging step blocks. -> the commands its reason gives."""
+        with self.assertRaisesRegex(self.flow.FlowError, said) as e:
+            self.stage()
+        self.assertLessEqual(len(str(e.exception)), self.flow.REASON)
+        return str(e.exception).split("`")[1::2]
+
+    def test_another_tag_of_the_version_s_commit_is_never_pushed_or_published_for_it(self):
+        self.with_origin()
+        self.tag_with = ("-a", "-m", "signed")  # as a signed one: an object of its own
+        made = self.unpublished()
+        ours = self.rev(self.main, "v1.1.0")
+        self.assertNotEqual(ours, made)
+        git(self.main, "tag", "-f", "v1.1.0", made)
+        (put_back, _) = self.blocked_with("v1.1.0 here is not the tag this release made")
+        subprocess.run(put_back, shell=True, check=True, capture_output=True)
+        self.assertEqual(self.rev(self.main, "v1.1.0"), ours)
+        git(self.main, "push", "-q", "origin", "main", f"{made}:refs/tags/v1.1.0")  # another clone's
+        self.blocked_with("origin has another tag v1.1.0 of that commit")
+        git(self.main, "tag", "-d", "v1.1.0")  # nor is origin's taken when ours is gone here
+        (drop, _) = self.blocked_with("origin has another tag v1.1.0 of that commit")
+        self.assertEqual(self.commands(), [("make",)])
+        subprocess.run(drop, shell=True, check=True, capture_output=True)
+        self.stage()
+        self.assertEqual(self.commands(), [("make",), ("publish", "1.1.0", made)])
+        self.assertEqual((self.rev(self.origin, "v1.1.0"), self.rev(self.main, "v1.1.0")), (ours, ours))
+
+    def test_origin_s_version_of_another_commit_keeps_the_name_and_the_next_one_is_made(self):
+        other = self.with_origin()
+        self.unpublished()
+        self.commit(other, "theirs.txt", "x\n")
+        git(other, "tag", "v1.1.0")
+        git(other, "push", "-q", "origin", "HEAD:main", "v1.1.0")
+        for command in self.blocked_with("origin has another v1.1.0")[:-1]:
+            subprocess.run(command, shell=True, check=True, capture_output=True)
+        self.assertEqual(self.rev(self.main, "v1.1.0"), self.rev(other, "HEAD"))  # the pull brought theirs
+        self.stage()
+        self.assertEqual(self.commands(), [("make",), ("make",)])
+        self.assertIn(("field", "5", "version", '"v1.2.0"'), self.calls)
 
     def test_an_origin_without_atomic_pushes_gets_the_version(self):
         self.with_origin()

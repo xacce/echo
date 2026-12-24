@@ -10,8 +10,9 @@ then calls `versions:published` {version, commit} (its handlers publish: a GitHu
 says the state and the way back.
 
 A caller that may be stopped or fail halfway gives `make` a key of its own: the ref `refs/echo/versions/<key>/<tag>` is
-made in one transaction with the tag, so `made` answers which version that caller made, and only that: never a tag
-that was there already or came from another clone. The refs are the clone's own, never pushed."""
+made in one transaction with the tag and holds the very same object (a signed tag's own, not only its commit), so
+`made` answers which version that caller made, and only that: never a tag that was there already, came from another
+clone or took the tag's place later. The refs are the clone's own, never pushed."""
 import os
 import re
 import shlex
@@ -28,7 +29,7 @@ NEW_VERSION = "versions:new-version"
 PUBLISHED = "versions:published"
 NOTES = "versions:notes"
 NOTHING_EXIT = 3  # `next` and `make` when there is nothing to release, `made` when the key made no version
-MADE = "refs/echo/versions"  # /<key>/<tag> -> the tagged commit: the version `make --key` made
+MADE = "refs/echo/versions"  # /<key>/<tag> -> what the tag holds: the version `make --key` made
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*$")
 CLIENT = "python _echo/client/echo.py"
 
@@ -100,17 +101,19 @@ def next_version(api, bump: str | None = None, ref: str = "HEAD", today: date | 
 
 
 def _made_refs(api, key: str) -> dict[str, str]:
-    """The refs that say what `key` made: ref -> commit."""
+    """The refs that say what `key` made: ref -> the tag's object."""
     if not KEY.match(key):
         raise api.EchoError(f"a key is letters, digits, - and _, not {key!r}")
     out = api.git("for-each-ref", "--format=%(refname) %(objectname)", f"{MADE}/{key}/")
     return dict(line.split() for line in out.splitlines())
 
 
-def made(api, key: str) -> tuple[str, str] | None:
-    """The version `make` tagged for `key`: (version, the commit tagged). It says what was made, not that the tag is
-    still there."""
-    return next(((ref.rsplit("/", 1)[1][1:], commit) for ref, commit in _made_refs(api, key).items()), None)
+def made(api, key: str) -> tuple[str, str, str] | None:
+    """The version `make` tagged for `key`: (version, the commit tagged, the object the tag held: a signed tag's own,
+    else the commit). It says what was made, not that the tag is still there; the object is kept as long as this."""
+    for ref, held in _made_refs(api, key).items():
+        return ref.rsplit("/", 1)[1][1:], api.git("rev-parse", f"{held}^{{commit}}"), held
+    return None
 
 
 def _update_refs(api, lines: list[str]) -> None:
@@ -152,19 +155,21 @@ def _tag(api, tag: str, commit: str, key: str | None) -> None:
     """The new tag (signed when git's tag.gpgSign says so), in one transaction with what says that `key` made it (in
     place of what it made before)."""
     sign = api.git("config", "--type=bool", "--get", "tag.gpgSign", check=False) == "true"
-    lines = [f"create refs/tags/{tag} {_signed(api, tag, commit) if sign else commit}"]
+    held = _signed(api, tag, commit) if sign else commit
+    lines = [f"create refs/tags/{tag} {held}"]
     if key is not None:
         mine = f"{MADE}/{key}/{tag}"
-        lines += [f"update {mine} {commit}", *(f"delete {ref}" for ref in _made_refs(api, key) if ref != mine)]
+        lines += [f"update {mine} {held}", *(f"delete {ref}" for ref in _made_refs(api, key) if ref != mine)]
     _update_refs(api, lines)
 
 
 def push(root, refspecs: list[str], *flags: str, env: dict | None = None) -> tuple[subprocess.CompletedProcess, int]:
-    """Pushes the refspecs to origin, all or none. An origin that cannot do that gets them one after another, up to the
-    first it refuses. -> (the result, how many of them origin has taken)."""
+    """Pushes the refspecs to origin and nothing else (git's push.followTags would send the tag along with the branch),
+    all or none. An origin that cannot do that gets them one after another, up to the first it refuses. -> (the
+    result, how many of them origin has taken)."""
     def run(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(root), "push", *flags, *args], capture_output=True, text=True,
-                              encoding="utf-8", errors="replace",
+        return subprocess.run(["git", "-C", str(root), "push", "--no-follow-tags", *flags, *args],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
                               env={**(os.environ if env is None else env), "LANGUAGE": "C"})  # git's words are read
     if len(refspecs) > 1:
         r = run("--atomic", "origin", *refspecs)
@@ -263,8 +268,8 @@ def make(api, bump: str | None = None, today: date | None = None, key: str | Non
        commit what they write. A refusal or a failure, or uncommitted changes or new files left: nothing is tagged,
        the message gives the commands that drop what they left.
     3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin, both or none (where
-       origin can do that, else the branch first). A failed push says how to push and publish by hand; refused as non-fast-forward (origin moved since the fetch), how to
-       drop the version and make it again.
+       origin can do that, else the branch first). A failed push says how to push and publish by hand; refused as
+       non-fast-forward (origin moved since the fetch), how to drop the version and make it again.
     4. Calls `versions:published` {version, commit}."""
     if key is not None:
         _made_refs(api, key)  # a bad key is refused before anything is done

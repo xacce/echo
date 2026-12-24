@@ -11,7 +11,9 @@
   "echo:llm-gates/test_llm_gates.PromptGates.test_change_even_to_an_already_modified_file_is_incomplete",
   "echo:llm-gates/test_llm_gates.PromptGates.test_empty_extensions_are_incomplete",
   "echo:llm-gates/test_llm_gates.PromptGates.test_empty_paths_are_incomplete",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_empty_selection_only_discovers_enabled_names",
   "echo:llm-gates/test_llm_gates.PromptGates.test_exactly_half_rejected_does_not_retry_or_mark_incomplete",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_explicit_patterns_match_from_the_root_with_case_preserved",
   "echo:llm-gates/test_llm_gates.PromptGates.test_extensions_are_the_ending_of_the_name_in_any_case",
   "echo:llm-gates/test_llm_gates.PromptGates.test_long_file_context_does_not_consume_the_requested_line_budget",
   "echo:llm-gates/test_llm_gates.PromptGates.test_no_matching_files_still_answers_for_the_name",
@@ -21,9 +23,11 @@
   "echo:llm-gates/test_llm_gates.PromptGates.test_retries_rejected_majority_and_retains_final_valid_records",
   "echo:llm-gates/test_llm_gates.PromptGates.test_settings_of_a_disabled_validator_may_stay",
   "echo:llm-gates/test_llm_gates.PromptGates.test_settings_of_an_unknown_validator_are_incomplete_unless_only_leaves_it_out",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_snapshot_between_publications_ignores_only_unedited_reports",
   "echo:llm-gates/test_llm_gates.PromptGates.test_successful_retry_replaces_bad_output",
   "echo:llm-gates/test_llm_gates.PromptGates.test_the_gravest_grade_is_the_first_in_the_passport",
   "echo:llm-gates/test_llm_gates.PromptGates.test_timeout_is_not_retried",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_unicode_line_separator_inside_json_string_preserves_violation",
   "echo:llm-gates/test_llm_gates.PromptGates.test_whole_file_split_and_two_kinds_survive_in_project_output"
  ]
 }

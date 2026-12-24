@@ -241,6 +241,23 @@ class Calls(TestCase):
         result = client.call(self.config, api=api)
         self.assertEqual((result["instance"], result["model"]), ("slow", "base"))
 
+    def test_resume_refuses_a_known_account_switch_even_with_a_spare_instance(self):
+        primary = self.instance("one", limits={"account": "original", "remaining": 1})
+        api = self.configure({"one": primary})
+        first = client.call(self.config, api=api)
+        self.assertEqual(first["outcome"], "done")
+        resume = dict(self.config, session=first["session"])
+        self.p.write("one.json", '{"limits":{"account":null}}')
+        unavailable = client.call(resume, api=api)
+        self.assertEqual(unavailable["outcome"], "no_candidate")
+        self.assertNotEqual(unavailable.get("reason"), "session_account_changed")
+
+        self.p.write("one.json", '{"limits":{"account":"replacement","remaining":1}}')
+        api = self.configure({"one": primary, "spare": self.instance("spare", 1)})
+        refused = client.call(resume, api=api)
+        self.assertEqual((refused["outcome"], refused.get("reason"), refused["hops"]),
+                         ("no_candidate", "session_account_changed", []))
+
     def test_priority_belongs_to_the_tag(self):
         """opus first for high, astra first for review; each takes the other's place while it is limited."""
         self.models = {"opus": {"tags": {"high": 10, "review": 20}, "runs_on": {"demo": self.binding}},

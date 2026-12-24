@@ -164,16 +164,30 @@ class Candidate:
     provider: str | None = None
     model_priority: int = 0
     connection_unavailable: bool = False
+    session_account_changed: bool = False
+
+    def check_session_account(self, session):
+        if not session or self.problem or "_account" not in self.inst:
+            return
+        previous, current = session.get("account"), self.inst["_account"]
+        if previous != current:
+            self.problem = "session account changed or unavailable"
+            # Provider connections without an id cannot establish a change of login.
+            self.session_account_changed = all(
+                account.get("id") if isinstance(account, dict) else account for account in (previous, current))
 
     def facts(self):
         """Only client observations travel over the socket. Policy comes from the registry."""
         return {"name": self.name, "model": self.model, "provider": self.provider, "problem": self.problem,
+                "session_account_changed": self.session_account_changed,
                 "identity": {k: self.inst[k] for k in ("_account", "_handler") if k in self.inst}}
 
     def policy(self):
         """Freeze enough of the decision to account for a late exit after settings change."""
         keys = ("type", "home", "host", "adapter", "_account", "_handler", "priority", "handoff_at", "max_parallel")
-        return {**vars(self), "inst": {k: self.inst[k] for k in keys if k in self.inst}}
+        policy = vars(self).copy()
+        policy.pop("session_account_changed")  # Admission only, not part of the stored exit policy.
+        return {**policy, "inst": {k: self.inst[k] for k in keys if k in self.inst}}
 
     def reservation(self, filters):
         return {"instance": self.name, "model": self.model, "provider": self.provider,
@@ -240,11 +254,10 @@ class Selection:
                     inst = dict(inst, _account=account)
                     if session and not account.get("id"):
                         problem = "cannot verify the session's provider connection"
-            if session and not problem and "_account" in inst and session.get("account") != inst["_account"]:
-                problem = "session account changed or unavailable"
             # the rank needs the call's model_tag: the broker sets it from the registry (machine.candidates)
-            self.candidates[name, key] = Candidate(name, key, inst, problem, provider,
-                                                   connection_unavailable=unavailable)
+            candidate = Candidate(name, key, inst, problem, provider, connection_unavailable=unavailable)
+            candidate.check_session_account(session)
+            self.candidates[name, key] = candidate
 
     def poll_providers(self, previous, updates):
         """Resolve per-model quota outside the store lock, once per provider."""

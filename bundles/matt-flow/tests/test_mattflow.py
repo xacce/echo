@@ -800,12 +800,15 @@ class EchoInProcessTests(TestCase):
         self.flow.bind(self.api)
 
     def normalized(self, text: str) -> str:
-        """The crash output with the artifact roots normalized: the test process and the client use different roots."""
-        roots = [str((self.p.home / "store").resolve())]
+        """The crash output with the artifact roots normalized: the test process and the client use different roots. A
+        traceback names a root as it was given, so each is replaced in that spelling and resolved (a Windows TEMP may
+        be an 8.3 short path)."""
+        roots = [self.p.home / "store"]
         if os.environ.get("ECHO_TEST_BUILDS"):
-            roots.append(str(Path(os.environ["ECHO_TEST_BUILDS"]).resolve()))
+            roots.append(Path(os.environ["ECHO_TEST_BUILDS"]))
         for root in roots:
-            text = text.replace(root, "<store>")
+            for spelling in (root, root.resolve()):
+                text = text.replace(str(spelling), "<store>")
         return text
 
     def assert_client_same(self, args, **kw):

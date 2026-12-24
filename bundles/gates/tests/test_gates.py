@@ -155,6 +155,17 @@ class InputTest(GatesCase):
                          self.asked("c.txt", "../a.txt", cwd=self.p.root / "src"))
         self.assertEqual({"a.txt": [[2, 2]]}, self.asked(f"{self.p.root / 'a.txt'}:2-2"))
 
+    def test_a_full_path_with_spaces_and_cyrillic_is_read_the_same_from_everywhere(self):
+        name = "данные/ввод данных.txt"
+        self.start(files={name: "ok\n" * 9})
+        line = f"{self.p.root / name}:1-2,4-5"  # on Windows it starts with a drive letter and its colon
+        listed = self.p.tmp / "список файлов.txt"
+        listed.write_text(f"{line}\n{name}:8-8\n", encoding="utf-8")
+        self.assertEqual({name: [[1, 2], [4, 5]]}, self.asked(line))
+        self.assertEqual({name: [[1, 2], [4, 5], [8, 8]]}, self.asked("--list", str(listed)))
+        self.assertEqual({name: [[1, 2], [4, 5], [8, 8]]},
+                         self.asked("--list", "-", input=listed.read_text(encoding="utf-8")))
+
     def test_all_is_every_project_file_whatever_its_name(self):
         names = {"two words.txt", "данные/ввод данных.txt", "new файл.txt"}
         self.start(files={n: "ok\n" for n in names} | {".gitignore": "ignored.txt\n", "gone.txt": "ok\n"})
@@ -233,6 +244,15 @@ class IncompleteTest(GatesCase):
         for part in (*wrong, "holds BAD"):
             self.assertIn(part, text)
 
+    def test_a_missing_path_is_incomplete_when_nothing_else_is_wrong_or_asked(self):
+        self.start(files={"a.txt": "ok\n"})
+        for asked in (["missing.txt"], ["missing.txt:1-2"], ["missing/"], ["a.txt", "missing.txt"],
+                      ["--changed-from", "HEAD", "missing.txt"]):
+            with self.subTest(asked):
+                self.out = self.p.tmp / f"out{time.monotonic_ns()}"
+                doc = self.gates(*asked, code=11)
+                self.assertEqual(([], 1), (doc["violations"], len(doc["unchecked"])))
+
     def test_git_failures_are_incomplete(self):
         self.start(files={"bad.txt": "BAD\n"})
         for base in ("no-such-base", "", "--all"):
@@ -274,6 +294,13 @@ class GateChoiceTest(GatesCase):
         doc = self.gates("--only", "no-worse", "no-wrose", "--", "a.txt", code=11)
         self.assertEqual(["no-worse"], doc["validators"])
         self.assertEqual(["no-wrose"], [u["validator"] for u in doc["unchecked"]])
+
+    def test_what_two_kinds_of_gate_find_on_one_line_both_stays(self):
+        self.start(kinds=(WORDS_KIND, OTHER_KIND), files={"a.txt": "BAD\n", "answer.py":
+                   "def answer(p):\n    return {'validators': ['mine'], 'unchecked': [], 'violations': [{'validator': 'mine', "
+                   "'path': 'a.txt', 'line': 1, 'kind': 'word', 'grade': 'B', 'why': 'also bad'}]}\n"})
+        doc = self.gates("a.txt:1-1", code=10)
+        self.assertCountEqual([("no-bad", 1), ("mine", 1)], [(v["validator"], v["line"]) for v in doc["violations"]])
 
     def test_equal_violations_are_one_and_different_ones_on_a_line_stay(self):
         def found(validator, kind, grade, line, why):

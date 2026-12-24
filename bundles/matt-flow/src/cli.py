@@ -47,7 +47,10 @@ def step_(api, argv) -> int:
     flow.bind(api)
     step = STEPS.get((data["task"]["type"], phase))
     try:
-        out = step(data) if step else {}
+        with flow.task_slots(data["task"]) as tag:
+            out = step(data) if step else {}
+            if tag and phase == "prepare" and out and "cwd" in out:
+                out["env"] = {**out.get("env", {}), flow.slots.TAG_ENV: tag}
     except flow.FlowError as e:
         if phase == "prepare":  # what a person must settle: the runner blocks the task with why, no echo problem
             print(json.dumps({"block": str(e)}))

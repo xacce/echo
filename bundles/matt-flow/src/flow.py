@@ -223,6 +223,7 @@ unit's setting `load_cap` > 1, measured CPU load by other processes discounts it
 does not; without a load sample the wall time counts in full); one budget over several runs (the hand-in and its
 reruns alone, the release's three runs) spends what each run's `budget:` line says.
 """
+import contextlib
 import fnmatch
 import io
 import json
@@ -510,7 +511,25 @@ def plan_keys(item: dict, what: str) -> list[str]:
     return keys
 
 
-def plan(path: Path) -> dict:
+@contextlib.contextmanager
+def task_slots(task: dict):
+    """Keep the plan's tag local to this step, including nested commands and parallel test slots."""
+    tag = task.get("fields", {}).get("matt_flow_slot_tag")
+    if not tag:
+        yield None
+        return
+    old = os.environ.get(slots.TAG_ENV)
+    os.environ[slots.TAG_ENV] = tag
+    try:
+        yield tag
+    finally:
+        if old is None:
+            os.environ.pop(slots.TAG_ENV, None)
+        else:
+            os.environ[slots.TAG_ENV] = old
+
+
+def plan(path: Path, *, slot_tag: str | None = None) -> dict:
     if not path.is_file():
         raise FlowError(f"plan file not found: {path}")
     try:
@@ -570,6 +589,10 @@ def plan(path: Path) -> dict:
     made: dict[str, dict] = {}
     bulk_tasks = API.of("tasks").unit.contract >= 3  # --body-file and --field-file keep bulk data off argv
     token_args = ["--field", f"plan_token={json.dumps(p['token'])}"] if p.get("token") else []
+    if slot_tag is not None:
+        if not slots.TAG_RE.fullmatch(slot_tag):
+            raise FlowError(f"invalid slot tag {slot_tag!r}")
+        token_args += ["--field", f"matt_flow_slot_tag={json.dumps(slot_tag)}"]
     for k in order:
         t = next(x for x in items if x["key"] == k)
         prio = plan_priority(t, f"task {k!r}", default)

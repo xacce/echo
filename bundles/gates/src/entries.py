@@ -160,15 +160,16 @@ class Selection:
         if not text:
             self.missed.append(miss("empty path (use . for the current folder)", text))
             return
-        found, ranges = self.tree.find(text), None
+        name, ranges = text, None
+        found = self.tree.find(name)
         if found is None and (m := LINES.fullmatch(text)):
+            name = m["path"]
             ranges = [tuple(map(int, r.split("-"))) for r in m["ranges"].split(",")]
-            found = self.tree.find(m["path"])
-            if found is None:
-                self.missed.append(miss(self.tree.why_not(m["path"]), text))
-                return
+            found = self.tree.find(name)
         if found is None:
-            self.missed.append(miss(self.tree.why_not(text), text))
+            self.missed.append(miss(self.tree.why_not(name), text))
+        elif found in self.tree.files and name[-1] in (os.sep, os.altsep):
+            self.missed.append(miss("a trailing separator requires a folder", text))
         elif ranges is not None:
             self._lines(text, found, ranges)
         elif found in self.tree.files:

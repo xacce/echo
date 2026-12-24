@@ -313,6 +313,23 @@ def run(api, argv):
 
 
 class IncompleteTest(GatesCase):
+    def test_a_trailing_separator_requires_a_folder_even_before_a_range(self):
+        self.start(files={"a.txt": "ok", "src/b.txt": "BAD"})
+        for sep in ("/", "\\") if os.name == "nt" else ("/",):
+            with self.subTest(separator=sep):
+                wrong = ["a.txt" + sep, "a.txt" + sep + ":1-1"]
+                doc = self.gates(*wrong, "src" + sep, code=11)
+                self.assertEqual([{"path": "src/b.txt", "ranges": None}], doc["entries"])
+                self.assertEqual(wrong, [u["path"] for u in doc["unchecked"]])
+                self.assertEqual(["src/b.txt"], [v["path"] for v in doc["violations"]])
+
+    def test_exit_zero_during_handler_import_still_produces_an_incomplete_report(self):
+        self.start(kinds=(WORDS_KIND, OTHER_KIND), files={
+            "a.txt": "ok", "_echo/local/src/other.py": "import sys\nsys.exit(0)\n" + OTHER})
+        doc = self.gates("a.txt", code=11)
+        self.assertIn("SystemExit", doc["unchecked"][0]["why"])
+        self.assertIn("SystemExit", (self.out / "report.md").read_text(encoding="utf-8"))
+
     def test_what_cannot_be_checked_wins_over_the_violations_and_both_are_listed(self):
         self.start(files={"bad.txt": "BAD\n", ".gitignore": "ignored.txt\n"})
         self.p.write("ignored.txt", "BAD\n")

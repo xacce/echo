@@ -50,11 +50,28 @@ def run(api, paths=None, *, lists=(), everything: bool = False, changed_from: st
 
 
 def _run(api, folder, root, cwd, paths, lists, everything, changed_from, only):
-    kinds = api.point("gates:kinds").handlers()
-    if not kinds:
-        raise EchoError("no gate is installed: no unit contributes to gates:kinds (`explain gates:kinds`)")
     asked, files, missed = entries.select(root, cwd, paths or (), lists, everything, changed_from)
     unchecked = [_unchecked(BASE, m) for m in missed]
+    try:
+        kinds = api.point("gates:kinds").handlers()
+    except SystemExit as e:
+        # Eager loading can abort before core returns any individual handlers.
+        unchecked.append(_unchecked(BASE, {"why": f"loading gates:kinds {_failure(e)}"}))
+        validators, found = set(), []
+    else:
+        validators, found, failed = _check(kinds, asked, files, only, folder)
+        unchecked.extend(failed)
+    violations = _merged(found)
+    code = INCOMPLETE if unchecked else VIOLATIONS if violations else CLEAN
+    doc = {"format": 1, "result": RESULTS[code], "exit": code, "only": only, "entries": asked,
+           "validators": sorted(validators), "violations": violations, "unchecked": unchecked}
+    md, js = report.write(folder, doc)
+    return {**doc, "report": str(md), "json": str(js)}
+
+
+def _check(kinds, asked, files, only, folder):
+    if not kinds:
+        raise EchoError("no gate is installed: no unit contributes to gates:kinds (`explain gates:kinds`)")
     validators, found, failed = _run_kinds(kinds, asked, files, only if asked else None, folder)
     if not validators and not failed:
         # Discovery can prove something is installed, but cannot substitute for a missing answer.
@@ -63,17 +80,9 @@ def _run(api, folder, root, cwd, paths, lists, everything, changed_from, only):
             installed, _, failed = _run_kinds(kinds, [], files, None, folder)
         if not installed and not failed:
             raise EchoError(f"no gate is installed: {', '.join(cid for cid, _ in kinds)} hold none")
-    unchecked += failed
-    unchecked += [_unchecked(BASE, {"validator": name, "why": "no gate with this name answered"})
-                  for name in only or () if name not in validators]
-    if not asked:
-        validators = set()
-    violations = _merged(found)
-    code = INCOMPLETE if unchecked else VIOLATIONS if violations else CLEAN
-    doc = {"format": 1, "result": RESULTS[code], "exit": code, "only": only, "entries": asked,
-           "validators": sorted(validators), "violations": violations, "unchecked": unchecked}
-    md, js = report.write(folder, doc)
-    return {**doc, "report": str(md), "json": str(js)}
+    failed += [_unchecked(BASE, {"validator": name, "why": "no gate with this name answered"})
+               for name in only or () if name not in validators]
+    return validators if asked else set(), found, failed
 
 
 def _folder(api, out: Path | None) -> Path:

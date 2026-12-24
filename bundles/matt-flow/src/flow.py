@@ -196,8 +196,8 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   merge is pushed, no version). The version made but its push or versions:published failed: blocked with the cause
   (the field `making` keeps the version, its whole output the section `release`); the finish again pushes what origin
   lacks and runs `versions publish` for that version (its handlers may run twice), never a second version; origin
-  moved on without it: blocked with the commands that drop it. Then staging is merged back into dev (dev moved: merged and pushed again, 3 rounds;
-  a failure is only written down, the next release merges it first). The slot and the branch are released. Blocked,
+  moved on without it: blocked with the commands that drop it. Then staging is merged back into dev (dev moved:
+  merged and pushed again, 3 rounds; a failure is only written down, the next release merges it first). The slot and the branch are released. Blocked,
   or done again: `matt-flow finish-release TASK` runs the finish again with no agent; with the tested commit, only the
   staging step.
 - sync (`tasks chain ID sync`, by hand: in the normal flow a chain meets dev at merge-dev): the chain is

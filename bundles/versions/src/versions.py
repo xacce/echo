@@ -169,9 +169,9 @@ def make(api, bump: str | None = None, today: date | None = None) -> tuple[str, 
     2. Asks `versions:new-version` {version, base}: its handlers prepare the version and may commit on top, and must
        commit what they write. A refusal or a failure, or uncommitted changes or new files left: nothing is tagged,
        the message gives the commands that drop what they left.
-    3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin, both or none. A failed push says
-       how to push and publish by hand; refused as non-fast-forward (origin moved since the fetch), how to drop the
-       version and make it again.
+    3. Tags the resulting HEAD `v<version>` and pushes the staging branch and the tag to origin, both or none. A failed
+       push says how to push and publish by hand; refused as non-fast-forward (origin moved since the fetch), how to
+       drop the version and make it again.
     4. Calls `versions:published` {version, commit}."""
     staging, branch = branches.role(api, "staging"), api.git("branch", "--show-current")
     if branch != staging:

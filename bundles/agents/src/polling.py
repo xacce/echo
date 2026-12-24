@@ -17,10 +17,16 @@ PROBE_TIMEOUT = 65
 PATIENCE_SECONDS = 5
 
 
-def patiently(flights, ready, timeout=None):
-    """Wait for {key: Future}. After PATIENCE_SECONDS, ready({key: finished Future}) may end the wait early."""
+def patiently(flights, ready, timeout=None, deadline=None):
+    """Wait for {key: Future}. After a while, ready({key: finished Future}) may end the wait early.
+
+    The while is PATIENCE_SECONDS, and at most half of what is left until the timeout or the caller's deadline:
+    a choice made as the time runs out leaves nothing for the call itself.
+    """
     start = time.monotonic()
-    patient, end = start + PATIENCE_SECONDS, None if timeout is None else start + timeout
+    end = None if timeout is None else start + timeout
+    limits = [at for at in (end, deadline) if at is not None]
+    patient = start + min([PATIENCE_SECONDS, *(max(0, at - start) / 2 for at in limits)])
     while True:
         done = {key: flight for key, flight in flights.items() if flight.done()}
         when = time.monotonic()
@@ -32,7 +38,7 @@ def patiently(flights, ready, timeout=None):
              return_when=FIRST_COMPLETED)
 
 
-def gather(tasks, ready=None):
+def gather(tasks, ready=None, deadline=None):
     """Run {key: task(cancel)} at once. A task given up on is cancelled and left out of {key: result}."""
     if len(tasks) < 2:
         return {key: task(threading.Event()) for key, task in tasks.items()}
@@ -51,7 +57,8 @@ def gather(tasks, ready=None):
         running[key] = cancel, thread
         thread.start()
     try:
-        done = patiently(flights, ready and (lambda done: ready({k: f.result() for k, f in done.items()})))
+        done = patiently(flights, ready and (lambda done: ready({k: f.result() for k, f in done.items()})),
+                         deadline=deadline)
         return {key: done[key].result() for key in tasks if key in done}
     finally:
         left = [running[key] for key, flight in flights.items() if not flight.done()]
@@ -148,9 +155,10 @@ def by_name(pairs):
     return groups
 
 
-def assemble(registry, pairs, previous, tasks, fits):
+def assemble(registry, pairs, previous, tasks, fits, deadline=None):
     """Check the instances at once, without waiting for a slow one while fits(candidates) accepts a checked one."""
-    parts = gather(tasks, fits and (lambda done: fits([c for p in done.values() for c in p.choice.candidates.values()])))
+    parts = gather(tasks, fits and (lambda done: fits([c for p in done.values() for c in p.choice.candidates.values()])),
+                   deadline)
     prepared = Prepared(selection.Selection(registry, [], {}), previous, {})
     for name, part in parts.items():
         prepared.updates.update(part.updates)
@@ -190,7 +198,7 @@ def bounded(api, registry, pairs, previous, session, deadline, *, fits=None):
         inst = registry.instances[name]
         tasks[name] = (partial(child, name, models) if inst["host"] == "local" and "adapter" in inst else
                        partial(local, registry, name, models, previous, session, quotas=previous is not None))
-    return assemble(registry, pairs, previous, tasks, fits)
+    return assemble(registry, pairs, previous, tasks, fits, deadline)
 
 
 def offline(api, registry, pairs, previous, session, *, deadline=None, fits=None):
@@ -240,7 +248,7 @@ def offline(api, registry, pairs, previous, session, *, deadline=None, fits=None
     tasks = {name: partial(measured, name, models) if name in custom else
              partial(local, registry, name, models, previous, session, quotas=True)
              for name, models in by_name(pairs).items()}
-    return assemble(registry, pairs, previous, tasks, fits)
+    return assemble(registry, pairs, previous, tasks, fits, deadline)
 
 
 def worker(api, argv):

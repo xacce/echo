@@ -4753,8 +4753,8 @@ class SlowCLI(TestCase):
     def test_a_short_caller_deadline_ends_the_check_of_a_hung_cli(self):
         api = self.account("opencode")
         began = time.monotonic()
-        with self.assertRaises((client.Rejected, TimeoutError)):
-            client.call(dict(self.job, timeout=2, env={"FAKE_HANG": "opencode"}), api=api)
+        result = client.call(dict(self.job, timeout=2, env={"FAKE_HANG": "opencode"}), api=api)
+        self.assertEqual((result["outcome"], result["reason"]), ("failed", "call deadline exceeded"), result)
         self.assertLess(time.monotonic() - began, 8)
         self.assert_hung_cli_stopped()
 

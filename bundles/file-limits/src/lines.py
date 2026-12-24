@@ -105,11 +105,11 @@ def violation(path: str, kind: str, fact: str, guidance: str) -> None:
     print(json.dumps({"path": path, "kind": kind, "grade": "B", "why": f"{fact}\n\n{guidance}"}))
 
 
-def gate_groups(api, check, kind: str, guidance: str, manifest) -> None:
+def gate_groups(api, check, kind: str, guidance: str, manifests) -> None:
     """The validator of a limit on groups of files: what `check` (a handler built on check_groups) counts in the
-    gate's files, reported for each group over the limit that a named entry belongs to (a counted file of it, or its
-    manifest). `manifest(files, key)` gives the file that makes the group, None when the project has none: the
-    violation is then at the group's first file."""
+    gate's files, reported for each group over the limit that a named entry belongs to (a counted file of it, or one of
+    the files that make it). `manifests(view)` gives a function of a group's key to those files, the one to report
+    first; with none the violation is at the group's first counted file."""
     given = gate_input()
     view = View(api.project.root, False, given["all_files"])
     over: list = []
@@ -118,11 +118,12 @@ def gate_groups(api, check, kind: str, guidance: str, manifest) -> None:
         check(api, {})
     finally:
         _measuring.reset(token)
+    made_by = manifests(view)
     asked = {e["path"] for e in given["entries"]}
     for key, fact, members in over:
-        home = manifest(view.files, key)
-        if not asked.isdisjoint([home, *members]):
-            violation(home or min(members), kind, fact, guidance)
+        own = made_by(key)
+        if not asked.isdisjoint([*own, *members]):
+            violation(own[0] if own else min(members), kind, fact, guidance)
 
 
 def echo1_limit(api, payload: dict, script: str) -> dict:

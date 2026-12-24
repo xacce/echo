@@ -6,15 +6,15 @@ from echo_ext.file_limits.lines import gate_groups
 from . import check
 
 
-def _manifest(files, assembly):
-    """The .asmdef of its folder, else the .asmref there (an assembly defined outside the project); Assembly-CSharp
-    and its like have neither."""
-    folder = assembly[1]
-    here = sorted((f for f in files if f.endswith((".asmdef", ".asmref")) and str(PurePosixPath(f).parent) == folder),
-                  key=lambda f: (not f.endswith(".asmdef"), f))
-    return here[0] if here else None
+def _manifests(view):
+    """The .asmdef of the assembly and every .asmref that adds a folder to it. One defined outside the project has
+    only its .asmref; Assembly-CSharp and its like have neither."""
+    homes = check.assembly_map(view)
+    found = sorted((f for f in view.files if f.endswith((".asmdef", ".asmref"))),
+                   key=lambda f: (not f.endswith(".asmdef"), f))
+    return lambda assembly: [f for f in found if homes.get(str(PurePosixPath(f).parent)) == assembly]
 
 
 def run(api, argv) -> int:
-    gate_groups(api, check.everything, "assembly-lines", check.GUIDANCE, _manifest)
+    gate_groups(api, check.everything, "assembly-lines", check.GUIDANCE, _manifests)
     return 0

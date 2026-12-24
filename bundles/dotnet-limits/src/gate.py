@@ -5,10 +5,10 @@ from echo_ext.file_limits.lines import gate_groups
 from . import check
 
 
-def _manifest(files, project):
-    return project  # a project is known by its .csproj
+def _manifests(view):
+    return lambda project: [project]  # a project is known by its .csproj
 
 
 def run(api, argv) -> int:
-    gate_groups(api, check.everything, "project-lines", check.GUIDANCE, _manifest)
+    gate_groups(api, check.everything, "project-lines", check.GUIDANCE, _manifests)
     return 0

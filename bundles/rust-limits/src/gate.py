@@ -6,10 +6,10 @@ from echo_ext.file_limits.lines import gate_groups
 from . import check
 
 
-def _manifest(files, crate):
-    return str(PurePosixPath(crate) / "Cargo.toml")
+def _manifests(view):
+    return lambda crate: [str(PurePosixPath(crate) / "Cargo.toml")]
 
 
 def run(api, argv) -> int:
-    gate_groups(api, check.everything, "crate-lines", check.GUIDANCE, _manifest)
+    gate_groups(api, check.everything, "crate-lines", check.GUIDANCE, _manifests)
     return 0

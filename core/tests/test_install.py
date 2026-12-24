@@ -510,7 +510,6 @@ class InstallTests(testkit.TestCase):
         self.assertIn('exec python3 "$root/_echo/client/echo.py"', hook.read_text(encoding="utf-8"))
         self.assertEqual(self.pin()["core"]["from"], "release:2.0.0")
 
-
     def agents(self) -> Path:
         d = self.tmp / "src" / "agents"
         (d / "src").mkdir(parents=True, exist_ok=True)
@@ -634,6 +633,80 @@ class InstallTests(testkit.TestCase):
         local = json.loads((self.root / "_echo/local/unit.json").read_text(encoding="utf-8"))
         self.assertEqual(local["configure"], {"core": {"git_hooks": False}})
         self.assertNotIn("disable", local)  # no agents in that set
+
+    def test_a_light_set_without_agents_stays_light_through_sync_attach_use_and_remove(self):
+        self.publish("1.0.0", self.notes("a"))
+        self.publish("2.0.0", self.notes("b", fmt=2, migrate={1: UPPER}))
+        hooks = self.own_hooks(self.root)
+        (self.root / "CLAUDE.md").write_text("mine\n", encoding="utf-8", newline="\n")
+        self.yes.init(self.root, {"release": "1.0.0"}, ["notes"], light=True)
+        self.assertEqual(self.run_client("notes", "add", "hi").returncode, 0)
+        steps = (("sync", lambda _: self.assertEqual(self.run_client("sync").returncode, 0)),
+                 ("attach", lambda inst: inst.attach(self.root)),
+                 ("use", lambda inst: inst.use(self.root, {"release": "2.0.0"})),
+                 ("remove", lambda inst: inst.remove(self.root, data=False)))
+        for name, step in steps:
+            inst, plan = self.recording()
+            step(inst)
+            if name in ("attach", "use"):
+                self.assertTrue([x for x in plan if x.startswith("  light:")], (name, plan))
+            self.assertEqual(self.hooks_of(self.root), hooks, name)
+            self.assert_no_agent_files(self.root)
+        self.assertFalse((self.root / "_echo/client").exists())
+
+    def test_without_light_the_plans_the_unit_the_hooks_and_the_agent_files_are_as_before(self):
+        self.publish("1.0.0", self.notes("a"), extra=(self.agents(),))
+        hooks = self.root / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        (hooks / "pre-commit").write_text("#!/bin/sh\n# mine\n", encoding="utf-8", newline="\n")
+        client, unit = self.root / "_echo" / "client", self.root / "_echo/local/unit.json"
+        inst, plan = self.recording()
+        inst.init(self.root, {"release": "1.0.0"}, ["notes", "agents"])
+        self.assertEqual(plan, [f"init echo in {self.root}:", f"  {client / 'echo.py'}, {client / 'echo.pin'}",
+                                f"  {unit} requiring notes, agents", "  git hook dispatcher, agent files (sync)"])
+        self.assertEqual(json.loads(unit.read_text(encoding="utf-8")),
+                         {"name": "local", "description": "This project's own unit.", "api": 1,
+                          "requires": {"notes": ">=1", "agents": ">=1"}})
+        inst, plan = self.recording()
+        inst.attach(self.root)
+        self.assertEqual(plan, [f"attach {self.root} to echo:", "  git hook dispatcher, agent files (sync)"])
+        self.assertIn("# mine", (hooks / "pre-commit.local").read_text(encoding="utf-8"))
+        self.assertIn(install.STUB_MARK, (hooks / "pre-commit").read_text(encoding="utf-8"))
+        for rel in ("CLAUDE.md", "AGENTS.md", ".claude/settings.local.json", ".codex/hooks.json",
+                    ".claude/skills/s/SKILL.md"):
+            self.assertTrue((self.root / rel).is_file(), rel)
+        inst, plan = self.recording()
+        inst.remove(self.root, data=False)
+        self.assertEqual(plan, [f"remove echo from {self.root}:", f"  delete {client}", "  git hook dispatcher"])
+        self.assertIn("# mine", (hooks / "pre-commit").read_text(encoding="utf-8"))
+
+    def test_import_leaves_the_hooks_alone_only_when_the_projects_unit_says_so(self):
+        self.publish("1.0.0", self.importing_notes("a"))
+        for off in (False, True):
+            with self.subTest(git_hooks_off=off):
+                root = self.tmp / f"import-{off}"
+                git(self.tmp, "init", "-q", str(root))
+                old = root / "_echo"
+                (old / "local").mkdir(parents=True)
+                (old / "echo.py").write_text("# echo 1\n", encoding="utf-8")
+                (old / "notes.txt").write_text("a b\n", encoding="utf-8")
+                (old / "config.json").write_text('{"notes_loud": true}', encoding="utf-8")
+                doc = {"name": "local", "description": "mine.", "api": 1, "requires": {"notes": ">=1"}}
+                if off:
+                    doc["configure"] = {"core": {"git_hooks": False}}
+                (old / "local/unit.json").write_text(json.dumps(doc), encoding="utf-8")
+                hooks = self.own_hooks(root) if off else {}
+                inst, plan = self.recording()
+                inst.import_v1(root, {"release": "1.0.0"}, None)
+                paths = f"  {old / 'client'}, {old / 'local/unit.json'}, "
+                line = next(x for x in plan if x.startswith(paths))[len(paths):]
+                if off:
+                    self.assertTrue(line.startswith("light: no git hook dispatcher"), line)
+                    self.assertEqual(self.hooks_of(root), hooks)
+                else:
+                    self.assertEqual(line, "git hook dispatcher, agent files (sync)")
+                    self.assertIn(install.STUB_MARK, (root / ".git/hooks/pre-commit").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

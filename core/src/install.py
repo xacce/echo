@@ -58,14 +58,14 @@ def git_hooks_wanted(doc: dict) -> bool:
     return value
 
 
-def side_line(doc: dict, pin_units: dict | None = None) -> str:
-    """The plan's line on what a command puts into the project beside `_echo/`; `pin_units`: the set's, when known."""
+def beside(doc: dict, names) -> str:
+    """For a plan: what a command puts into the project beside `_echo/`; `names`: the units of the set."""
     if git_hooks_wanted(doc):
-        return "  git hook dispatcher, agent files (sync)"
-    if AGENT_FILES_ID in doc.get("disable", []) or (pin_units is not None and "agents" not in pin_units):
-        return ("  light: no git hook dispatcher (the hooks folder is not touched), no echo line in CLAUDE.md / "
+        return "git hook dispatcher, agent files (sync)"
+    if AGENT_FILES_ID in doc.get("disable", []) or "agents" not in names:
+        return ("light: no git hook dispatcher (the hooks folder is not touched), no echo line in CLAUDE.md / "
                 "AGENTS.md, no agent session hook, no agent skills")
-    return "  agent files (sync); git hooks are off (configure.core.git_hooks): the hooks folder is not touched"
+    return "agent files (sync); git hooks are off (configure.core.git_hooks): the hooks folder is not touched"
 
 
 class Installer:
@@ -237,7 +237,7 @@ class Installer:
         plan = [f"init echo in {root}:", f"  {client / 'echo.py'}, {client / 'echo.pin'}",
                 f"  {root / '_echo/local/unit.json'} requiring {', '.join(wanted) or 'nothing'}",
                 *(f"  {root / '_echo/local/unit.json'}: {c}" for c in changed),
-                side_line(doc, pin["units"])]
+                f"  {beside(doc, pin['units'])}"]
         if not asked:
             self.ask(plan)
         self._write_client(root, pin)
@@ -273,8 +273,10 @@ class Installer:
         if not (old / "echo.py").is_file() or (old / "client").exists():
             raise EchoError(f"{old}: not an echo 1 _echo/ (no echo.py, or echo 2's client is there already)")
         moved = common_dir(root) / "echo" / "v1" / time.strftime("%Y%m%d-%H%M%S") / "_echo"
+        doc = local_unit(root)
+        names = wanted if wanted is not None else doc.get("requires", {})
         self.ask([f"import echo 1 of {root} into echo 2:", f"  {old} moves to {moved} (kept, out of the worktree)",
-                  f"  {old / 'client'}, {old / 'local/unit.json'}", side_line(local_unit(root)),
+                  f"  {old / 'client'}, {old / 'local/unit.json'}, {beside(doc, names)}",
                   "  every unit takes its data and settings from the old _echo/; you commit the result"])
         moved.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(old), str(moved))
@@ -336,7 +338,7 @@ class Installer:
             raise EchoError(f"{root}: no _echo/client/echo.pin: echo-install init")
         missing = self._missing(pin)
         self.ask([f"attach {root} to echo:", *(f"  install {m}" for m in missing),
-                  side_line(local_unit(root), pin["units"])])
+                  f"  {beside(local_unit(root), pin['units'])}"])
         for source in {self._source(pin[k] if k == "core" else pin["units"][k]) for k in missing}:
             self.resolve(json.loads(source))
         self._attach(root, pin)
@@ -438,7 +440,7 @@ class Installer:
                     for n, e in {"core": new["core"], **new["units"]}.items()
                     if (was.get(n) or {}).get("hash") != e["hash"]),
                   *(f"  {n}: dropped" for n in was if n not in new["units"] and n != "core"),
-                  *([] if git_hooks_wanted(doc) else [side_line(doc, new["units"])]),
+                  *([] if git_hooks_wanted(doc) else [f"  {beside(doc, new['units'])}"]),
                   *(f"  migrate {s.id}: format {a} -> {b}" for s, a, b in plan)])
         work = common / "echo" / "use" / time.strftime("%Y%m%d%H%M%S")
         journal = work / "journal.json"

@@ -1,0 +1,16 @@
+{
+ "task": 603,
+ "chain": "chain/quality-gate",
+ "areas": [],
+ "tests": [
+  "echo:core/alone",
+  "echo:core/test_install.InstallTests.test_a_git_hooks_setting_that_is_no_boolean_is_refused_before_anything",
+  "echo:core/test_install.InstallTests.test_a_light_init_stays_light_through_sync_attach_and_use",
+  "echo:core/test_install.InstallTests.test_a_light_set_without_agents_stays_light_through_sync_attach_use_and_remove",
+  "echo:core/test_install.InstallTests.test_echo_install_init_takes_light",
+  "echo:core/test_install.InstallTests.test_git_hooks_off_in_the_projects_unit_keeps_the_hooks_folder_and_the_agent_files_are_written",
+  "echo:core/test_install.InstallTests.test_import_leaves_the_hooks_alone_only_when_the_projects_unit_says_so",
+  "echo:core/test_install.InstallTests.test_light_is_refused_for_an_echo_without_it",
+  "echo:core/test_install.InstallTests.test_without_light_the_plans_the_unit_the_hooks_and_the_agent_files_are_as_before"
+ ]
+}

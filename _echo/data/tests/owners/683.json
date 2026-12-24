@@ -12,6 +12,8 @@
   "echo:gates/test_gates.IncompleteTest.test_a_failing_kind_stops_no_other",
   "echo:gates/test_gates.IncompleteTest.test_a_malformed_process_reply_is_discarded_as_a_whole",
   "echo:gates/test_gates.IncompleteTest.test_a_missing_path_is_incomplete_when_nothing_else_is_wrong_or_asked",
+  "echo:gates/test_gates.IncompleteTest.test_a_trailing_separator_requires_a_folder_even_before_a_range",
+  "echo:gates/test_gates.IncompleteTest.test_exit_zero_during_handler_import_still_produces_an_incomplete_report",
   "echo:gates/test_gates.IncompleteTest.test_git_failures_are_incomplete",
   "echo:gates/test_gates.IncompleteTest.test_what_cannot_be_checked_wins_over_the_violations_and_both_are_listed",
   "echo:gates/test_gates.InputTest.test_a_full_path_with_spaces_and_cyrillic_is_read_the_same_from_everywhere",

@@ -100,12 +100,22 @@ class RunTest(ScriptCase):
         self.start({"a.txt": "BAD\n"}, extra=[unit])
         doc = self.gates("a.txt", code=10)
         self.assertEqual([("no-bad", "a.txt", 1)], self.found(doc))
-        self.assertNotIn("agents", self.p.run("context").stdout.split())
+        units = json.loads(self.p.set_path.read_text(encoding="utf-8"))["units"]
+        self.assertCountEqual(["gates", "script-gates", "word-rules"], units)
 
     def test_names_with_spaces_and_cyrillic_reach_the_script_and_come_back(self):
         name = "Папка с пробелом/Файл.txt"
         self.start({**validator("no-bad"), name: "BAD\n"})
         self.assertEqual([("no-bad", name, 1)], self.found(self.gates(name, code=10)))
+
+    def test_a_list_far_over_a_pipes_buffer_reaches_the_script_whole(self):
+        names = [f"Assets/{'long name ' * 8}{i:04}.asset" for i in range(1000)]
+        self.start({**validator("no-bad"), **dict.fromkeys(names, "ok\n"), names[-1]: "BAD\n"})
+        self.assertEqual([("no-bad", names[-1], 1)], self.found(self.gates("Assets", code=10)))
+        given = self.given()
+        self.assertEqual(names, [e["path"] for e in given["entries"]])
+        self.assertLessEqual(set(names), set(given["all_files"]))
+        self.assertGreater(len(json.dumps(given)), 128 * 1024)
 
     def test_only_runs_the_named_validator(self):
         self.start({**validator("no-bad"), **validator("broken", "raise SystemExit(5)"), "a.txt": "BAD\n"})
@@ -159,6 +169,11 @@ class BrokenTest(ScriptCase):
         self.assertIn("8 bad records", why)
         self.assertIn("line 2", why)
 
+    def test_a_record_without_a_line_is_about_the_whole_file(self):
+        whole = {"path": "a.txt", "kind": "word", "grade": "B", "why": "said"}
+        self.start({**validator("meta", emits(whole)), "a.txt": "ok\n"})
+        self.assertEqual([("meta", "a.txt", None)], self.found(self.gates("a.txt", code=10)))
+
     def test_an_unknown_kind_names_it(self):
         self.start({**validator("odd", emits(record(kind="other"))), "a.txt": "ok\n"})
         self.assertIn("'other'", self.reasons(self.gates("a.txt", code=11)))
@@ -178,6 +193,18 @@ class BrokenTest(ScriptCase):
         why = self.reasons(doc)
         self.assertIn(f"{DIR}/odd.json", why)
         self.assertIn("extension", why)
+
+    def test_a_broken_passport_names_the_file_and_what_is_wrong(self):
+        self.start({f"{DIR}/cut.json": "{", f"{DIR}/cut.py": "", f"{DIR}/list.json": "[]", f"{DIR}/list.py": "",
+                    f"{DIR}/bare.json": json.dumps({"kinds": "word", "grades": []}), f"{DIR}/bare.py": "",
+                    "a.txt": "ok\n"})
+        doc = self.gates("a.txt", code=11)
+        why = {u["validator"]: u["why"] for u in doc["unchecked"]}
+        self.assertCountEqual(["cut", "list", "bare"], why)
+        for name in why:
+            self.assertIn(f"{DIR}/{name}.json", why[name])
+        for part in ("'kinds' is a list", "'grades' is empty", "missing key 'description'"):
+            self.assertIn(part, why["bare"])
 
     def test_a_passport_or_a_script_alone_is_incomplete(self):
         self.start({f"{DIR}/no-script.json": passport(), f"{DIR}/no-passport.py": "",

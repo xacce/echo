@@ -1,7 +1,6 @@
 """Read dev by object id. Carry line ages and consecutive repair counts across first-parent diffs."""
 import hashlib
 import subprocess
-from collections import Counter
 from contextlib import contextmanager
 from difflib import SequenceMatcher
 from itertools import groupby
@@ -70,12 +69,38 @@ def reader(root):
             proc.stdin.close()
 
 
-def keys(lines):
-    # Repeated braces, comments etc. in one file each deserve coverage.
-    counts = Counter()
-    for line in lines:
-        counts[line] += 1
-        yield hashlib.sha256(line + b"\0" + str(counts[line]).encode()).hexdigest()
+def origins(state, path, oid, length):
+    """Runs of consecutive lines from the same original file revision."""
+    source = oid + ":" + path
+    runs = state.get("origins", {}).get(source, [(length, source, 0)])
+    for count, birth, start in runs:
+        for index in range(start, start + count):
+            yield birth, index
+
+
+def keys(state, path, oid, lines):
+    for (birth, index), line in zip(origins(state, path, oid, len(lines)), lines, strict=True):
+        prefix = f"{birth}\0{index}\0".encode("utf-8", "surrogateescape")
+        yield hashlib.sha256(prefix + line).hexdigest()
+
+
+def inherit(state, path, old, target, new, length, edits):
+    # Keep prior revisions too. An exact revert restores even deleted occurrences.
+    snapshots = state.setdefault("origins", {})
+    source = new + ":" + target
+    if source in snapshots:
+        return
+    previous = list(origins(state, path, old, length))
+    runs = []
+    for op, i, j, a, b in edits:
+        for n in range(a, b):
+            # Aligned replacements retain their location but get a different content key.
+            birth, index = previous[i + n - a] if n - a < j - i else (source, n)
+            if runs and runs[-1][1] == birth and runs[-1][2] + runs[-1][0] == index:
+                runs[-1][0] += 1
+            else:
+                runs.append([1, birth, index])
+    snapshots[source] = runs
 
 
 def changes(root, head, previous):
@@ -140,6 +165,10 @@ def update(root, head, state, read):
                 continue
             if old == new:
                 ages[target] = before[path]
+                if path != target:
+                    snapshots = state.setdefault("origins", {})
+                    snapshots[new + ":" + target] = snapshots.get(old + ":" + path, [
+                        [len(read(old)), old + ":" + path, 0]])
                 continue
             after = read(new)
             if not after:
@@ -150,7 +179,9 @@ def update(root, head, state, read):
             original = read(old)
             prior = expand(before[path], len(original))
             current = []
-            for op, i, j, a, b in SequenceMatcher(None, original, after).get_opcodes():
+            diff = SequenceMatcher(None, original, after).get_opcodes()
+            inherit(state, path, old, target, new, len(original), diff)
+            for op, i, j, a, b in diff:
                 if op == "equal":
                     current.extend(prior[i:j])
                 else:

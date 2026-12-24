@@ -18,11 +18,13 @@ class Queue:
     def __init__(self, validator, state):
         self.validator = validator
         self.seen = state["seen"].get(validator.name, {})
+        self.excluded = state.get("excluded", {}).get(validator.name, {})
         self.busy = set()
         self.reserved = defaultdict(list)
         for job in state["pending"]:
             if job["validator"] == validator.name:
                 self.busy.update(job["keys"])
+                self.busy.update(job.get("scanned", []))
                 for entry in job["entries"]:
                     self.reserved[entry["path"]].extend(entry["ranges"])
         self.files = {}
@@ -77,16 +79,22 @@ class Queue:
             for offset in (-1, 1, -2, 2):
                 if len(used) < stop and 1 <= n + offset <= len(self.files[path]):
                     include(path, n + offset, "context")
-        for date, path, n in sorted(self.backlog):
-            if len(used) >= limit:
+        self.backlog.sort()
+        for date, path, n in self.backlog:
+            if date or len(used) >= limit:
                 break
-            include(path, n, "older validator" if date else "unseen")
+            include(path, n, "unseen")
         # When even the unseen backlog consists of changes, give the oldest ones a turn too.
         if len(used) < limit and self.changed:
             for _, path, n in sorted(self.changed, key=lambda row: -row[0]):
                 if len(used) >= limit:
                     break
                 include(path, n, "unseen")
+        for date, path, n in self.backlog:
+            if len(used) >= limit:
+                break
+            if date:
+                include(path, n, "older validator")
         entries = [{"path": p, "ranges": ranges(lines)} for p, lines in selected.items()]
         return dict(validator=self.validator.name, version=self.validator.version, entries=entries,
                     keys=sorted(used), why=why)
@@ -95,9 +103,10 @@ class Queue:
 def pick(validators, paths, read, state, limit):
     queues = [Queue(v, state) for v in validators]
     for path, oid in paths.items():
-        applicable = [q for q in queues if q.validator.covers(path)]
+        applicable = [q for q in queues if q.validator.covers(path)
+                      and q.excluded.get(path) != [oid, q.validator.version]]
         if applicable:
-            content = list(keys(read(oid)))
+            content = list(keys(state, path, oid, read(oid)))
             ages = expand(state["ages"].get(path), len(content))
             for q in applicable:
                 q.add(path, content, ages)

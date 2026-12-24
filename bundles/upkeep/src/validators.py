@@ -48,13 +48,21 @@ class Validator:
         digest = hashlib.sha256(json.dumps([handler, self.settings], sort_keys=True).encode())
         if self.script or self.prompt:
             point = api.point(owner + ":validators")
-            files = [(fid, path) for fid, path in point.files()
-                     if fid.partition(":")[2] in {f"{point.spec['dir']}/{name}{ext}"
-                                                   for ext in (".json", ".py" if self.script else ".md")}]
-            if len(files) != 2 or len({fid.partition(":")[0] for fid, _ in files}) != 1:
+            given = dict(point.files())
+            providers = []
+            for unit in api.units():
+                folder = unit.path / point.spec["dir"]
+                if not folder.is_dir():
+                    continue
+                ids = [f"{unit.name}:{folder.name}/{p.name}" for p in folder.iterdir()
+                       if p.stem == name and p.suffix in (".json", ".py" if self.script else ".md") and p.is_file()]
+                # Disabling either physical half disables this provider's entire pair.
+                if ids and all(fid in given for fid in ids):
+                    providers.append(ids)
+            if len(providers) != 1 or len(providers[0]) != 2:
                 raise EchoError(f"{name}: expected one passport and its script or prompt")
-            for fid, path in sorted(files):
-                data = path.read_bytes().replace(b"\r\n", b"\n")
+            for fid in sorted(providers[0]):
+                data = given[fid].read_bytes().replace(b"\r\n", b"\n")
                 digest.update(hashlib.sha256(data).digest())
                 if fid.endswith(".json"):
                     try:
@@ -67,7 +75,9 @@ class Validator:
                         raise EchoError(f"{name}: invalid passport")
         else:
             unit = next(u for u in api.units() if u.name == owner)
+            digest.update(json.dumps(configured.get(owner, {}), sort_keys=True).encode())
             if owner == "local":
+                digest.update((unit.path / "unit.json").read_bytes())
                 for path in sorted((unit.path / "src").rglob("*.py")):
                     digest.update(hashlib.sha256(path.read_bytes()).digest())
             else:

@@ -4839,6 +4839,115 @@ class ReleaseGitTests(TestCase):
                                         capture_output=True, text=True).stdout.strip(), "")
 
 
+# The project's own versions handlers: new-version commits the version's file, published logs what it was given and
+# fails while the file `fail` stands beside the log.
+RELEASE_HANDLERS = """import os, subprocess
+from pathlib import Path
+
+
+def prepare(api, payload):
+    root = api.project.root
+    (root / "VERSION").write_text(payload["version"], encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "VERSION"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "version " + payload["version"]], check=True)
+
+
+def published(api, payload):
+    log = Path(os.environ["PUBLISH_LOG"])
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(payload["version"] + " " + payload["commit"] + "\\n")
+    if (log.parent / "fail").exists():
+        raise api.EchoError("the package registry is down")
+"""
+
+
+class ReleasePublishTests(EndToEnd):
+    """A release whose version was made and not published, with the real versions, an origin and the runner's steps:
+    `matt-flow finish-release` pushes what origin lacks, publishes the same version again and merges staging back."""
+    DEV = "develop"
+
+    def setUp(self):
+        super().setUp()
+        self.p.write("_echo/local/src/release.py", RELEASE_HANDLERS)
+        doc = self.local()
+        doc["configure"]["pr"]["staging"] = "main"
+        doc["configure"]["versions"] = {"scheme": "counter"}
+        doc["contrib"] = {"versions:new-version": [{"id": "file", "run": "release:prepare"}],
+                          "versions:published": [{"id": "log", "run": "release:published"}]}
+        self.p.local(doc)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "versions")
+        git(self.repo, "switch", "-q", self.DEV)
+        git(self.repo, "merge", "-q", "--no-edit", "main")
+        git(self.repo, "push", "-q", "origin", "main", self.DEV)
+        git(self.repo, "switch", "-q", "main")
+        self.log, self.fail = self.tmp / "published.log", self.tmp / "fail"
+        self.tid = int(self.run_echo("tasks", "add", "Release", "--type", "release").strip())
+        self.run_echo("tasks", "release", str(self.tid))
+        self.slot = Path(self.step("prepare", self.tid)["cwd"])
+        # the gate passed: the tested commit is dev, only the staging step is left
+        (self.slot / "feature.txt").write_text("x\n", encoding="utf-8")
+        git(self.slot, "add", "feature.txt")
+        git(self.slot, "commit", "-q", "-m", "feature")
+        git(self.slot, "push", "-q", "origin", f"HEAD:{self.DEV}")
+        self.run_echo("tasks", "field", str(self.tid), "tested", json.dumps(git(self.slot, "rev-parse", "HEAD")))
+
+    def env(self) -> dict:
+        return {**super().env(), "PUBLISH_LOG": str(self.tmp / "published.log")}
+
+    def published(self) -> list[str]:
+        return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+
+    def blocked(self) -> str:
+        self.assertEqual(self.task(self.tid)["status"], "blocked")
+        log = json.loads(self.run_echo("tasks", "log", str(self.tid), "--json"))
+        return next(e["reason"] for e in reversed(log) if e["event"] == "moved" and e["new"] == "blocked")
+
+    def finish_again(self) -> None:
+        self.run_echo("matt-flow", "finish-release", str(self.tid))
+        self.step("prepare", self.tid)
+        self.script_turn(self.tid)
+
+    def assert_released(self, commit: str) -> None:
+        task = self.task(self.tid)
+        self.assertEqual((task["status"], task["fields"].get("version"), task["fields"].get("released")),
+                         ("done", "v1", True), task["sections"])
+        self.assertEqual(git(self.origin, "tag"), "v1")
+        self.assertEqual(git(self.origin, "rev-parse", "v1^{commit}"), commit)
+        self.assertEqual(git(self.origin, "rev-parse", "main"), commit)  # no commit added
+        self.assertTrue(self.ancestor(self.origin, self.DEV, commit))  # merged back
+        self.assertNotIn("making", task["fields"])
+
+    def test_a_version_whose_publishing_failed_is_published_again(self):
+        self.fail.touch()
+        self.hand_in(self.tid)
+        commit = git(self.origin, "rev-parse", "v1^{commit}")
+        why = self.blocked()
+        self.assertIn("the package registry is down", why)
+        self.assertIn(f"v1 is tagged at {commit[:12]} and pushed", why)
+        self.assertIn(f"`python _echo/client/echo.py matt-flow finish-release {self.tid}`", why)
+        self.assertNotIn("versions publish", why)  # one command, not two
+        self.assertFalse(self.ancestor(self.origin, self.DEV, commit))
+        self.finish_again()  # not fixed yet: blocked with the same cause, nothing made
+        self.assertIn("the package registry is down", self.blocked())
+        self.fail.unlink()
+        self.finish_again()
+        self.assert_released(commit)
+        self.assertEqual(self.published(), [f"1 {commit}"] * 3)
+
+    def test_a_version_whose_push_failed_is_pushed_then_published(self):
+        git(self.repo, "remote", "set-url", "--push", "origin", str(self.tmp / "missing.git"))
+        self.hand_in(self.tid)
+        commit = git(self.repo, "rev-parse", "v1^{commit}")
+        self.assertIn(f"v1 is tagged at {commit[:12]} but not pushed", self.blocked())
+        self.assertIn(f"matt-flow finish-release {self.tid}`", self.blocked())
+        self.assertEqual((self.published(), git(self.origin, "tag")), ([], ""))
+        git(self.repo, "remote", "set-url", "--push", "origin", str(self.origin))
+        self.finish_again()
+        self.assert_released(commit)
+        self.assertEqual(self.published(), [f"1 {commit}"])
+
+
 class NoSquashTests(TestCase):
     """matt-flow merges every PR with a merge commit: no `--squash` left in the unit."""
 

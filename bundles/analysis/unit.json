@@ -1,6 +1,6 @@
 {
  "name": "analysis",
- "description": "LLM code analysis by profile: scripts split the code into units, agents return strict JSONL, a script validates and merges it; pr open refuses while a blocking problem sits on a changed line.",
+ "description": "Deprecated. LLM code analysis by profile: scripts split the code, agents return strict JSONL, a script validates and merges it; pr open refuses a blocking problem on a changed line.",
  "api": 2,
  "requires": {"agents": ">=4", "catalog": ">=1", "pr": ">=1"},
  "exports": {"modules": ["analysis"]},

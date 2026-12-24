@@ -1792,12 +1792,17 @@ def export(inst, session):
     def test_custom_adapter_final_event_is_stopped_within_isolation(self):
         self.configure({"x": {}}, extra="""
 def final_event(inst, log):
+    import os
+    log_event(inst, "final_event", os.getpid())
     return Path(log).read_text().strip().startswith("start")
 """)
         self.p.write("worker.py", "import time\nprint('start', flush=True)\ntime.sleep(30)\n")
         with mock.patch.object(supervision, "LINGER_SECONDS", .2):
-            result = self.invoke(timeout=8)
+            result = self.invoke()
         self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        probes = [row[2] for row in self.rows if row[1] == "final_event"]
+        self.assertTrue(probes)
+        self.assertNotIn(os.getpid(), probes)
         self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
 
     def test_completed_note_resume_lingers_and_is_stopped_after_grace(self):
@@ -2789,8 +2794,10 @@ def opened(inst, session, log):
     def test_target_disappears_or_cannot_launch_and_selection_reuses_the_note(self):
         self.configure({"x": {"live": True}, "y": {"disappear": True},
                         "z": {"broken": True}, "last": {}})
-        result = self.invoke()
+        # Two extra isolated import and revalidation rounds before the successful handoff.
+        result = self.invoke(timeout=2 * CALL_DEADLINE)
         self.assertEqual((result["outcome"], result["instance"]), ("done", "last"))
+        self.assertEqual([r[0] for r in self.rows if r[1] == "resume"], ["z", "last"])
         self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
         self.assertIn("private progress", self.rows[-1][-1])
         self.assertEqual([e["instance"] for e in self.events if e["event"] == "reserved"], ["y", "z", "last"])

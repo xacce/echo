@@ -1,0 +1,114 @@
+"""Discover names without running checks. Mirror the two passport formats for preselection."""
+import fnmatch
+import hashlib
+import json
+import re
+from contextlib import closing, contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from echo.api import Api, EchoError
+
+SOURCE = tuple("." + ext for ext in (
+    "cs fs java kt kts scala go rs c h cc cpp hpp cxx m mm swift py rb php js jsx ts tsx mjs cjs "
+    "lua dart ex exs erl hs clj zig nim sh").split())
+EXCLUDE = ("*/test/*", "*/tests/*", "*/Tests/*", "*/__tests__/*", "*/spec/*", "*_test.*", "*.test.*",
+           "*.spec.*", "*/node_modules/*", "*/bin/*", "*/obj/*", "*/target/*", "*/dist/*", "*/build/*",
+           "*/vendor/*")
+
+
+def matches(path, pattern, script):
+    original = pattern
+    while pattern.startswith("./"):
+        pattern = pattern[2:].lstrip("/")
+    folder = pattern.rstrip("/")
+    if pattern == "." or (original and not pattern) or path == folder or path.startswith(folder + "/"):
+        return True
+    if fnmatch.fnmatchcase(path, pattern):
+        return True
+    if script:
+        for m in re.finditer(r"(?<![^/])\*\*/", pattern):
+            if matches(path, pattern[:m.start()] + pattern[m.end():], False):
+                return True
+            if matches(path, pattern[:m.start()] + pattern[m.end():], True):
+                return True
+    return False
+
+
+class Validator:
+    def __init__(self, api, name, handler, configured):
+        self.name = name
+        owner = handler.partition(":")[0]
+        self.script = owner == "script-gates"
+        self.prompt = owner == "llm-gates"
+        self.profile = {}
+        self.settings = configured.get(owner, {}).get("validators", {}).get(name, {})
+        digest = hashlib.sha256(json.dumps([handler, self.settings], sort_keys=True).encode())
+        if self.script or self.prompt:
+            point = api.point(owner + ":validators")
+            files = [(fid, path) for fid, path in point.files()
+                     if fid.partition(":")[2] in {f"{point.spec['dir']}/{name}{ext}"
+                                                   for ext in (".json", ".py" if self.script else ".md")}]
+            if len(files) != 2 or len({fid.partition(":")[0] for fid, _ in files}) != 1:
+                raise EchoError(f"{name}: expected one passport and its script or prompt")
+            for fid, path in sorted(files):
+                data = path.read_bytes().replace(b"\r\n", b"\n")
+                digest.update(hashlib.sha256(data).digest())
+                if fid.endswith(".json"):
+                    self.profile = json.loads(data.decode("utf-8-sig"))
+        else:
+            unit = next(u for u in api.units() if u.name == owner)
+            if owner == "local":
+                for path in sorted((unit.path / "src").rglob("*.py")):
+                    digest.update(hashlib.sha256(path.read_bytes()).digest())
+            else:
+                digest.update(unit.version.encode())
+        self.version = digest.hexdigest()
+
+    def covers(self, path):
+        extensions = self.profile.get("extensions", SOURCE if self.prompt else None)
+        if extensions is not None and not path.lower().endswith(tuple(e.lower() for e in extensions)):
+            return False
+        if self.prompt and "exclude" not in self.profile and any(fnmatch.fnmatch("/" + path, p) for p in EXCLUDE):
+            return False
+        excluded = self.profile.get("exclude", []) + self.settings.get("exclude", [])
+        return (any(matches(path, p, self.script) for p in self.settings.get("paths", ["*"]))
+                and not any(matches(path, p, self.script) for p in excluded))
+
+
+@contextmanager
+def local_at(api, commit):
+    """Only materialize the local unit when it differs from the caller's checkout."""
+    if not api.git("status", "--porcelain", "--", "_echo/local") and not api.git(
+            "diff", "--name-only", commit, "--", "_echo/local"):
+        yield api
+        return
+    with TemporaryDirectory() as tmp:
+        root = str(Path(tmp) / "dev")
+        api.git("worktree", "add", "--detach", "--no-checkout", root, commit)
+        try:
+            if api.git("ls-tree", commit, "--", "_echo/local"):
+                api.git("checkout", commit, "--", "_echo/local", cwd=Path(root))
+            with closing(api.scope(root)) as scope:
+                yield Api(scope, "upkeep")
+        finally:
+            api.git("worktree", "remove", "--force", root)
+
+
+def discover(api, commit, names, paths):
+    with local_at(api, commit) as dev, TemporaryDirectory() as tmp:
+        sources = {}
+        for cid, handler in dev.point("gates:kinds").handlers():
+            answer = handler({"entries": [], "only": None, "files": list(paths), "out": str(Path(tmp) / cid.replace(":", "."))})
+            for name in answer["validators"]:
+                sources.setdefault(name, []).append(cid)
+        local = dev.project.root / "_echo/local/unit.json"
+        config = json.loads(local.read_text(encoding="utf-8-sig")).get("configure", {}) if local.exists() else {}
+        result = []
+        for name in dict.fromkeys(names):
+            if name not in sources:
+                raise EchoError(f"unknown validator: {name}")
+            if len(sources[name]) != 1:
+                raise EchoError(f"ambiguous validator: {name}")
+            result.append(Validator(dev, name, sources[name][0], config))
+        return result

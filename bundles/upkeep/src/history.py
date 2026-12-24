@@ -1,0 +1,131 @@
+"""Read dev by object id. Carry line ages and consecutive repair counts across first-parent diffs."""
+import hashlib
+import subprocess
+from collections import Counter
+from contextlib import contextmanager
+from difflib import SequenceMatcher
+from itertools import groupby
+
+from echo.api import EchoError
+from echo_ext.matt_flow import flow
+from echo_ext.pr import branches
+
+
+def git(root, *args):
+    run = subprocess.run(["git", *args], cwd=root, capture_output=True)
+    if run.returncode:
+        raise EchoError(run.stderr.decode("utf-8", "replace"))
+    return run.stdout
+
+
+def dev_head(api):
+    ref = flow.chain_base(api.project.root, branches.role(api, "dev"))
+    return api.git("rev-parse", "--verify", ref + "^{commit}")
+
+
+def tree(root, head):
+    paths = {}
+    for entry in git(root, "ls-tree", "-rz", head).split(b"\0"):
+        if entry.startswith(b"100"):
+            info, path = entry.split(b"\t", 1)
+            try:
+                name = path.decode()
+            except UnicodeDecodeError:
+                continue
+            if ":" not in name and "\\" not in name:
+                paths[name] = info.split()[-1].decode()
+    return paths
+
+
+@contextmanager
+def reader(root):
+    """One cat-file process even for a project with thousands of files."""
+    with subprocess.Popen(["git", "cat-file", "--batch"], cwd=root, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as proc:
+        def read(oid):
+            proc.stdin.write(oid.encode() + b"\n")
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                raise EchoError(f"cannot read blob {oid}")
+            data = proc.stdout.read(int(header[2]))
+            if proc.stdout.read(1) != b"\n":
+                raise EchoError(f"incomplete blob {oid}")
+            if not data or b"\0" in data:
+                return []
+            return data.removesuffix(b"\n").replace(b"\r\n", b"\n").split(b"\n")
+        try:
+            yield read
+        finally:
+            proc.stdin.close()
+
+
+def keys(lines):
+    # Repeated braces, comments etc. in one file each deserve coverage.
+    counts = Counter()
+    for line in lines:
+        counts[line] += 1
+        yield hashlib.sha256(line + b"\0" + str(counts[line]).encode()).hexdigest()
+
+
+def changes(root, head, previous):
+    # Bootstrap from a recent window. Earlier lines form the initial cold backlog.
+    args = [previous + ".." + head] if previous else ["-64", head]
+    raw = git(root, "log", "--first-parent", "--diff-merges=first-parent", "--reverse", "--format=%H %P",
+              "--raw", "--no-abbrev", "--find-renames", "-z", *args, "--")
+    fields = iter(raw.split(b"\0"))
+    for field in fields:
+        if not field:
+            continue
+        if not field.lstrip().startswith(b":"):
+            commit, *parents = field.decode().split()
+            continue
+        mode, new_mode, old, new, action = field.split()
+        path = next(fields).decode("utf-8", "surrogateescape")
+        target = next(fields).decode("utf-8", "surrogateescape") if action.startswith(b"R") else path
+        if parents:
+            yield (commit, path, target, old.decode() if mode.startswith(b":100") else None,
+                   new.decode() if new_mode.startswith(b"100") else None)
+
+
+def expand(runs, length):
+    if not runs:
+        return [(0, 0)] * length
+    return [(date, fixes) for count, date, fixes in runs for _ in range(count)]
+
+
+def update(root, head, state, read):
+    previous = state.get("head")
+    if previous == head:
+        return
+    if previous and subprocess.run(["git", "merge-base", "--is-ancestor", previous, head],
+                                   cwd=root, capture_output=True).returncode:
+        previous = None
+        state.pop("ages", None)
+    ages = state.setdefault("ages", {})
+    clock = state.get("clock", 0)
+    for commit, edits in groupby(changes(root, head, previous), lambda e: e[0]):
+        clock += 1
+        own = commit in state["repairs"]
+        edits = list(edits)
+        before = {path: ages.pop(path, []) for _, path, *_ in edits}
+        for _, path, target, old, new in edits:
+            if not new:
+                continue
+            if old == new:
+                ages[target] = before[path]
+                continue
+            after = read(new)
+            if not after:
+                continue
+            original = read(old) if old else []
+            prior = expand(before[path], len(original))
+            current = []
+            for op, i, j, a, b in SequenceMatcher(None, original, after).get_opcodes():
+                if op == "equal":
+                    current.extend(prior[i:j])
+                else:
+                    streak = 1 + max((s for _, s in prior[i:j]), default=0) if own else 0
+                    current.extend([(clock, streak)] * (b - a))
+            ages[target] = [[len(list(group)), *value] for value, group in groupby(current)]
+    state.update(head=head, clock=clock)

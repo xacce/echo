@@ -276,6 +276,97 @@ class WholePath(TestCase):
         return [line for line in log.read_text(encoding="utf-8").splitlines() if line.endswith(": upkeep run")]
 
 
+class ReleaseWaits(TestCase):
+    """The key `dev`, as the runner's take() keeps it: what an upkeep chain costs a release beside an ordinary one.
+    The runner's Probe launches nothing."""
+    tags = ("cpu-low", "disk-low")
+
+    def setUp(self):
+        class Probe(module("runner.loop").Runner):
+            def launch(self, tid, message="", resume=False):
+                rid = self.runs.add_run(tid, backend="script", model="local stand agent", cwd=str(self.root))
+                self.store.mark_started(tid, rid)
+                self.taken.append(tid)
+                return True
+
+        p = self.project(units=["upkeep-auto"], local={
+            "requires": dict.fromkeys(["upkeep-auto", "upkeep-tasks", "matt-flow", "runner"], ">=1")})
+        api = p.api("runner")
+        self.upkeep, self.flow = module("upkeep-tasks.upkeep"), module("upkeep-tasks.upkeep").flow
+        self.flow.bind(p.api("upkeep-tasks").of("matt-flow"))
+        self.store = module("tasks.store").Store(api, scoped=False)
+        self.addCleanup(self.store.close)
+        self.runner = Probe(api, self.store, dict(api.settings), out=io.StringIO())
+        self.runner.taken = []
+
+    def release(self, tid) -> int:
+        for t in self.store.release_order(tid):
+            self.store.move(t, "open")
+        self.store.released(tid, "static")
+        return tid
+
+    def upkeep_chain(self) -> int:
+        """The repair chain of a scan, as upkeep-tasks makes it: its land task."""
+        scan = self.store.add("Check upkeep entries", "upkeep-scan", fields={"token": "0123456789ab"})
+        self.upkeep.make_plan(self.flow.tasks("show", str(scan)), {"violations": [{"path": "a", "line": 1}]}, "HEAD")
+        self.store.move(scan, "dropped", reason="only its chain is played here")
+        return self.release(self.store.get(scan)["fields"]["plan"]["land"])
+
+    def ordinary_chain(self) -> int:
+        plan = self.flow.temp_text(json.dumps({"name": "ordinary", "title": "Ordinary", "unit": "a unit", "tasks": [
+            {"key": "one", "title": "One", "body": "do it", "model_tag": "medium"}]}))
+        self.addCleanup(plan.unlink)
+        return self.release(self.flow.plan(plan)["land"])
+
+    def take(self) -> list[int]:
+        before = len(self.runner.taken)
+        self.runner.take()
+        return self.runner.taken[before:]
+
+    def types(self, tids) -> list[str]:
+        return [self.store.get(t)["type"] for t in tids]
+
+    def done(self, tid):
+        run, = [r for r in self.runner.runs.open_runs() if r["task"] == tid]
+        self.runner.runs.end_run(run["id"], "ended", 0)
+        self.store.move(tid, "done")
+
+    def up_to_the_merge(self, land):
+        """Plays the chain until only its merge step is ready."""
+        merge = self.store.get(land)["fields"]["merge"]
+        while any(self.store.get(d)["status"] != "done" for d in self.store.get(merge)["deps"]):
+            for tid in self.take():
+                self.done(tid)
+
+    def held(self, chain) -> list[str]:
+        """The steps of the chain that a release added during its merge waits for."""
+        self.up_to_the_merge(chain())
+        merge, = self.take()
+        release = self.release(self.store.add("Release", "release"))
+        steps, taken = [], [merge]
+        while taken != [release]:
+            step, = taken
+            steps += self.types(taken)
+            self.assertEqual([], self.take())
+            self.assertIn(f"waits for dev held by #{step}", self.store.exclusion().waits(release)["text"])
+            self.done(step)
+            taken = self.take()
+        self.done(release)
+        return steps
+
+    def test_a_started_merge_holds_a_release_as_long_as_any_chains(self):
+        steps = self.held(self.ordinary_chain)
+        self.assertEqual(["merge-dev", "post-merge-tests", "land"], steps)
+        self.assertEqual(steps, self.held(self.upkeep_chain))
+
+    def test_a_release_goes_before_an_upkeep_merge_not_started(self):
+        self.up_to_the_merge(self.upkeep_chain())
+        release = self.release(self.store.add("Release", "release"))
+        self.assertEqual([release], self.take())
+        self.done(release)
+        self.assertEqual(["merge-dev"], self.types(self.take()))
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

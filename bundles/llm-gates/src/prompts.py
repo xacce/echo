@@ -52,7 +52,7 @@ def _profile(owners):
     return pair[".md"], profile
 
 
-def _jobs(root, entries, prompt, cfg, settings, folder):
+def _jobs(root, entries, prompt, profile, cfg, settings, folder):
     models = settings.get("models", cfg["models"])
     if not models:
         raise ValueError("no models configured")
@@ -64,7 +64,7 @@ def _jobs(root, entries, prompt, cfg, settings, folder):
                        + f"\nOUT: {(folder / (jid + '.jsonl')).as_posix()}\nNOTES: {settings.get('notes', '')}\n"
                        "Read each whole file for context. Review only the lines specified below "
                        "(inclusive, 1-based). Use original file line numbers. Write only OUT.\n"
-                       f"LINES: {json.dumps(lines, ensure_ascii=False)}")
+                       f"LINES: {json.dumps(lines, ensure_ascii=False)}\n{records.contract(profile)}")
             yield {"id": jid, **model, "prompt_file": str(prompt), "message": message, "cwd": str(root),
                    "timeout": cfg["timeout"], "log": str(folder / f"{jid}.log")}, lines
 
@@ -129,7 +129,7 @@ def _check(api, payload, name, owners, settings, folder, best, unchecked, covere
     cfg, root = api.settings, api.project.root
     entries = scope.select(payload["entries"], profile, settings)
     jobs, own = [], {}
-    for job, lines in _jobs(root, entries, prompt, cfg, settings, folder):
+    for job, lines in _jobs(root, entries, prompt, profile, cfg, settings, folder):
         jobs.append(job)
         own[job["id"]] = lines
     covered.extend(sorted({path for lines in own.values() for path in lines}))

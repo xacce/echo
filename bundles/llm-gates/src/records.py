@@ -11,6 +11,38 @@ TEXT = ("reachable", "why", "what", "reason")
 ADVICE = re.compile(r"\b(should|consider|recommend\w*|suggest\w*|better to|ought to|it is advisable)\b", re.I)
 LIMITS = {"keep": 10, "finding": 10}
 WINDOW = 2
+# What stands for a field's value in the records an agent is shown; the counts of the summary are 0.
+SHOWN = {"grade": "<grade>", "kind": "<kind>", "path": "<file>", "line": 12, "check": "<the code at line>",
+         "source": "<source>", "reachable": "<how the code gets there, from what input>", "why": "<what goes wrong>",
+         "what": "<what goes wrong>", "reason": "<why it is right as it is>"}
+
+
+def contract(schema: dict) -> str:
+    """What read() takes, told to the agent with every job: a prompt says only what to look for."""
+    def shown(type_):
+        return json.dumps({"type": type_, **{k: SHOWN.get(k, 0) for k in TYPES[type_]}})
+
+    def one_of(key):
+        return f"{key}: one of {json.dumps(schema[key + 's'], ensure_ascii=False)}"
+
+    returns = schema.get("returns_kinds")
+    return "\n".join([
+        "OUT is JSON Lines, read by a script: every line is one JSON object, nothing else is in the file. A record "
+        "with a missing, empty or other field is rejected. The records and their fields:",
+        *map(shown, TYPES),
+        f"problem: what the task asks for, one record per place. {one_of('grade')}, the gravest first. "
+        f"{one_of('kind')}. {one_of('source')}.",
+        *([f"A problem of the kinds {json.dumps(returns, ensure_ascii=False)}, and no other, also has the field "
+           '"returns": a list of at least 2 failing exits, each a line number in path or a "path:line" string.']
+          if returns else []),
+        f"finding: another real defect you noticed, at most {LIMITS['finding']}. keep: a place that looks like a "
+        f"problem and is none, at most {LIMITS['keep']}. Both may be absent.",
+        "summary: exactly one, the last line, required also when nothing was found. Its integers: candidates (places "
+        "you judged), problems, keep, normal (places with no record), findings.",
+        "path: a file of OWN as it is written there. line: an integer. check: copied verbatim from the file at line; "
+        f"a part may be replaced by ..., what remains must stand within {WINDOW} lines of line.",
+        "Every other text field is one sentence that states facts. A record that gives advice (should, consider, "
+        "recommend, suggest, better to, ought to, it is advisable) is rejected."])
 
 
 def _norm(s: str) -> str:

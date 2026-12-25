@@ -31,6 +31,16 @@ if mode == "hang":
     with open(os.environ["STARTS"], "a") as f:
         f.write("x")
     time.sleep(60)
+if mode == "told":  # this one knows no format: it fills in the records it is shown
+    out.with_suffix(".told").write_text(text, encoding="utf-8")
+    shown = [json.loads(row) for row in text.splitlines() if row.startswith('{"type"')]
+    words = {k: json.loads(re.search(k + r": one of (\[.*?\])", text)[1])[-1] for k in ("grade", "kind", "source")}
+    for r in shown:
+        r.update({k: v for k, v in dict(words, path=own[0], line=2, check="two").items() if k in r})
+        if r["type"] == "problem" and '"returns"' in text:
+            r["returns"] = [2, own[0] + ":4"]
+    out.write_text("".join(json.dumps(r) + "\n" for r in shown), encoding="utf-8")
+    sys.exit(0)
 records = []
 for path in own:
     source = Path(path).read_text(encoding="utf-8").splitlines()
@@ -149,6 +159,25 @@ def run(api, payload):
         doc = self.gates(FILE + ":4-4", "--only", "copied", REVIEW_MODE="copy")
         self.assertEqual(["copied"], doc["validators"])
         self.assertEqual([1], [v["line"] for v in doc["violations"]])
+
+    def told(self, **profile) -> str:
+        """The text of an agent whose records, made from that text alone, were all taken."""
+        self.start({**PROFILE, **profile})
+        violation, = self.gates(FILE, REVIEW_MODE="told")["violations"]
+        self.assertEqual((FILE, 2, "B", "HIDE"), tuple(violation[k] for k in ("path", "line", "grade", "kind")))
+        self.assertEqual([], list(self.out.rglob("*.rejected")))
+        text, = self.out.rglob("*.told")
+        return text.read_text(encoding="utf-8")
+
+    def test_an_agent_is_told_the_format_its_records_are_checked_by(self):
+        text = self.told()
+        for type_, fields in module("llm-gates.records").TYPES.items():
+            row, = [json.loads(row) for row in text.splitlines() if row.startswith(f'{{"type": "{type_}"')]
+            self.assertEqual({"type", *fields}, set(row))
+        self.assertNotIn("returns", text)
+
+    def test_an_agent_is_told_of_returns_when_a_kind_needs_them(self):
+        self.assertIn('kinds ["HIDE"], and no other, also has the field "returns"', self.told(returns_kinds=["HIDE"]))
 
     def test_passport_replaces_defaults_project_narrows_and_disables(self):
         self.start({**PROFILE, "extensions": [".rift"], "exclude": []},

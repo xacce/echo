@@ -8,6 +8,8 @@ from echo.testkit import TestCase, module
 import test_mattflow as base
 
 ON = {"requires": {"matt-flow": ">=1"}, "configure": {"matt-flow": {"critic": True}}}
+OFF = {"requires": {"matt-flow": ">=1"}}
+ID_FIELDS = ("work", "check", "tests", "merge", "post_merge", "land", "chain_end")
 
 
 def item(key, **over) -> dict:
@@ -36,6 +38,15 @@ class CriticCase(TestCase):
 
     def release(self, made: dict, *how) -> None:
         self.flow.tasks("release", str(made["land"]), *how)
+
+    def ready(self) -> list[int]:
+        """The tasks the runner may start now."""
+        return [t["id"] for t in self.flow.tasks("list", "--ready")]
+
+    def everything(self) -> list[dict]:
+        """Every task whole, but for its clock."""
+        return [{k: v for k, v in self.show(t["id"]).items() if k not in ("times", "updated")}
+                for t in self.flow.tasks("list")]
 
     def mode(self, made: dict) -> str:
         return next(c["mode"] for c in self.flow.tasks("chains") if c["root"] == made["land"])
@@ -67,10 +78,69 @@ class CriticPlanTests(CriticCase):
         self.assertEqual(self.show(made["tasks"]["b"]["work"])["deps"], [1, made["tasks"]["a"]["tests"]])
 
     def test_off_by_default_no_critic(self):
-        self.p.local({"requires": {"matt-flow": ">=1"}})
+        self.p.local(OFF)
         made = self.plan(item("a"))
         self.assertNotIn("critic", made)
         self.assertEqual((made["tasks"]["a"]["work"], self.show(1)["type"], self.show(1)["deps"]), (1, "work", []))
+
+    def test_off_every_task_is_the_same_field_by_field(self):
+        """The tasks `plan` made before there was a critic: written down from that code, not from this one."""
+        self.p.local(OFF)
+        self.flow.bind(self.p.api("matt-flow"))
+        path = self.p.write("plan.json", json.dumps({
+            "name": "p", "title": "Plan", "unit": "one result", "token": "abc", "priority": 1, "exclusive": ["gpu"],
+            "tasks": [item("b", agent_tags=["local"], after=["a"]),
+                      item("a", model_tag="high", priority=3, exclusive=["db"], tests=["fake:t1"],
+                           test_wishes="Empty input.")]}))
+        made = self.flow.plan(path, slot_tag="Batch")
+        self.assertEqual(made, {
+            "chain": "chain/p", "end": 7, "merge": 8, "post_merge": 9, "land": 10,
+            "tasks": {"a": {"work": 1, "check": 2, "tests": 3}, "b": {"work": 4, "check": 5, "tests": 6}},
+            "release": f"{self.flow.CLIENT} tasks release 10"})
+        script, unit = {"agent_tags": ["matt-flow"]}, ("unit", "one result", None)
+        review = {"agent_tags": [], "model_tag": "review", "ttl": "5m"}
+        a, b, last = {"priority": 3, "exclusive": ["db"]}, {"priority": 1}, {"priority": 3}
+        want = [
+            ("work", "A", [], {**a, "agent_tags": [], "model_tag": "high", "check": 2, "tests": 3,
+                               "repair_tests": ["fake:t1"]},
+             [("description", "build a", None), unit, ("test wishes", "Empty input.", "done")]),
+            ("owner-check", "Owner check: A", [1], {**a, **review, "work": 1}, []),
+            ("tests", "Tests: A", [2], {**a, **script, "work": 1, "check": 2}, []),
+            ("work", "B", [3], {**b, "agent_tags": ["local"], "model_tag": "low", "check": 5, "tests": 6},
+             [("description", "build b", None), unit]),
+            ("owner-check", "Owner check: B", [4], {**b, **review, "work": 4}, []),
+            ("tests", "Tests: B", [5], {**b, **script, "work": 4, "check": 5}, []),
+            ("chain-end", "Finish: Plan", [3, 6], {**last, "agent_tags": [], "model_tag": "medium"},
+             [("description", "Bring chain/p to the dev branch.", None), unit]),
+            ("merge-dev", "Merge into dev: Plan", [7],
+             {**last, "agent_tags": [], "model_tag": "high", "post_merge": 9, "land": 10},
+             [("description", "Merge the dev branch into chain/p for its PR into the dev branch.", None)]),
+            ("post-merge-tests", "Tests after the merge: Plan", [8], {**last, **script, "merge": 8},
+             [("description", "The chain's tests on chain/p with the dev branch merged in.", None)]),
+            ("land", "Land: Plan", [9], {**last, **script, "merge": 8},
+             [("description", "Push chain/p and merge its PR into the dev branch (a merge commit).", None)])]
+        every = {"chain": "chain/p", "plan_token": "abc", "matt_flow_slot_tag": "Batch"}
+        for tid, (kind, title, deps, fields, sections) in enumerate(want, 1):
+            t = self.show(tid)
+            self.assertEqual((t["type"], t["title"], t["status"], t["deps"], t["labels"], t["fields"],
+                              [(x["name"], x["text"], x["opens_at"]) for x in t["sections"]]),
+                             (kind, title, "draft", deps, ["chain:p"], {**fields, **every}, sections))
+        self.assertEqual(len(self.flow.tasks("list")), len(want))
+
+    def test_no_work_starts_before_the_critic_is_done(self):
+        made = self.plan(item("a"), item("b", after=["a"]), item("c"))
+        self.release(made)
+        critic, works = made["critic"], {k: ids["work"] for k, ids in made["tasks"].items()}
+        self.assertEqual(self.ready(), [critic])
+        self.flow.tasks("move", str(critic), "work")
+        self.assertEqual(self.ready(), [])
+        works["n"] = self.apply(made, item("a"), item("b", after=["a"]), item("c"), item("n"))["n"]["work"]
+        self.assertEqual(self.ready(), [])  # its plan applied, itself not done yet: the task it added waits too
+        self.flow.tasks("move", str(critic), "blocked", "--reason", "a question")
+        self.assertEqual(self.ready(), [])
+        for status in ("open", "work", "done"):
+            self.flow.tasks("move", str(critic), status)
+        self.assertEqual(sorted(self.ready()), sorted(works[k] for k in "acn"))
 
     def refused(self, plan: dict) -> str:
         """`flow.plan` refuses the plan before it makes a task; its reason."""
@@ -82,7 +152,7 @@ class CriticPlanTests(CriticCase):
 
     def test_the_plan_s_own_critic_wins_over_the_setting(self):
         self.assertNotIn("critic", self.plan(item("a"), critic=False))
-        self.p.local({"requires": {"matt-flow": ">=1"}})  # the setting off
+        self.p.local(OFF)
         made = self.plan(item("b"), name="q", critic=True)
         self.assertEqual(self.show(made["tasks"]["b"]["work"])["deps"], [made["critic"]])
 
@@ -169,6 +239,18 @@ class CritiqueTests(CriticCase):
         self.assertIn("given to both", self.bad(self.made, self.a, item("b", tests=["fake:t1"])))
         self.assertEqual(self.bad(self.made, item("a", tests=["fake:t1"]), item("b", tests=["fake:t2"])), "")
         self.assertEqual(self.bad(self.made, self.b, a="gone with its tests"), "")
+
+    def test_a_refused_file_changes_nothing(self):
+        self.release(self.made)
+        before, path = self.everything(), self.p.tmp / "c.json"
+        better = item("a", body="better", tests=["fake:t1", "fake:t2"])
+        for text in ("{", "[]", json.dumps({"tasks": [better]}), json.dumps({"tasks": [better, item("b", after=["z"])]}),
+                     json.dumps({"tasks": [better, self.b, item("n", tests=["fake:t9"])]}),
+                     json.dumps({"tasks": [better], "dropped": {"b": ""}})):
+            path.write_text(text, encoding="utf-8")
+            with self.assertRaises(self.flow.FlowError, msg=text):
+                self.critic.critique(str(self.made["critic"]), path)
+            self.assertEqual(self.everything(), before, text)
 
     def test_the_command_writes_the_plan_refuses_a_bad_one_and_keeps_a_good_one(self):
         tid = str(self.made["critic"])
@@ -313,6 +395,92 @@ class FinishTests(CriticCase):
         self.finish(tid)
         t = self.show(tid)
         self.assertEqual((t["status"], t["fields"]["critique_rounds"]), ("repeat", 1))
+
+    def hand_in(self, tid, plan: dict) -> None:
+        """The rewritten plan and the report handed in by the agent; the finish is still to run."""
+        path = self.p.tmp / "c.json"
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        self.critic.critique(str(tid), path)
+        self.flow.tasks("section", str(tid), "result", "one text")
+        self.handed(tid)
+
+    def chain_state(self, made: dict) -> dict:
+        """The chain's tasks by title, ids as titles: two chains made of the same plan are equal."""
+        name = made["chain"].split("/")[1]
+        found = [self.show(t["id"]) for t in self.flow.tasks("list", "--label", f"chain:{name}")]
+        title = {t["id"]: t["title"] for t in found}
+        self.assertEqual(len(set(title.values())), len(title), title)  # nothing made twice
+        out = {}
+        for t in found:
+            f = {k: title[v] if k in ID_FIELDS else v for k, v in t["fields"].items() if k not in ("chain", "chain_tasks")}
+            if "chain_tasks" in t["fields"]:
+                f["chain_tasks"] = {k: {kind: title[i] for kind, i in ids.items()}
+                                    for k, ids in t["fields"]["chain_tasks"].items()}
+            out[t["title"]] = (t["type"], t["status"], sorted(title[d] for d in t["deps"]), f,
+                               [(x["name"], x["text"].replace(made["chain"], "CHAIN"), x["opens_at"])
+                                for x in t["sections"]])
+        return out
+
+    def test_cut_at_any_write_it_ends_the_same(self):
+        """The finish killed after its 1st write, run again and killed after its 2nd, and so on until it ends."""
+        old = [item("a", tests=["fake:t1"]), item("b", after=["a"]), item("c", after=["b"], exclusive=["db"])]
+        new = {"tasks": [item("b", title="Better", body="better", test_wishes="new"),
+                         item("a", after=["b", "n"]), item("n", after=["b"], tests=["fake:t1"], exclusive=["db"])],
+               "dropped": {"c": "nobody asked for it"}}
+        chains = {name: self.plan(*old, name=name, title="Same") for name in ("whole", "cut")}
+        for made in chains.values():
+            self.release(made)
+            self.hand_in(made["critic"], new)
+        self.finish(chains["whole"]["critic"])
+        real, cuts = self.flow.tasks, 0
+        while True:
+            left = [cuts + 1]
+
+            def killed(*a):
+                if a[0] not in ("show", "list", "chains"):
+                    if not left[0]:
+                        raise self.flow.FlowError("killed")  # every later write too: nothing is tidied up
+                    left[0] -= 1
+                return real(*a)
+
+            with mock.patch.object(self.flow, "tasks", killed):
+                try:
+                    self.finish(chains["cut"]["critic"])
+                    break
+                except self.flow.FlowError as e:
+                    self.assertEqual(str(e), "killed")
+            cuts += 1
+            self.assertLess(cuts, 60, "a finish run again gets no further")
+        self.assertGreater(cuts, 5)
+        self.assertEqual(self.chain_state(chains["cut"]), self.chain_state(chains["whole"]))
+        self.assertEqual([self.mode(made) for made in chains.values()], ["static", "static"])
+
+    def test_slots_keys_and_tests_survive_the_rewrite(self):
+        path = self.p.write("plan.json", json.dumps({
+            "name": "p", "unit": "u", "exclusive": ["gpu"],
+            "tasks": [item("a", exclusive=["db"], tests=["fake:t1", "fake:t2"]), item("b", after=["a"])]}))
+        made = self.flow.plan(path, slot_tag="Batch")
+        self.release(made)
+        keys = lambda: self.flow.tasks("chain", str(made["land"]), "exclusive")
+        before, out = keys(), self.p.tmp / "out.json"
+        self.assertIn("gpu", json.dumps(before))
+        self.critic.write_plan(str(made["critic"]), out)
+        plan = json.loads(out.read_text(encoding="utf-8"))
+        for t in plan["tasks"]:
+            t.update(title=f"Better {t['key']}", body="better", model_tag="high")
+        plan["tasks"].append(item("n", after=["b"]))  # the chain goes dynamic and back
+        self.hand_in(made["critic"], plan)
+        self.finish(made["critic"])
+        ids = self.show(made["critic"])["fields"]["chain_tasks"]
+        self.assertEqual({k: ids[k] for k in "ab"}, made["tasks"])
+        for key, want in (("a", ["db"]), ("b", None), ("n", None)):
+            for tid in ids[key].values():
+                f = self.show(tid)["fields"]
+                self.assertEqual((f["matt_flow_slot_tag"], f.get("exclusive")), ("Batch", want), (key, tid))
+        a = self.show(ids["a"]["work"])
+        self.assertEqual((a["title"], self.text(a["id"]), a["fields"]["repair_tests"]),
+                         ("Better a", "better", ["fake:t1", "fake:t2"]))
+        self.assertEqual((keys(), self.mode(made)), (before, "static"))
 
     def test_applied_once(self):
         made = self.plan(item("a"))

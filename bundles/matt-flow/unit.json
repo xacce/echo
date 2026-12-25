@@ -1,7 +1,7 @@
 {
  "name": "matt-flow",
  "description": "Matt's workflow: a plan becomes a chain of tasks (work, owner check, tests, PR), merged into dev one chain at a time with no person; a release task brings dev into staging as a version.",
- "api": 5,
+ "api": 6,
  "requires": {"tasks": ">=2", "slots": ">=4", "mattpocock-skills": ">=1", "catalog": ">=1", "problems": ">=1",
               "pr": ">=1", "versions": ">=1", "agents": ">=4", "tests": ">=6"},
  "exports": {"modules": ["flow"]},

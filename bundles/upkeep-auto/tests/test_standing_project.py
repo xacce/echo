@@ -232,7 +232,7 @@ class StandingProject(Running):
         self.runner()
         self.until("landed chain", lambda: self.of("first")[-1]["status"] == "done")
         self.stop_runner()
-        second = self.plan("second")  # planned and released on the last release, done after the move
+        second = self.plan("second")  # planned and released before the move, done after it
         self.release(second[0])
         sweep, swept = self.sweep(), self.swept()  # a sweep stopped half way
         self.assertIs(True, sweep["on"])
@@ -247,6 +247,10 @@ class StandingProject(Running):
         self.assertEqual(plain(second, "second"), plain(third, "third"))
 
         self.runner()
+        # As with every release that raises a unit's api: a chain released before it waits for the command named here.
+        named = self.until("held chain", lambda: re.search(r"waiting #\d+ why=.* echo\.py (tasks chain \d+ build)",
+                                                           super(StandingProject, self).said()))
+        self.call(*named[1].split())
         self.until("landed chain and the end of the sweep", lambda: self.swept() > swept
                    and self.of("second")[-1]["status"] == "done")
         self.stop_runner()

@@ -668,7 +668,8 @@ class ClaimRecoveryPrepareTests(RunnerTestCase):
         self.assertFalse(self.status()["alive"])
         builds = {r[0] for r in self.sql("SELECT build FROM runs")}
         self.assertEqual(len(builds), 1)  # the chain's set: the run, its agent and every child on it
-        self.assertEqual({c["build"] for c in self.calls()}, builds)
+        # the agents' client resolves the path it is given; the temporary folder may be a Windows short name (A~1)
+        self.assertEqual({Path(c["build"]).resolve() for c in self.calls()}, {Path(b).resolve() for b in builds})
 
     def test_only_a_matching_instance_can_start(self):
         self.add("A", "--agent-tag", "local", "--agent-tag", "work", "--model-tag", "low")

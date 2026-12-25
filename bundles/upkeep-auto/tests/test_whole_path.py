@@ -165,6 +165,7 @@ class WholePath(TestCase):
         p.git("add", "-A")
         p.git("commit", "-qm", "stand")
         p.git("branch", "develop")
+        self.api = p.api("upkeep-auto")
         self.env = {"PRS": str(p.tmp / "prs"), "ECHO_GH": str(p.tmp / "gh.py"), "CLONE": str(p.tmp / "clone")}
         (p.tmp / "gh.py").write_text(GH, encoding="utf-8")
         origin = str(p.tmp / "origin.git")
@@ -181,8 +182,10 @@ class WholePath(TestCase):
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
         return r.stdout
 
-    def tasks(self, type_=None):
-        found = json.loads(self.call("tasks", "list", "--json"))
+    def tasks(self, type_=None) -> list[dict]:
+        """Read in this process: a client started every moment beside the runner would only load the machine."""
+        with module("tasks.store").Store(self.api, readonly=True, scoped=False) as store:
+            found = store.find() if store.exists else []
         return sorted((t for t in found if type_ in (None, t["type"])), key=lambda t: t["id"])
 
     def runner(self):
@@ -240,6 +243,28 @@ class WholePath(TestCase):
         self.assertEqual([], preview["picks"])
         self.assertEqual([], preview["review"])
         self.assertEqual([t["id"] for t in done], [t["id"] for t in self.tasks()])
+
+    def test_a_release_starts_and_ends_beside_an_open_upkeep_chain(self):
+        self.start({TEXT: "one\nBAD\n", CODE: "keep(a);\n"}, enabled=True)
+        held, released = self.p.tmp / "held", self.p.tmp / "released"
+        self.env.update(HELD=str(held), HOLD=str(released))
+        self.runner()
+        self.until("repair at work", held.exists)
+        tid = json.loads(self.call("tasks", "add", "Release", "--type", "release", "--json"))["id"]
+        self.call("tasks", "release", str(tid))
+        release, = self.until("release", lambda: [t for t in self.tasks("release") if t["status"] == "done"])
+        self.assertIs(True, release["fields"].get("released"), release)
+        self.assertEqual("v1", release["fields"]["version"])
+        self.assertEqual(["work"], [t["status"] for t in self.tasks("upkeep-fix")])
+        self.assertEqual(["open"], [t["status"] for t in self.tasks("land")])
+        self.assertEqual("one\nBAD", self.show("main", TEXT).strip())  # it took dev as it was
+
+        released.touch()
+        self.until("landed chain", lambda: [t["status"] for t in self.tasks("land")] == ["done"])
+        self.stop_runner()
+        self.assertEqual({"done"}, {t["status"] for t in self.tasks()})
+        self.assertEqual("one\ngood", self.show("develop", TEXT).strip())
+        self.assertEqual("one\nBAD", self.show("main", TEXT).strip())  # for the next version
 
     def calls(self) -> list[str]:
         """The calls of upkeep in the service's log."""

@@ -80,6 +80,7 @@ else:
 echo("tasks", "move", tid, "done")
 '''
 
+
 class WholePath(Running):
     tags = ("cpu-mid", "disk-mid")
 
@@ -111,27 +112,33 @@ class WholePath(Running):
         p.git("switch", "-qc", "develop")
         self.origin("upkeep-auto")
 
-    def test_the_runner_finds_repairs_and_lands_each_finding_once(self):
+    def land(self):
+        """The runner runs until what a script and a prompt find is landed, a chain each. It goes on."""
         self.start({TEXT: "one\nBAD\nthree\n", CODE: "keep(a);\nDROP(b);\n"}, enabled=True, interval=1, per_day=0)
         self.runner()
         self.until("two landed chains", lambda: [t["status"] for t in self.tasks("land")] == ["done", "done"])
-        started = len(self.calls())
-        self.until("next calls of upkeep", lambda: len(self.calls()) > started + 1)  # one began after the landing
-        self.stop_runner()
 
+    def test_the_runner_finds_repairs_and_lands_in_dev(self):
+        self.land()
+        self.stop_runner()
         self.assertEqual("one\ngood\nthree", self.show("develop", TEXT).strip())
         self.assertEqual("keep(a);\nkeep(b);", self.show("develop", CODE).strip())
-        done = self.tasks()
-        self.assertEqual({"done"}, {t["status"] for t in done})
-        self.assertEqual(2, len(self.tasks("upkeep-fix")))
+        self.assertEqual({"done"}, {t["status"] for t in self.tasks()})
         found = [json.loads(self.call("upkeep-tasks", "result", str(t["id"]))) for t in self.tasks("upkeep-scan")]
         fixed = [(f["validator"], f["path"], f["line"]) for scan in found for f in scan.get("fixed", [])]
         self.assertCountEqual([("words", TEXT, 2), ("review", CODE, 2)], fixed)
 
+    def test_the_next_run_does_not_take_the_same_code_again(self):
+        self.land()
+        landed, started = [t["id"] for t in self.tasks()], len(self.calls())
+        self.until("next calls of upkeep", lambda: len(self.calls()) > started + 1)  # one began after the landing
+        self.stop_runner()
+        self.assertEqual(2, len(self.tasks("upkeep-fix")))
+        self.assertEqual(landed, [t["id"] for t in self.tasks()])
         preview = json.loads(self.call("upkeep", "run", "--dry-run"))
         self.assertEqual([], preview["picks"])
         self.assertEqual([], preview["review"])
-        self.assertEqual([t["id"] for t in done], [t["id"] for t in self.tasks()])
+        self.assertEqual(landed, [t["id"] for t in self.tasks()])
 
     def test_a_release_starts_and_ends_beside_an_open_upkeep_chain(self):
         self.start({TEXT: "one\nBAD\n", CODE: "keep(a);\n"}, enabled=True)

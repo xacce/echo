@@ -128,15 +128,12 @@ class StandingProject(Running):
         locally in place of a download."""
         p, current = self.p, self.project()
         p.git("pull", "-q", "--ff-only", "origin", "develop")
-        before = set(trees.read_pin(p.root)["units"])
         shutil.copytree(current.home / "store", p.home / "store", dirs_exist_ok=True)
         installer = install.Installer(p.home, confirm=lambda lines: True)
         offered = json.loads(current.set_path.read_text(encoding="utf-8"))
         self.assertLessEqual(UPKEEP, set(offered["units"]))
         with patch.object(installer, "resolve", return_value=offered):
             installer.use(p.root, {"release": "0.0.0"})
-        self.assertEqual("", p.git("status", "--porcelain", "--", "_echo/local"))
-        self.assertEqual(before | {"gates", "script-gates"}, set(trees.read_pin(p.root)["units"]))
         p.set_path = installer.store / "sets" / (sets.set_hash(trees.read_pin(p.root)) + ".json")
         hooks = environ({"ECHO_HOME": str(p.home)})  # the git hooks installed by use
         hooks.__enter__()
@@ -144,61 +141,89 @@ class StandingProject(Running):
         p.git("add", "-A")
         p.git("commit", "-q", "-m", "upgrade")
         p.git("push", "-q", "origin", "develop")
-        for argv in (["explain", "tasks:types"], ["explain", "runner:services"], ["check"]):
-            self.assertNotIn("upkeep", self.call(*argv))
 
-    def answers(self, gated) -> dict:
-        """name -> (exit code, stdout, stderr) of everything a person and the git hooks ask."""
-        p, seen = self.p, {}
+    def ask(self, *argv, code=0, input="") -> tuple[int, str, str]:
+        """What a person or a git hook gets: exit code, stdout, stderr."""
+        r = self.p.run(*argv, env=self.env, input=input)
+        self.assertEqual(code, r.returncode, (argv, r.stdout, r.stderr))
+        return r.returncode, RUN_TIME.sub("TIME", r.stdout), RUN_TIME.sub("TIME", r.stderr)
 
-        def ask(name, *argv, code=0, input=""):
-            r = p.run(*argv, env=self.env, input=input)
-            self.assertEqual(code, r.returncode, (name, r.stdout, r.stderr))
-            seen[name] = r.returncode, RUN_TIME.sub("TIME", r.stdout), RUN_TIME.sub("TIME", r.stderr)
+    def as_before(self, answer, **local):
+        """ANSWER() is the same on the last release and after the move."""
+        self.start(**local)
+        before = answer()
+        self.upgrade()
+        self.maxDiff = None
+        self.assertEqual(before, answer())
 
-        ask("check", "check")
-        ask("commit", "git-hook", "pre-commit")
-        ask("session", "agents", "session", input='{"source": "startup"}')
-        self.assertIn("catalog prompt", seen["session"][1])
+    def clean_and_grown(self, *argv) -> list:
+        """The answer on the project as it is, and with files over every one of its limits staged."""
+        clean = self.ask(*argv)
         for path, lines in GROWN.items():
-            p.write(path, "x\n" * lines)
-        p.git("add", *GROWN)
-        ask("check of grown", "check", code=2)
-        ask("commit of grown", "git-hook", "pre-commit", code=2)
-        p.git("reset", "-q", "--hard")
+            self.p.write(path, "x\n" * lines)
+        self.p.git("add", *GROWN)
+        grown = self.ask(*argv, code=2)
+        self.p.git("reset", "-q", "--hard")
+        return [clean, grown]
 
-        ask("analysis", "analysis", "run", "--out", str(p.tmp / "out"))
-        shutil.rmtree(p.tmp / "out")
+    def pull_request(self, code, *versions) -> list:
+        """The answers of `pr open` on a branch that commits these versions of src/a.cs one after another; CODE: the
+        exit code of the first, the others pass."""
+        p, seen = self.p, []
         Path(self.env["PRS"]).unlink(missing_ok=True)
         p.git("switch", "-qc", "task/x")
-        p.write("src/a.cs", DROPS)
-        p.git("commit", "-qam", "drops")
-        ask("pr of a drop", "pr", "open", "--title", "t", code=1 if gated else 0)
-        if gated:
-            self.assertIn("src/a.cs:3: A SILENT-RETURN", seen["pr of a drop"][2])
-            p.write("src/a.cs", CODE.replace("return 1;", "return 2;"))
-            p.git("commit", "-qam", "keeps")
-            ask("pr", "pr", "open", "--title", "t")
+        for text in versions:
+            p.write("src/a.cs", text)
+            p.git("commit", "-qam", "change")
+            seen.append(self.ask("pr", "open", "--title", "t", code=0 if seen else code))
         p.git("switch", "-q", "develop")
         p.git("branch", "-qD", "task/x")
         p.git("push", "-q", "origin", "--delete", "task/x")
         return seen
 
-    def test_the_checks_the_hooks_and_the_analysis_gate_answer_as_before(self):
-        self.moves(gated=True)
+    def test_the_move_edits_nothing_of_the_projects_own(self):
+        self.start()
+        self.upgrade()
+        self.assertEqual("", self.p.git("diff", "--name-only", "HEAD~1", "--", "_echo/local", "src"))
+        self.assertNotEqual("", self.p.git("diff", "--name-only", "HEAD~1"))
+
+    def test_nothing_of_upkeep_comes_along(self):
+        self.start()
+        before = set(trees.read_pin(self.p.root)["units"])
+        self.upgrade()
+        self.assertEqual(before | {"gates", "script-gates"}, set(trees.read_pin(self.p.root)["units"]))
+        for argv in (["explain", "tasks:types"], ["explain", "runner:services"], ["check"]):
+            self.assertNotIn("upkeep", self.call(*argv))
+
+    def test_check_answers_as_before(self):
+        self.as_before(lambda: self.clean_and_grown("check"))
+
+    def test_the_commit_hook_answers_as_before(self):
+        self.as_before(lambda: self.clean_and_grown("git-hook", "pre-commit"))
+
+    def test_the_session_hook_answers_as_before(self):
+        def session():
+            answer = self.ask("agents", "session", input='{"source": "startup"}')
+            self.assertIn("catalog prompt", answer[1])
+            return answer
+        self.as_before(session)
+
+    def test_an_analysis_run_answers_as_before(self):
+        def run():
+            answer = self.ask("analysis", "run", "--out", str(self.p.tmp / "out"))
+            shutil.rmtree(self.p.tmp / "out")
+            return answer
+        self.as_before(run)
+
+    def test_the_analysis_gate_answers_as_before(self):
+        def gate():
+            stopped, passed = self.pull_request(1, DROPS, CODE.replace("return 1;", "return 2;"))
+            self.assertIn("src/a.cs:3: A SILENT-RETURN", stopped[2])
+            return stopped, passed
+        self.as_before(gate)
 
     def test_a_disabled_analysis_gate_stays_disabled(self):
-        self.moves(gated=False, disable=["analysis:gate"])
-
-    def moves(self, gated, **local):
-        self.start(**local)
-        before = self.answers(gated)
-        self.upgrade()
-        after = self.answers(gated)
-        self.assertEqual(list(before), list(after))
-        for name in before:
-            self.assertEqual(before[name], after[name], name)
-            self.assertNotIn("upkeep", str(after[name]), name)
+        self.as_before(lambda: self.pull_request(0, DROPS), disable=["analysis:gate"])
 
     def plan(self, name) -> tuple[dict, list[dict]]:
         """A planned chain: what the plan answers and the drafts it made."""
@@ -228,44 +253,53 @@ class StandingProject(Running):
         said = json.loads(self.call("tests-repair", "sweep", "--json"))
         return {k: said[k] for k in ("on", "current", "blocked", "last", "next")}
 
-    def test_a_chain_and_the_sweep_go_on(self):
+    def test_a_chain_is_planned_as_before(self):
         self.start()
-        self.call("slots", "init")  # ARC takes prepared slots only
-        said, _ = self.plan("first")
-        self.release(said)
+        before = self.plan("before")
+        self.upgrade()
+        self.maxDiff = None
+        self.assertEqual(plain(before, "before"), plain(self.plan("after"), "after"))
+
+    def test_a_chain_released_before_the_move_lands_after_it(self):
+        self.start()
+        self.release(self.plan("first")[0])
         self.runner()
         self.until("landed chain", lambda: self.of("first")[-1]["status"] == "done")
         self.stop_runner()
-        second = self.plan("second")  # planned and released before the move, done after it
-        self.release(second[0])
-        sweep, swept = self.sweep(), self.swept()  # a sweep stopped half way
-        self.assertIs(True, sweep["on"])
-        self.assertTrue(sweep["current"] or swept, sweep)
+        self.release(self.plan("second")[0])
         before = self.tasks()
-
         self.upgrade()
         self.assertEqual(before, self.tasks())
-        self.assertEqual(sweep, self.sweep())
-        third = self.plan("third")
-        self.maxDiff = None
-        self.assertEqual(plain(second, "second"), plain(third, "third"))
 
         self.runner()
         # As with every release that raises a unit's api: a chain released before it waits for the command named here.
         named = self.until("held chain", lambda: re.search(r"waiting #\d+ why=.*echo\.py (tasks chain \d+ build)",
                                                            super(StandingProject, self).said()))
         self.call(*named[1].split())
-        self.until("landed chain and the end of the sweep", lambda: self.swept() > swept
-                   and self.of("second")[-1]["status"] == "done")
+        self.until("landed chain", lambda: self.of("second")[-1]["status"] == "done")
         self.stop_runner()
-        ended = self.sweep()["last"]
-        self.assertEqual({"fake:one": "passed", "fake:two": "passed"}, ended["results"])
         first, second = self.of("first"), self.of("second")
         self.assertEqual({"done"}, {t["status"] for t in first + second})
         self.assertEqual([sorted(t["fields"]) for t in first], [sorted(t["fields"]) for t in second])
-        self.assertEqual({"draft"}, {t["status"] for t in self.of("third")})
         for name in ("first", "second"):
             self.assertEqual("int Made;", self.show("develop", f"src/{name}.cs").strip())
+
+    def test_a_sweep_stopped_half_way_ends_after_the_move(self):
+        self.start()
+        self.call("slots", "init")  # ARC takes prepared slots only
+        self.runner()
+        self.until("sweep", lambda: module("tests-repair.sweep").read(self.api).get("current"))
+        self.stop_runner()
+        sweep, swept = self.sweep(), self.swept()
+        self.assertIs(True, sweep["on"])
+        self.assertTrue(sweep["current"], sweep)
+        self.upgrade()
+        self.assertEqual(sweep, self.sweep())
+
+        self.runner()
+        self.until("the end of the sweep", lambda: self.swept() > swept)
+        self.stop_runner()
+        self.assertEqual({"fake:one": "passed", "fake:two": "passed"}, self.sweep()["last"]["results"])
 
 
 def plain(planned, name):

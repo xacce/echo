@@ -5,7 +5,6 @@ import json
 from echo.testkit import STAND_COMMANDS, TestCase, stand_in, stand_registry
 
 DIR = "_echo/local/llm-gates/"
-RIFT, TEST = "Assets/Сцена один/Логика входа.rift", "Assets/Tests/Проверка входа.rift"
 
 # Every line with DROP among those it is asked about.
 AGENT = r'''
@@ -29,27 +28,46 @@ out.write_text("".join(json.dumps(r) + "\n" for r in found), encoding="utf-8")
 class AloneTest(TestCase):
     tags = ("cpu-low", "disk-low")
 
-    def test_only_the_agents_come_along_and_a_real_repository_is_checked(self):
-        p = self.project(units=["llm-gates"], local={
+    def start(self, **files):
+        self.p = p = self.project(units=["llm-gates"], local={
             "requires": {"llm-gates": ">=1"}, "commands": STAND_COMMANDS,
             "configure": {"llm-gates": {"models": [{"model_tag": "review"}], "retries": 0}}}, files={
             DIR + "drops.md": "Find the values that are dropped.",
             DIR + "drops.json": json.dumps({"kinds": ["DROP"], "grades": ["A"], "sources": ["input"],
-                                            "extensions": [".rift"], "exclude": []}),
-            RIFT: "keep\nDROP a\nDROP b\n", TEST: "DROP c\n", "Assets/Материал пола.mat": "DROP\n"})
-        units = json.loads(p.set_path.read_text(encoding="utf-8"))["units"]
-        self.assertCountEqual(["gates", "llm-gates", "agents"], units)
+                                            "extensions": [".rift", ".cs", ".mat"], "exclude": []}), **files})
         stand_registry(p, {"review": stand_in(p, "review", AGENT)})
-        r = p.run("check")
+
+    def found(self, *argv) -> list[tuple]:
+        """What `gates run` finds: (validator, path, line), and every file was checked."""
+        out = self.p.tmp / "out"
+        r = self.p.run("gates", "run", *argv, "--out", str(out))
+        self.assertEqual(10, r.returncode, r.stdout + r.stderr)
+        doc = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual([], doc["unchecked"])
+        return sorted((v["validator"], v["path"], v["line"]) for v in doc["violations"])
+
+    def test_only_the_agents_come_along(self):
+        self.start()
+        units = json.loads(self.p.set_path.read_text(encoding="utf-8"))["units"]
+        self.assertCountEqual(["gates", "llm-gates", "agents"], units)
+        r = self.p.run("check")
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
 
-        def found(*argv):
-            out = p.tmp / "out"
-            r = p.run("gates", "run", *argv, "--out", str(out))
-            self.assertEqual(10, r.returncode, r.stdout + r.stderr)
-            doc = json.loads((out / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual([], doc["unchecked"])
-            return {(v["validator"], v["path"], v["line"]) for v in doc["violations"]}
+    def test_a_rift_file_is_checked(self):
+        self.start(**{"Assets/Login.rift": "keep\nDROP a\nDROP b\n"})
+        self.assertEqual([("drops", "Assets/Login.rift", 2), ("drops", "Assets/Login.rift", 3)], self.found("--all"))
+        self.assertEqual([("drops", "Assets/Login.rift", 3)], self.found("Assets/Login.rift:3-3"))
 
-        self.assertEqual({("drops", RIFT, 2), ("drops", RIFT, 3), ("drops", TEST, 1)}, found("--all"))
-        self.assertEqual({("drops", RIFT, 3)}, found(RIFT + ":3-3"))
+    def test_a_tests_folder_is_checked(self):
+        self.start(**{"Assets/Tests/Login.cs": "DROP\n"})
+        self.assertEqual([("drops", "Assets/Tests/Login.cs", 1)], self.found("--all"))
+
+    def test_an_asset_without_meta_is_checked(self):
+        self.start(**{"Assets/Floor.mat": "%YAML\nDROP\n"})
+        self.assertEqual([("drops", "Assets/Floor.mat", 2)], self.found("--all"))
+
+    def test_a_path_with_spaces_and_cyrillic_is_checked(self):
+        path = "Assets/Сцена один/Логика входа.cs"
+        self.start(**{path: "keep\nDROP a\nDROP b\n"})
+        self.assertEqual([("drops", path, 2), ("drops", path, 3)], self.found("--all"))
+        self.assertEqual([("drops", path, 3)], self.found(path + ":3-3"))

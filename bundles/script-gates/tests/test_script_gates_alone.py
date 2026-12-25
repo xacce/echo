@@ -5,8 +5,6 @@ import json
 from echo.testkit import TestCase
 
 DIR = "_echo/local/script-validators/"
-RIFT, TEST = "Assets/Сцена один/Логика входа.rift", "Assets/Tests/Проверка входа.cs"
-ASSET = "Assets/Материал пола.mat"
 
 WORDS = '''
 import json, sys
@@ -30,27 +28,44 @@ for e in given["entries"]:
 class AloneTest(TestCase):
     tags = ("cpu-low", "disk-low")
 
-    def test_only_the_gates_are_installed_and_a_real_repository_is_checked(self):
-        passport = {"kinds": ["word"], "grades": ["A"], "description": "No BAD word", "extensions": [".rift", ".cs"]}
+    def start(self, **files):
+        words = {"kinds": ["word"], "grades": ["A"], "description": "No BAD word", "extensions": [".rift", ".cs"]}
         meta = {"kinds": ["no-meta"], "grades": ["B"], "description": "A .meta beside an asset", "extensions": [".mat"]}
-        p = self.project(units=["script-gates"], local={"requires": {"script-gates": ">=1"}}, files={
-            DIR + "words.json": json.dumps(passport), DIR + "words.py": WORDS,
-            DIR + "meta.json": json.dumps(meta), DIR + "meta.py": META,
-            RIFT: "ok\nBAD\nBAD\n", TEST: "BAD\n", ASSET: "%YAML\n", "Assets/Стена.mat": "%YAML\n",
-            "Assets/Стена.mat.meta": "guid: 1\n"})
-        units = json.loads(p.set_path.read_text(encoding="utf-8"))["units"]
+        self.p = self.project(units=["script-gates"], local={"requires": {"script-gates": ">=1"}}, files={
+            DIR + "words.json": json.dumps(words), DIR + "words.py": WORDS,
+            DIR + "meta.json": json.dumps(meta), DIR + "meta.py": META, **files})
+
+    def found(self, *argv) -> list[tuple]:
+        """What `gates run` finds: (validator, path, line), and every file was checked."""
+        out = self.p.tmp / "out"
+        r = self.p.run("gates", "run", *argv, "--out", str(out))
+        self.assertEqual(10, r.returncode, r.stdout + r.stderr)
+        doc = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual([], doc["unchecked"])
+        return sorted((v["validator"], v["path"], v["line"]) for v in doc["violations"])
+
+    def test_only_the_gates_are_installed(self):
+        self.start()
+        units = json.loads(self.p.set_path.read_text(encoding="utf-8"))["units"]
         self.assertCountEqual(["gates", "script-gates"], units)
-        r = p.run("check")
+        r = self.p.run("check")
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
 
-        def found(*argv):
-            out = p.tmp / "out"
-            r = p.run("gates", "run", *argv, "--out", str(out))
-            self.assertEqual(10, r.returncode, r.stdout + r.stderr)
-            doc = json.loads((out / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual([], doc["unchecked"])
-            return {(v["validator"], v["path"], v["line"]) for v in doc["violations"]}
+    def test_a_rift_file_is_checked(self):
+        self.start(**{"Assets/Login.rift": "ok\nBAD\nBAD\n"})
+        self.assertEqual([("words", "Assets/Login.rift", 2), ("words", "Assets/Login.rift", 3)], self.found("--all"))
+        self.assertEqual([("words", "Assets/Login.rift", 3)], self.found("Assets/Login.rift:3-3"))
 
-        self.assertEqual({("words", RIFT, 2), ("words", RIFT, 3), ("words", TEST, 1), ("meta", ASSET, None)},
-                         found("--all"))
-        self.assertEqual({("words", RIFT, 3)}, found(RIFT + ":3-3"))
+    def test_a_tests_folder_is_checked(self):
+        self.start(**{"Assets/Tests/Login.cs": "BAD\n"})
+        self.assertEqual([("words", "Assets/Tests/Login.cs", 1)], self.found("--all"))
+
+    def test_an_asset_without_meta_is_found(self):
+        self.start(**{"Assets/Floor.mat": "%YAML\n", "Assets/Wall.mat": "%YAML\n", "Assets/Wall.mat.meta": "guid: 1\n"})
+        self.assertEqual([("meta", "Assets/Floor.mat", None)], self.found("--all"))
+
+    def test_a_path_with_spaces_and_cyrillic_is_checked(self):
+        path = "Assets/Сцена один/Логика входа.cs"
+        self.start(**{path: "ok\nBAD\nBAD\n"})
+        self.assertEqual([("words", path, 2), ("words", path, 3)], self.found("--all"))
+        self.assertEqual([("words", path, 3)], self.found(path + ":3-3"))

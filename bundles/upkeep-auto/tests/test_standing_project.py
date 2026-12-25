@@ -243,6 +243,7 @@ class StandingProject(Running):
         self.assertEqual(before, self.tasks())
         self.assertEqual(sweep, self.sweep())
         third = self.plan("third")
+        self.maxDiff = None
         self.assertEqual(plain(second, "second"), plain(third, "third"))
 
         self.runner()
@@ -271,6 +272,6 @@ def plain(planned, name):
             return [of(v) for v in value]
         if isinstance(value, int) and not isinstance(value, bool) and value >= first:
             return f"#{value - first}"
-        return re.sub(r"(?<=#)\d+", lambda m: f"+{int(m[0]) - first}", value.replace(name, "NAME")) \
+        return re.sub(r"(?<=#)\d+|(?<=release )\d+", lambda m: f"+{int(m[0]) - first}", value.replace(name, "NAME")) \
             if isinstance(value, str) else value
     return of(said), of(tasks)

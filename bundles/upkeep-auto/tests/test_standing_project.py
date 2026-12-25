@@ -220,6 +220,7 @@ class StandingProject(Running):
 
     def test_a_chain_and_the_sweep_go_on(self):
         self.start()
+        self.call("slots", "init")  # ARC takes prepared slots only
         said, _ = self.plan("first")
         self.release(said)
         self.runner()

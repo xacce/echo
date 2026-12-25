@@ -26,8 +26,10 @@ def fake(api, argv):
     return 0
 '''
 
+# The project's GitHub. As there, chains may open and merge their pull requests at once: one command waits for another,
+# for they share the list and the clone. The lock ends with its process.
 GH = r'''
-import json, os, subprocess, sys
+import json, os, sqlite3, subprocess, sys
 from pathlib import Path
 
 
@@ -35,12 +37,14 @@ def git(*args):
     return subprocess.check_output(["git", "-C", os.environ["CLONE"], *args], text=True).strip()
 
 
-file = Path(os.environ["PRS"])
-prs = json.loads(file.read_text()) if file.exists() else {}
 args = sys.argv[1:]
 if args[:2] == ["auth", "token"]:
     print("test")
     sys.exit(0)
+file = Path(os.environ["PRS"])
+lock = sqlite3.connect(f"{file}.lock", timeout=60, isolation_level=None)
+lock.execute("BEGIN EXCLUSIVE")
+prs = json.loads(file.read_text()) if file.exists() else {}
 if args[:2] == ["pr", "create"]:
     head = args[args.index("--head") + 1]
     url = "https://example.test/pr/" + str(len(prs)+1)

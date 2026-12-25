@@ -51,7 +51,8 @@ for entry in given["entries"]:
         print(json.dumps({"path": path, "kind": "no-meta", "grade": "A", "why": "its GUID differs on every machine"}))
 ```
 
-A prompt validator is two files in `_echo/local/llm-gates/`. `lost-errors.md`:
+A prompt validator is two files in `_echo/local/llm-gates/`. The prompt says only what to look for: every agent is
+also told the lines to check, the output format and the words of the `.json`. `lost-errors.md`:
 
 ```markdown
 Find the errors that are caught and never reach the caller or the log.
@@ -77,6 +78,8 @@ def today(api, argv):
     report = gates.run(api, files[datetime.date.today().weekday()::7])
     for v in report["violations"]:
         print(f"{v['path']}:{v['line'] or 1}: {v['grade']} {v['kind']}: {v['why']}")
+    for u in report["unchecked"]:  # a run with one of these is incomplete: exit code 11
+        print(f"not checked: {u['path'] or u['validator'] or u['by']}: {u['why']}")
     return report["exit"]
 ```
 

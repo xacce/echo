@@ -8,18 +8,20 @@ from echo.testkit import STAND_COMMANDS, STAND_PY, TestCase, stand_registry
 README = Path(__file__).resolve().parents[3] / "README.md"
 CODE = [f"Assets/Сцена {n}/Логика.rift" for n in range(1, 8)]
 
-# The model of lost-errors: every line that catches.
+# The model of lost-errors: every line that catches. It knows no format: it fills in the records the text shows.
 AGENT = r'''
 import json, re, sys
 from pathlib import Path
 text = sys.stdin.read()
+assert "never reach the caller or the log" in text
+shown = {r["type"]: r for r in (json.loads(row) for row in text.splitlines() if row.startswith('{"type"'))}
+words = {k: json.loads(re.search(k + r": one of (\[.*?\])", text)[1])[-1] for k in ("grade", "kind", "source")}
 found = []
 for path in json.loads(re.search(r"^LINES: (.+)$", text, re.M)[1]):
     for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
         if "catch" in line:
-            found.append(dict(type="problem", grade="B", kind="LOST-ERROR", source="external input", path=path, line=n,
-                              check=line, reachable="always", why="nobody hears of it"))
-found.append(dict(type="summary", candidates=len(found), problems=len(found), keep=0, normal=0, findings=0))
+            found.append(dict(shown["problem"], **words, path=path, line=n, check=line, why="nobody hears of it"))
+found.append(dict(shown["summary"], candidates=len(found), problems=len(found)))
 Path(re.search(r"^OUT: (.+)$", text, re.M)[1].strip()).write_text(
     "".join(json.dumps(r) + "\n" for r in found), encoding="utf-8")
 '''
@@ -67,3 +69,10 @@ class ReadmeTest(TestCase):
         self.assertIn(path, CODE)
         self.assertEqual([f"{path}:1: A no-meta: its GUID differs on every machine",
                           f"{path}:2: B LOST-ERROR: nobody hears of it"], said)
+
+    def test_the_picker_names_what_was_not_checked(self):
+        self.p.write("_echo/local/script-validators/meta.py", "raise SystemExit(3)\n")
+        r = self.p.run("local", "today")
+        self.assertEqual(11, r.returncode, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"(?m)^not checked: meta: .*3")
+        self.assertRegex(r.stdout, r"(?m)^Assets/.*:2: B LOST-ERROR: nobody hears of it$")  # and what the others found

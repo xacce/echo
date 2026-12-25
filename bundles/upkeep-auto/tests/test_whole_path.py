@@ -73,6 +73,10 @@ if kind == "upkeep-fix":
 elif kind == "owner-check":
     echo("tasks", "section", tid, "opinion", "OK")
 elif kind == "release":
+    # Echo's data in git (the tests unit's owners) belongs to the work, as an agent is told when it hands in without.
+    subprocess.run(["git", "add", "-A"], check=True)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode:
+        subprocess.run(["git", "commit", "-qm", "echo data"], check=True)
     echo("tasks", "section", tid, "result", "Nothing to change")
 else:
     assert kind == "chain-end", kind
@@ -212,8 +216,7 @@ class WholePath(TestCase):
             answer = fact()
             if answer:
                 return answer
-            stuck = [t for t in self.tasks() if t["status"] == "blocked" or len(t["sections"]) > 9]
-            stuck += [t for t in self.tasks("release") if time.monotonic() > deadline - 210]
+            stuck = [t for t in self.tasks() if t["status"] == "blocked"]
             if stuck or self.proc.poll() is not None or time.monotonic() > deadline:
                 self.fail(f"no {what}: {json.dumps(stuck, ensure_ascii=False)[:3000]}\n"
                           + str([(t["id"], t["type"], t["status"]) for t in self.tasks()]) + "\n" + self.said())

@@ -172,7 +172,8 @@ class Auto(TestCase):
             def wait(self, timeout=None):
                 left.append(self)
                 raise Stop()  # the service is gone; the call it started goes on
-        auto.subprocess = types.SimpleNamespace(Popen=Stopped, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT)
+        auto.subprocess = types.SimpleNamespace(Popen=Stopped, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT,
+                                                TimeoutExpired=subprocess.TimeoutExpired)
         with tempfile.TemporaryFile("w+", encoding="utf-8") as log, redirect_stdout(log):
             with self.assertRaises(Stop):
                 auto.round_(api)

@@ -204,6 +204,10 @@ class StandingProject(Running):
         said = json.loads(self.call("matt-flow", "plan", str(plan)))
         return said, [t for t in self.tasks() if t["id"] not in known]
 
+    def release(self, said):
+        """The command the plan names, as the person who reads it runs it."""
+        self.call(*said["release"].split("echo.py ")[1].split())
+
     def of(self, chain) -> list[dict]:
         return [t for t in self.tasks() if f"chain:{chain}" in t["labels"]]
 
@@ -214,12 +218,12 @@ class StandingProject(Running):
     def test_a_chain_and_the_sweep_go_on(self):
         self.start()
         said, _ = self.plan("first")
-        self.call("tasks", "release", str(said["release"]))
+        self.release(said)
         self.runner()
         self.until("landed chain and sweep", lambda: self.swept() and self.of("first")[-1]["status"] == "done")
         self.stop_runner()
         second = self.plan("second")  # planned and released on the last release, done after the move
-        self.call("tasks", "release", str(second[0]["release"]))
+        self.release(second[0])
         view = json.loads(self.call("tests-repair", "sweep", "--json"))
         self.assertEqual({"passed"}, set(view["last"]["results"].values()))
         before = self.tasks()

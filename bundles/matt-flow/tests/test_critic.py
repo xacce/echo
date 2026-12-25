@@ -424,7 +424,7 @@ class FinishTests(CriticCase):
     def test_cut_at_any_write_it_ends_the_same(self):
         """The finish killed after its 1st write, run again and killed after its 2nd, and so on until it ends."""
         old = [item("a", tests=["fake:t1"]), item("b", after=["a"]), item("c", after=["b"], exclusive=["db"])]
-        new = {"tasks": [item("b", title="Better", body="better", test_wishes="new"),
+        new = {"tasks": [item("b", title="Better", body="better", test_wishes="new", exclusive=["x"]),
                          item("a", after=["b", "n"]), item("n", after=["b"], tests=["fake:t1"], exclusive=["db"])],
                "dropped": {"c": "nobody asked for it"}}
         chains = {name: self.plan(*old, name=name, title="Same") for name in ("whole", "cut")}
@@ -452,6 +452,7 @@ class FinishTests(CriticCase):
             cuts += 1
             self.assertLess(cuts, 60, "a finish run again gets no further")
         self.assertGreater(cuts, 5)
+        self.maxDiff = None
         self.assertEqual(self.chain_state(chains["cut"]), self.chain_state(chains["whole"]))
         self.assertEqual([self.mode(made) for made in chains.values()], ["static", "static"])
 

@@ -252,10 +252,15 @@ def free(task: dict) -> None:
 # --- the plan applied ---
 
 def rewrite(ids: dict, work: dict, item: dict) -> None:
-    """The three tasks of one plan task as `item` says; only what differs is written."""
-    if work["title"] != item["title"]:
-        for tid, prefix in ((ids["work"], ""), (ids["check"], "Owner check: "), (ids["tests"], "Tests: ")):
-            flow.tasks("edit", str(tid), f"--title={prefix}{item['title']}")
+    """The three tasks of one plan task as `item` says; only what differs is written, each task judged by itself: a
+    finish cut between two of them leaves the first one right and the others not."""
+    keys = flow.plan_keys(item, f"task {item['key']!r}")
+    for kind, prefix in (("work", ""), ("check", "Owner check: "), ("tests", "Tests: ")):
+        t = work if kind == "work" else flow.tasks("show", str(ids[kind]))
+        if t["title"] != prefix + item["title"]:
+            flow.tasks("edit", str(ids[kind]), f"--title={prefix}{item['title']}")
+        if keys_of(t["fields"].get("exclusive") or []) != keys:
+            flow.tasks("field", str(ids[kind]), "exclusive", *([json.dumps(keys)] if keys else ["--remove"]))
     if flow.section(work, "description") != item["body"]:
         flow.set_text(ids["work"], "description", item["body"])
     wishes = item.get("test_wishes", "")
@@ -274,10 +279,6 @@ def rewrite(ids: dict, work: dict, item: dict) -> None:
             flow.set_field_file(work, "repair_tests", item["tests"])
         else:
             flow.tasks("field", str(ids["work"]), "repair_tests", "--remove")
-    keys = flow.plan_keys(item, f"task {item['key']!r}")
-    if keys_of(f.get("exclusive") or []) != keys:
-        for tid in ids.values():
-            flow.tasks("field", str(tid), "exclusive", *([json.dumps(keys)] if keys else ["--remove"]))
 
 
 def apply(task: dict, plan: dict) -> None:

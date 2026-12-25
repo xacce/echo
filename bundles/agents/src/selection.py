@@ -350,10 +350,19 @@ def reason_entries(facts):
         if "limit" in reasons:
             entries.append({"instance": name, "reason": "limit", "until": _iso(fact.get("limit_at"))})
         if "busy" in reasons and fact.get("busy"):
-            entries.append({"instance": name, "reason": "busy", "text": fact["busy"]})
+            entry = {"instance": name, "reason": "busy", "text": fact["busy"]}
+            if reasons == ["busy"]:
+                entry["only"] = True
+            entries.append(entry)
         if "reserved" in reasons:
             entries.append({"instance": name, "reason": "reserved", "until": _iso(fact.get("reserved_at"))})
     return entries
+
+
+def any_moment(entries):
+    """A candidate held back by nothing but running calls may be free any moment: no quota date of another one may
+    put the call to sleep past that."""
+    return any(entry.get("only") for entry in entries)
 
 
 def format_reasons(entries):
@@ -510,8 +519,8 @@ def choose_reasons(candidates, state, info, when, token=None, filters=None, unma
         if not reasons:
             ranked.append((priority, -left if left is not None else 1, inst["priority"], name, key))
     options = [(name, key) for *_, name, key in sorted(ranked)]
-    free = min(times).isoformat() if times else None
     entries = reason_entries(facts)
+    free = min(times).isoformat() if times and not any_moment(entries) else None
     why = format_reasons(entries) if entries else explain((), filters, unmatched)
     return options, rows, free, why, entries
 

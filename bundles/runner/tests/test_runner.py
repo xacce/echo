@@ -769,6 +769,23 @@ class ClaimRecoveryPrepareTests(RunnerTestCase):
         self.assertFalse(recovered.resting(3))
         self.assertEqual(dict(recovered.pending)[3], loop.MESSAGES["restarted"])
 
+    def test_a_recovered_wait_for_a_busy_agent_does_not_sleep_until_another_ones_quota_date(self):
+        r = self.runner(wait_seconds=60)
+        until = "2099-01-01T00:00:00Z"
+        for tid, why in enumerate(("limit: b until 18:33; busy: a 1/1 (max_parallel)", "limit until 18:33"), 1):
+            self.pending_call(r, tid, "no_candidate", until)
+            rid = r.runs.last_run(tid)["id"]
+            path = r.logs / f"{rid}.client.jsonl"
+            rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+            rows[-1]["why"] = why
+            path.write_text("".join(json.dumps(x) + "\n" for x in rows), encoding="utf-8")
+        self.runner().recover()  # ends the runs with their stored waits
+        restarted = self.runner(wait_seconds=60)
+        restarted.recover()
+        far = datetime(2098, 1, 1, tzinfo=timezone.utc).timestamp()
+        self.assertLess(restarted.deadlines[1], far)
+        self.assertGreater(restarted.deadlines[2], far)
+
     def test_stop_after_the_client_response_keeps_the_wait(self):
         r = self.runner()
         until = "2099-01-01T00:00:00Z"

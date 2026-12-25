@@ -189,7 +189,7 @@ class Calls(TestCase):
         jobs = [dict(self.config, id=i, message=name) for i, name in enumerate(("first", "second"))]
         with mock.patch.object(client, "call", overlap):
             results, _ = client.batch(api, jobs, parallel=2)
-        self.assertEqual(deadlines, [tomorrow])
+        self.assertEqual(deadlines, [None])  # the busy peer comes back long before tomorrow
         blocked, = [e for e in client.Machine(api).journal(None, None, 3)
                     if e["event"] == "selection" and not e["chosen"]]
         self.assertEqual({row["instance"]: row["reasons"] for row in blocked["candidates"]},
@@ -332,8 +332,9 @@ class Calls(TestCase):
             self.assertEqual(answer["chosen"], ["a-busy", "base"])
             leases.enter_context(channel.lease(answer["key"]))
             both = client.call(self.config, api=both_api)
-            self.assertEqual((both["outcome"], both["why"]),
-                             ("no_candidate", f"limit: b-limit until {reset.strftime('%H:%M')}; "
+            # the busy one may be free any moment: the other's quota date is not the time to ask again
+            self.assertEqual((both["outcome"], both["free_at"], both["why"]),
+                             ("no_candidate", None, f"limit: b-limit until {reset.strftime('%H:%M')}; "
                                               "busy: a-busy 1/1 (max_parallel)"))
 
     def test_resume_combines_source_and_alternative_reasons_and_dedupes_models(self):
@@ -350,7 +351,7 @@ class Calls(TestCase):
             leases.enter_context(channel.lease(answer["key"]))
             follow = client.call(dict(self.config, session=first["session"]), api=api)
             self.assertEqual((follow["outcome"], follow["free_at"], follow["why"]),
-                             ("no_candidate", reset.isoformat(),
+                             ("no_candidate", None,
                               f"limit: b until {clock}; busy: a 1/1 (max_parallel)"))
 
         # Both full: neither named reason is lost merely because it has no release time.
@@ -3384,7 +3385,8 @@ def start(inst, model, call):
                 other = peer.run("agents", "call", "--config", "-", input=json.dumps(self.job),
                                  env={"ECHO_HOME": str(self.p.home)})
                 blocked = json.loads(other.stdout)
-                self.assertEqual((blocked["outcome"], blocked["free_at"]), ("no_candidate", target["expires_at"]))
+                # x is only busy: it may be free before y's reservation ends
+                self.assertEqual((blocked["outcome"], blocked["free_at"]), ("no_candidate", None))
                 decision, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
                 self.assertEqual(decision["task"], info["task"])
                 self.assertNotEqual(decision["project"], info["project"])

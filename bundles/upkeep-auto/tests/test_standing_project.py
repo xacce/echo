@@ -248,7 +248,7 @@ class StandingProject(Running):
 
         self.runner()
         # As with every release that raises a unit's api: a chain released before it waits for the command named here.
-        named = self.until("held chain", lambda: re.search(r"waiting #\d+ why=.* echo\.py (tasks chain \d+ build)",
+        named = self.until("held chain", lambda: re.search(r"waiting #\d+ why=.*echo\.py (tasks chain \d+ build)",
                                                            super(StandingProject, self).said()))
         self.call(*named[1].split())
         self.until("landed chain and the end of the sweep", lambda: self.swept() > swept

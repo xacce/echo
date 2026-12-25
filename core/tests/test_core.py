@@ -439,6 +439,28 @@ class ProjectTests(Tmp):
         r = p.run("greeter", "greet")
         self.assertIn("override of greeter:notes/a.md is stale", r.stderr)
 
+    def test_a_store_opens_while_another_process_puts_its_stamp_in_place(self):
+        from echo import stores
+        store = stores.Store("greeter", "log", {"format": 1}, self.tmp / "log").open()
+        real, refused = Path.read_text, []
+
+        def read_text(path, *args, **kwargs):
+            if path.name == stores.STAMP and len(refused) < 2:
+                refused.append(path)
+                raise PermissionError(13, "being replaced by another writer")
+            return real(path, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", read_text):
+            self.assertIs(store.open(), store)
+        self.assertEqual(len(refused), 2)
+
+        # A refusal that lasts is still an error, never taken for a new store.
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError(13, "denied")) as read, \
+                mock.patch.object(stores.time, "sleep"):
+            with self.assertRaises(PermissionError):
+                store.open()
+        self.assertEqual(read.call_count, stores.REPLACE_TRIES)
+        self.assertEqual(stores.stamp(store.path), 1)
+
     def test_a_write_waits_for_a_reader_holding_the_file(self):
         """Windows refuses to replace a file a reader holds open: the write tries again instead of failing."""
         from unittest import mock

@@ -352,7 +352,9 @@ class SlotsTest(TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         slot1 = self.slots / "1"
         created, reserved = self.log()
-        self.assertEqual(created, {"point": "created", "slot": 1, "path": str(slot1), "main": str(p.root),
+        # The hook gets the real paths: the temporary folder may be named by its Windows short name (A~1).
+        self.assertEqual(created, {"point": "created", "slot": 1, "path": str(slot1.resolve()),
+                                   "main": str(p.root.resolve()),
                                    "expect": None})
         self.assertEqual((reserved["point"], reserved["task"], reserved["branch"]), ("reserved", "t1", "task/t1"))
         self.assertEqual(reserved["expect"], reserved["reservation"])

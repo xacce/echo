@@ -113,6 +113,7 @@ class StandingProject(Running):
         agent, reviewer = testkit.stand_in(p, "agent", AGENT), testkit.stand_in(p, "reviewer", REVIEWER)
         testkit.stand_registry(p, {**dict.fromkeys(["low", "medium", "high", "review", "text"], agent),
                                    "reviewer": reviewer}, ["matt-flow", "tests-repair"], in_process=True)
+        self.assertEqual(0, p.run("tests", "list").returncode)  # it writes echo's data the project has in git
         p.git("add", "-A")
         p.git("commit", "-qm", "stand")
         p.git("switch", "-qc", "develop")
@@ -214,9 +215,14 @@ class StandingProject(Running):
     def said(self) -> str:
         return super().said() + "\n--- sweep\n" + self.p.run("tests-repair", "sweep", "--json", env=self.env).stdout
 
-    def swept(self) -> dict | None:
-        """The last finished sweep."""
-        return module("tests-repair.sweep").read(self.api).get("last")
+    def swept(self) -> int:
+        """The number of the last finished sweep."""
+        return (module("tests-repair.sweep").read(self.api).get("last") or {"id": 0})["id"]
+
+    def sweep(self) -> dict:
+        """What the sweep answers, but for the state of ARC's request: ARC goes on without the runner."""
+        said = json.loads(self.call("tests-repair", "sweep", "--json"))
+        return {k: said[k] for k in ("on", "current", "blocked", "last", "next")}
 
     def test_a_chain_and_the_sweep_go_on(self):
         self.start()
@@ -224,26 +230,27 @@ class StandingProject(Running):
         said, _ = self.plan("first")
         self.release(said)
         self.runner()
-        self.until("landed chain and sweep", lambda: self.swept() and self.of("first")[-1]["status"] == "done")
+        self.until("landed chain", lambda: self.of("first")[-1]["status"] == "done")
         self.stop_runner()
         second = self.plan("second")  # planned and released on the last release, done after the move
         self.release(second[0])
-        view = json.loads(self.call("tests-repair", "sweep", "--json"))
-        self.assertEqual({"passed"}, set(view["last"]["results"].values()))
+        sweep, swept = self.sweep(), self.swept()  # a sweep stopped half way
+        self.assertIs(True, sweep["on"])
+        self.assertTrue(sweep["current"] or swept, sweep)
         before = self.tasks()
 
         self.upgrade()
         self.assertEqual(before, self.tasks())
-        moved = json.loads(self.call("tests-repair", "sweep", "--json"))
-        self.assertEqual(view, {k: v for k, v in moved.items() if k in view})
+        self.assertEqual(sweep, self.sweep())
         third = self.plan("third")
         self.assertEqual(plain(second, "second"), plain(third, "third"))
 
         self.runner()
-        self.until("landed chain and next sweep", lambda: self.swept()["id"] > view["last"]["id"]
+        self.until("landed chain and the end of the sweep", lambda: self.swept() > swept
                    and self.of("second")[-1]["status"] == "done")
         self.stop_runner()
-        self.assertEqual({"passed"}, set(self.swept()["results"].values()))
+        ended = self.sweep()["last"]
+        self.assertEqual({"fake:one": "passed", "fake:two": "passed"}, ended["results"])
         first, second = self.of("first"), self.of("second")
         self.assertEqual({"done"}, {t["status"] for t in first + second})
         self.assertEqual([sorted(t["fields"]) for t in first], [sorted(t["fields"]) for t in second])

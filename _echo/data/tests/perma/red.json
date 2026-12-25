@@ -3,6 +3,10 @@
   "since": "c1f84036dfbd35d707dff55587b52304ee0c9434",
   "why": "failed at 73be81d636, before the change of #618 (ARC #654)"
  },
+ "echo:agents/test_client.Broker.test_hung_limits_process_is_stopped_and_healthy_candidate_can_start": {
+  "since": "22ef5b8578101d42a8acd5d4b2198f5cf067473f",
+  "why": "failed at 094f91a0f4, before the change of #698 (ARC #720)"
+ },
  "echo:agents/test_client.FakeCLI.test_auth_overrides_from_both_parent_and_call_are_removed": {
   "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
   "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
@@ -110,6 +114,10 @@
  "echo:agents/test_client.FakeCLI.test_zero_exit_needs_complete_protocol_even_for_an_empty_answer": {
   "since": "cf8fee6a883bef129ba2f508046c96331716dfde",
   "why": "failed at 62dbc3fe79, before the change of #603 (ARC #629)"
+ },
+ "echo:runner/test_runner.ClaimRecoveryPrepareTests.test_runs_the_graph_in_order_on_the_chains_set": {
+  "since": "700f5e2ecd651112a9411d8965c9a9bb2c659461",
+  "why": "failed at ba8266b658, before the change of #692 (ARC #718)"
  },
  "echo:tests/test_machine_load.CloseTests.test_a_run_closes_it_when_psutil_is_importable": {
   "since": "d834f0c44dfde84375ae48dff5163de1b2d1d4dc",

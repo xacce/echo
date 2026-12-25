@@ -160,6 +160,21 @@ if t["type"] == "work":
 elif t["type"] == "owner-check":
     first = t["fields"].get("rounds", 0) == 0 and "Login API" in t["title"]
     tasks("section", tid, "opinion", "CHANGES\\nI'd rather name the handler login." if first else "OK")
+elif t["type"] == "critic":  # the first task's text rewritten, one task added after it; no report the first time
+    plan = os.path.join(os.path.dirname(os.environ["AGENT_LOG"]), "critique.json")
+    if not os.environ["ECHO_AGENT_RESUME"]:
+        echo("matt-flow", "critique", tid, "--out", plan, check=True)
+        with open(plan, encoding="utf-8") as f:
+            p = json.load(f)
+        p["tasks"][0]["body"] = "Rewritten by the critic."
+        p["tasks"].append({"key": "added", "title": "Added", "model_tag": "low", "body": "What was missing.",
+                           "after": [p["tasks"][0]["key"]]})
+        with open(plan, "w", encoding="utf-8") as f:
+            json.dump(p, f)
+        echo("matt-flow", "critique", tid, plan, check=True)
+        open("scratch.txt", "w", encoding="utf-8").write("a measurement\\n")  # thrown away with its folder
+    else:
+        tasks("section", tid, "result", "one text rewritten, one task added")
 elif t["type"] == "chain-end" and os.environ.get("FAKE_DEV_CONFLICT"):  # meanwhile dev gets its own task1.txt
     clone = os.environ["FAKE_GH_CLONE"]
     def g(*a):
@@ -1237,6 +1252,16 @@ class TestsStepTests(TestCase):
         self.step()
         self.assertEqual((self.suites, self.backs, self.prs), ([], [("", "chain/x moved on ... conflicts in: echo.py")], []))
 
+    def test_verified_work_returns_before_pr_if_sync_or_arc_changed_head(self):
+        self.work["fields"].update(matt_flow_verify_head=True, verified={"commit": "old"})
+        self.flow.git = lambda *args, **kw: "new"
+        self.step(0, 0)
+        self.assertIn("HEAD changed", self.backs[0][1])
+        self.assertEqual(self.prs, [])
+        self.work["fields"]["verified"]["commit"] = "new"
+        self.step(0, 0)
+        self.assertEqual(self.accepted, [7])
+
     def test_the_chain_moved_during_the_tests_they_run_again_and_no_pr(self):
         moves = []
         tasks = self.flow.tasks
@@ -1871,6 +1896,31 @@ class ArcStepTests(TestCase):
         if a[0] == "spawn":
             return {"id": 30 if a[1] == "8" else 31}
         return None
+
+    def test_background_comparison_keeps_the_tests_priority(self):
+        self.shown[8]["fields"].update(priority=-5, matt_flow_arc_priority=True)
+        self.flow.to_arc(self.shown[8], self.shown[7], Path("slot7"),
+                         self.flow.Arc(["fake:b1"], "out", "origin/chain/x", {}, {"fake:b1": "failed"}))
+        self.assertIn("priority=-5", next(c for c in self.calls if c[0] == "spawn"))
+
+    def test_arc_priority_is_opt_in_and_normalized(self):
+        for enabled, priority, expected in [(False, -5, []), (False, 99, []), (True, 99, ["priority=0"])]:
+            self.calls.clear()
+            self.shown[8]["fields"].update(priority=priority, matt_flow_arc_priority=enabled)
+            self.flow.to_arc(self.shown[8], self.shown[7], Path("slot7"),
+                             self.flow.Arc(["fake:b1"], "out", "origin/chain/x", {}, {"fake:b1": "failed"}))
+            spawn = next(c for c in self.calls if c[0] == "spawn")
+            self.assertEqual(expected, [arg for arg in spawn if arg.startswith("priority=")])
+
+    def test_wrapped_work_can_pick_tests_and_sync_its_branch(self):
+        work = self.shown[7]
+        work.update(type="upkeep-fix", status="work")
+        work["fields"]["matt_flow_role"] = "work"
+        self.flow.pick("7", ["fake:b1"])
+        self.assertIn(("field", "7", "tests_pick", '["fake:b1"]'), self.calls)
+        self.flow.worktree_of = lambda branch: Path("slot7")
+        self.flow.dirty = lambda cwd: []
+        self.assertEqual(([{"task": 7, "branch": "task/7", "folder": "slot7"}], []), self.flow.in_progress([work]))
 
     def test_the_tests_task_hands_the_failures_to_an_arc_task_in_its_place(self):
         self.flow.to_arc(self.shown[8], self.shown[7], Path("slot7"),
@@ -4889,7 +4939,7 @@ class MattFlowPlanTests(TestCase):
         return 0, "", calls
 
     def test_help_lists_every_command(self):
-        for cmd in ("plan", "pick", "finish-release", "merged-dev"):
+        for cmd in ("plan", "critique", "pick", "finish-release", "merged-dev"):
             r = self.p.run("matt-flow", cmd, "--help")
             self.assertEqual((r.returncode, r.stderr), (0, ""), cmd)
             self.assertIn(f"usage: matt-flow {cmd}", r.stdout)

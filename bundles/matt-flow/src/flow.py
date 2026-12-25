@@ -13,6 +13,8 @@ What the rest of this text says of speeds, too-slow, budgets killing a run and `
 A release, made by a person, runs the tests at release on dev and brings dev into the staging branch as a version.
 
     python _echo/client/echo.py matt-flow plan FILE.json      make the chain's draft tasks; prints their ids as JSON
+    python _echo/client/echo.py matt-flow critique TASK FILE  the critic's rewritten plan handed in (--out FILE: the plan
+                                                              as it is, written into FILE)
     python _echo/client/echo.py matt-flow pick TASK ID ...    the tests a work task's agent chose to run instead of
                                                               the project's (when those did not fit the budget)
     python _echo/client/echo.py matt-flow finish-release TASK a release (done or blocked) runs its finish again
@@ -33,6 +35,10 @@ the tests tasks of those tasks; the last `chain-end` task depends on every tests
 a `land` task on that (both no model, the field `merge`; merge-dev names them in its fields `post_merge` and `land`,
 `land` last): land is the chain's root, the one to release. The three hold the key `dev` (`exclusive` of their types), handed
 from one to the next with no gap: merges into dev go one at a time, a release (keys `dev`, `staging`) apart from them.
+With the setting `critic` on (`"critic": true` or `false` of the plan wins over it; a generator whose chains need none
+passes false), the chain's first task is a `critic` task (critic.py) and every work task depends on it: nothing is built before its agent has checked the plan against the user's words and the code and its rewritten plan is
+applied to the tasks. `request` (optional, a text) of the plan: what the user asked for, in their own words; the
+critic's section `request`. The output names it (`critic`); it takes the chain's highest priority.
 Branch: chain/<name>. Owner checks, chain-end and script sessions have independent type defaults.
 Priority (optional, an integer from -10 to 10, default 0; the runner takes a higher one more often): "priority" of
 the plan (`{..., "priority": 1}`) is for every task without its own; a task's own (`"priority": 3`) is for its work,
@@ -46,6 +52,9 @@ tasks, which hand the keys over to each other with no gap (and on to the next pl
 character is refused before any task is made.
 
 Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's JSON on stdin):
+- critic: critic.py. prepare gives a slot on task/<id> from the chain's branch (a place to read, build and measure,
+  thrown away) and prompts/critic.md with the request, the unit and the plan; finish sends it back without a plan or a
+  report (blocked after 3), else applies the plan to the chain's tasks and frees the slot.
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
   the task, the folder and the findings of the chain that matter for it (chosen by a cheap model). finish, when
   the task is done: first the test wishes (a section opening at `done`) go back to the same session; then
@@ -224,6 +233,7 @@ unit's setting `load_cap` > 1, measured CPU load by other processes discounts it
 does not; without a load sample the wall time counts in full); one budget over several runs (the hand-in and its
 reruns alone, the release's three runs) spends what each run's `budget:` line says.
 """
+import contextlib
 import fnmatch
 import io
 import json
@@ -243,7 +253,7 @@ from echo_ext.pr import branches, gh as prgh, pr
 from echo_ext.slots import slots, state
 from echo_ext.tasks.exclusion import keys_of, keys_problem
 from echo_ext.tasks.runs import Runs
-from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_problem, selection
+from echo_ext.tasks.store import GONE, SCOPE_ENV, Store, TaskError, Workflow, priority_of, priority_problem, selection
 from echo_ext.tests import engine as tests_engine
 
 API = None  # the unit's api: every entry (a command, a handler) binds it first
@@ -468,6 +478,15 @@ def temp_text(text: str) -> Path:
     return Path(path)
 
 
+def set_text(tid: int, name: str, text: str, *opens: str) -> None:
+    """A section set from a file: a text may be long or start with `-`."""
+    path = temp_text(text)
+    try:
+        tasks("section", str(tid), name, "--from-file", str(path), *opens)
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def git(*args: str, cwd: Path, check: bool = True, env: dict | None = None) -> str:
     r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
                        env={**os.environ, **(env or {})})
@@ -511,25 +530,47 @@ def plan_keys(item: dict, what: str) -> list[str]:
     return keys
 
 
-def plan(path: Path) -> dict:
+@contextlib.contextmanager
+def task_slots(task: dict):
+    """Keep the plan's tag local to this step, including nested commands and parallel test slots."""
+    tag = task.get("fields", {}).get("matt_flow_slot_tag")
+    if not tag:
+        yield None
+        return
+    old = os.environ.get(slots.TAG_ENV)
+    os.environ[slots.TAG_ENV] = tag
+    try:
+        yield tag
+    finally:
+        if old is None:
+            os.environ.pop(slots.TAG_ENV, None)
+        else:
+            os.environ[slots.TAG_ENV] = old
+
+
+def read_json(path: Path, what: str, needs: str = "") -> dict:
+    """The JSON object in `path`, or a one-line refusal naming the file (`what` it is, what it `needs`)."""
     if not path.is_file():
-        raise FlowError(f"plan file not found: {path}")
+        raise FlowError(f"{what} not found: {path}")
     try:
         text = path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError as e:
-        raise FlowError(f"plan file is not UTF-8: {path}: byte {e.start}: {e.reason}") from None
+        raise FlowError(f"{what} is not UTF-8: {path}: byte {e.start}: {e.reason}") from None
     try:
         p = json.loads(text)
     except json.JSONDecodeError as e:
-        raise FlowError(f"plan file is not valid JSON: {path}: line {e.lineno}, column {e.colno}: {e.msg}") from None
+        raise FlowError(f"{what} is not valid JSON: {path}: line {e.lineno}, column {e.colno}: {e.msg}") from None
     if not isinstance(p, dict):
-        raise FlowError(f'plan file is not a JSON object: {path}: it needs "unit" and "tasks"')
-    items = p.get("tasks") or []
+        raise FlowError(f"{what} is not a JSON object: {path}" + (f": it needs {needs}" if needs else ""))
+    return p
+
+
+def check_items(items: list[dict], default: int = 0, known=()) -> list[str]:
+    """The plan's tasks, checked before anything is made or changed; their keys in the order of `after`. `known`: the
+    keys of tasks outside `items` an `after` may name."""
     keys = [t["key"] for t in items]
     if len(set(keys)) != len(keys):
         raise FlowError("task keys must be unique")
-    if not str(p.get("unit") or "").strip():
-        raise FlowError('the plan needs "unit": the unit of work derived and agreed with the user (plan-tasks skill)')
     defaults = Workflow(API.of("tasks")).defaults.get("work", {})
     for t in items:
         try:
@@ -540,81 +581,150 @@ def plan(path: Path) -> dict:
             raise FlowError(f"task {t['key']!r}: {e}") from None
     for t in items:
         for k in t.get("after", []):
-            if k not in keys:
+            if k not in keys and k not in known:
                 raise FlowError(f"task {t['key']!r}: unknown `after` key {k!r}")
-    default = plan_priority(p, "plan")
-    chain_keys = plan_keys(p, "plan")
-    if chain_keys and os.environ.get(SCOPE_ENV):
-        raise FlowError("plan: a chain's exclusion keys are the user's call, not set from a task run; "
-                        "remove `exclusive` from the plan (a task's own is allowed)")
     for t in items:
-        plan_priority(t, f"task {t['key']!r}")  # refused before anything is made
+        plan_priority(t, f"task {t['key']!r}", default)
         plan_keys(t, f"task {t['key']!r}")
+    by_key = {t["key"]: t for t in items}
     order, seen = [], set()
 
     def visit(k, path=()):
         if k in path:
             raise FlowError(f"`after` makes a cycle: {' -> '.join(path + (k,))}")
-        if k in seen:
+        if k in seen or k not in by_key:
             return
-        for d in next(t for t in items if t["key"] == k).get("after", []):
+        for d in by_key[k].get("after", []):
             visit(d, path + (k,))
         seen.add(k)
         order.append(k)
 
     for k in keys:
         visit(k)
+    return order
+
+
+PLAN_FIELDS = ("plan_token", "matt_flow_slot_tag")  # what every task of a plan carries, one its critic adds too
+
+
+def plan_args(fields: dict) -> list[str]:
+    """The options of `tasks add` that give a task the fields all tasks of its plan carry, those `fields` holds."""
+    return [a for k in PLAN_FIELDS if fields.get(k) for a in ("--field", f"{k}={json.dumps(fields[k])}")]
+
+
+def make_item(t: dict, chain: str, unit: str, prio: int, deps: list[int], token_args: list[str], key: str = "") -> dict:
+    """One task of a plan as its three tasks: work (after `deps`), owner check, tests. `token_args`: plan_args. `key`:
+    the prefix of their add keys, so a step run again finds the ones it made."""
+    common = ["--label", f"chain:{chain.split('/', 1)[1]}", "--field", f"chain={chain}"]
+    extra = ["--field", f"priority={prio}"] if prio else []
+    task_keys = plan_keys(t, f"task {t['key']!r}")
+    if task_keys:  # its work, owner check and tests hold them in a row: each hands them over to the next
+        extra += ["--field", "exclusive=" + json.dumps(task_keys)]
+    extra += token_args
+
+    def once(kind: str) -> list[str]:
+        return ["--key", f"{key}-{kind}"] if key else []
+
+    bulk_tasks = API.of("tasks").unit.contract >= 3  # --body-file and --field-file keep bulk data off argv
+    args = ["add", t["title"], "--type", "work", *common, *extra, *once("work")]
+    temp = []
+    try:
+        body = t.get("body") or t["title"]
+        if bulk_tasks:
+            temp.append(temp_text(body))
+            args += ["--body-file", str(temp[-1])]
+        else:
+            args += ["--body", body]
+        for d in deps:
+            args += ["--dep", str(d)]
+        for name, value in selection(t, required=False).items():
+            args += ["--field", f"{name}={json.dumps(value)}"]
+        if t.get("tests"):
+            if bulk_tasks:
+                temp.append(temp_text(json.dumps(list(t["tests"]))))
+                args += ["--field-file", f"repair_tests={temp[-1]}"]
+            else:
+                args += ["--field", "repair_tests=" + json.dumps(list(t["tests"]))]
+        w = tasks(*args)["id"]
+    finally:
+        for path in temp:
+            path.unlink(missing_ok=True)
+    tasks("section", str(w), "unit", unit)
+    if t.get("test_wishes"):
+        if bulk_tasks:
+            set_text(w, "test wishes", t["test_wishes"], "--opens-at", "done")
+        else:
+            tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
+    h = tasks("add", f"Owner check: {t['title']}", "--type", "owner-check", *common, "--field", f"work={w}",
+              "--field", f"ttl={SHORT_TTL}", *extra, *once("check"), "--dep", str(w))["id"]
+    ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", *common, "--field", f"work={w}",
+               "--field", f"check={h}", *extra, *once("tests"), "--dep", str(h))["id"]
+    tasks("field", str(w), "check", str(h))
+    tasks("field", str(w), "tests", str(ts))
+    return {"work": w, "check": h, "tests": ts}
+
+
+CRITIC_TASKS_API = 4  # the contract of tasks with `add --key`, which a critic adds tasks with
+
+
+def wants_critic(p: dict) -> bool:
+    """Whether the plan's chain starts with a critic: the plan's own `critic`, else the setting; a plan of no tasks has
+    nothing to criticise. Refused here, before anything is made, when it cannot be."""
+    if "critic" in p and not isinstance(p["critic"], bool):
+        raise FlowError(f"plan: `critic` must be true or false: got {json.dumps(p['critic'])}")
+    if not p.get("critic", settings().get("critic")) or not p.get("tasks"):
+        return False
+    have = API.of("tasks").unit.contract
+    if have < CRITIC_TASKS_API:
+        raise FlowError(f"the critic needs the tasks unit with api {CRITIC_TASKS_API} or newer, this one has {have}: "
+                        'upgrade it, or plan without the critic (`"critic": false` in the plan, or the setting `critic`)')
+    if not isinstance(p.get("request") or "", str):
+        raise FlowError("plan: `request` must be a text: what the user asked for, in their own words")
+    return True
+
+
+def make_critic(p: dict, chain: str, unit: str, prio: int, token_args: list[str]) -> int:
+    """The chain's first task (critic.py): every work task depends on it."""
+    name = chain.split("/", 1)[1]
+    tid = tasks("add", f"Critic: {p.get('title') or name}", "--type", "critic", "--label", f"chain:{name}",
+                "--field", f"chain={chain}", *(["--field", f"priority={prio}"] if prio else []), *token_args,
+                "--body", "Criticise the plan of this chain before any of it is built and rewrite its tasks.")["id"]
+    tasks("section", str(tid), "unit", unit)
+    request = (p.get("request") or "").strip()
+    if request:
+        set_text(tid, "request", request)
+    return tid
+
+
+def plan(path: Path, *, slot_tag: str | None = None) -> dict:
+    p = read_json(path, "plan file", '"unit" and "tasks"')
+    items = p.get("tasks") or []
+    if not str(p.get("unit") or "").strip():
+        raise FlowError('the plan needs "unit": the unit of work derived and agreed with the user (plan-tasks skill)')
+    default = plan_priority(p, "plan")
+    chain_keys = plan_keys(p, "plan")
+    if chain_keys and os.environ.get(SCOPE_ENV):
+        raise FlowError("plan: a chain's exclusion keys are the user's call, not set from a task run; "
+                        "remove `exclusive` from the plan (a task's own is allowed)")
+    order = check_items(items, default)
+    if slot_tag is not None and not slots.TAG_RE.fullmatch(slot_tag):
+        raise FlowError(f"invalid slot tag {slot_tag!r}")
+    criticised = wants_critic(p)
+    by_key = {t["key"]: t for t in items}
     unit = str(p["unit"]).strip()
     name = slug(p.get("name") or p.get("title") or "")
     chain = f"chain/{name}"
     label = f"chain:{name}"
     made: dict[str, dict] = {}
-    bulk_tasks = API.of("tasks").unit.contract >= 3  # --body-file and --field-file keep bulk data off argv
-    token_args = ["--field", f"plan_token={json.dumps(p['token'])}"] if p.get("token") else []
-    for k in order:
-        t = next(x for x in items if x["key"] == k)
-        prio = plan_priority(t, f"task {k!r}", default)
-        extra = ["--field", f"priority={prio}"] if prio else []
-        task_keys = plan_keys(t, f"task {k!r}")
-        if task_keys:  # its work, owner check and tests hold them in a row: each hands them over to the next
-            extra += ["--field", "exclusive=" + json.dumps(task_keys)]
-        args = ["add", t["title"], "--type", "work", "--label", label, "--field", f"chain={chain}", *extra,
-                *token_args]
-        temp = []
-        try:
-            body = t.get("body") or t["title"]
-            if bulk_tasks:
-                temp.append(temp_text(body))
-                args += ["--body-file", str(temp[-1])]
-            else:
-                args += ["--body", body]
-            for d in t.get("after", []):
-                args += ["--dep", str(made[d]["tests"])]
-            for key, value in selection(t, required=False).items():
-                args += ["--field", f"{key}={json.dumps(value)}"]
-            if t.get("tests"):
-                if bulk_tasks:
-                    temp.append(temp_text(json.dumps(list(t["tests"]))))
-                    args += ["--field-file", f"repair_tests={temp[-1]}"]
-                else:
-                    args += ["--field", "repair_tests=" + json.dumps(list(t["tests"]))]
-            w = tasks(*args)["id"]
-        finally:
-            for path in temp:
-                path.unlink(missing_ok=True)
-        tasks("section", str(w), "unit", unit)
-        if t.get("test_wishes"):
-            tasks("section", str(w), "test wishes", t["test_wishes"], "--opens-at", "done")
-        h = tasks("add", f"Owner check: {t['title']}", "--type", "owner-check", "--label", label,
-                  "--field", f"chain={chain}", "--field", f"work={w}", "--field", f"ttl={SHORT_TTL}",
-                  *extra, *token_args, "--dep", str(w))["id"]
-        ts = tasks("add", f"Tests: {t['title']}", "--type", "tests", "--label", label, "--field", f"chain={chain}",
-                   "--field", f"work={w}", "--field", f"check={h}", *extra, *token_args, "--dep", str(h))["id"]
-        tasks("field", str(w), "check", str(h))
-        tasks("field", str(w), "tests", str(ts))
-        made[k] = {"work": w, "check": h, "tests": ts}
-    # the chain's end goes with the most urgent task of the chain, or the chain waits at the finish
+    token_args = plan_args({"plan_token": p.get("token"), "matt_flow_slot_tag": slot_tag})
+    # the chain's end goes with the most urgent task of the chain, or the chain waits at the finish; so does its critic
     last = max([plan_priority(t, "", default) for t in items] + ([default] if "priority" in p else []), default=default)
+    critic = make_critic(p, chain, unit, last, token_args) if criticised else None
+    first = [critic] if critic else []
+    for k in order:
+        t = by_key[k]
+        made[k] = make_item(t, chain, unit, plan_priority(t, f"task {k!r}", default),
+                            [*first, *(made[d]["tests"] for d in t.get("after", []))], token_args)
     extra = ["--field", f"priority={last}"] if last else []
     end_args = ["add", f"Finish: {p.get('title') or name}", "--type", "chain-end", "--label", label,
                 "--field", f"chain={chain}", *extra, *token_args, "--body", f"Bring {chain} to the dev branch."]
@@ -638,8 +748,11 @@ def plan(path: Path) -> dict:
     if chain_keys:  # the chain's root is the land task: its keys hold until it is done or dropped
         # -- before the keys: one may start with `-`; --json goes before it (tasks' helper would put it after `--`)
         echo("tasks", "chain", "--json", str(land), "exclusive", "--", *chain_keys)
-    return {"chain": chain, "end": end, "merge": merge, "post_merge": tested, "land": land, "tasks": made,
-            "release": f"{CLIENT} tasks release {land}"}
+    if critic:  # what it may change, written last: a critic without it has no plan to work on
+        tasks("field", str(critic), "chain_end", str(end))
+        set_field_file({"id": critic, "fields": {}}, "chain_tasks", made)
+    return {**({"critic": critic} if critic else {}), "chain": chain, "end": end, "merge": merge, "post_merge": tested,
+            "land": land, "tasks": made, "release": f"{CLIENT} tasks release {land}"}
 
 
 # --- git: the chain's branch and the slots ---
@@ -988,11 +1101,16 @@ def record_owners(task: dict, cwd: Path) -> None:
         settled(task, "owners")
 
 
+def is_work(task: dict) -> bool:
+    """A generator may wrap the work steps while retaining the work branch and test selection."""
+    return task["type"] == "work" or task.get("fields", {}).get("matt_flow_role") == "work"
+
+
 def work_of(task: dict) -> dict | None:
     """The work task a tests or owner-check task belongs to: its field `work` (older chains: its dependency)."""
     if task["fields"].get("work"):
         return tasks("show", str(task["fields"]["work"]))
-    return next((w for w in (tasks("show", str(d)) for d in task["deps"]) if w["type"] == "work"), None)
+    return next((w for w in (tasks("show", str(d)) for d in task["deps"]) if is_work(w)), None)
 
 
 # --- type: tests (the session, `matt-flow session`, runs them as the agent, no model) ---
@@ -1703,6 +1821,13 @@ def run_tests(tid: int) -> None:
         tasks("section", str(tid), "result", f"{work['fields']['chain']} moved during the tests: they run again on it")
         tasks("move", str(tid), "open")
         return
+    # A sync or an ARC comparison can commit after the work's finish.
+    if work["fields"].get("matt_flow_verify_head"):
+        verified = work["fields"].get("verified", {}).get("commit")
+        if verified != git("rev-parse", "HEAD", cwd=cwd):
+            back_to_work(task, work, check, "", "HEAD changed after validation. Run the validators again on "
+                         "the current commit and hand in the work again.")
+            return
     for old in ("tests", "other tests", "pick tests", "owner notes", "answer"):
         settled(work, old)
     why = open_pr(work, cwd, keep_slot=True, excused=excusal(task, work, cwd))
@@ -1748,6 +1873,8 @@ def to_arc(task: dict, work: dict, cwd: Path, arc: Arc) -> None:
     if bounds:
         data["bounds"] = bounds
     explicit = ["--field", "explicit=true"] if (arc_unit() or {}).get("explicit") else []
+    if task["fields"].get("matt_flow_arc_priority"):
+        explicit += ["--field", f"priority={priority_of(task['fields'])}"]
     made = tasks("spawn", str(task["id"]), f"ARC: other tests of #{work['id']}", "--type", arc_type(), *labels,
                  "--field", f"chain={work['fields']['chain']}", "--field", "tests=" + json.dumps(arc.ids),
                  "--field", f"commit={clean}", "--field", "callback=" + json.dumps(ARC_CALLBACK),
@@ -3975,7 +4102,7 @@ def in_progress(members: list[dict]) -> tuple[list[dict], list[dict]]:
     folder, merged by the sync; and those it skips with why (uncommitted changes, or no folder holds them)."""
     merge, skip = [], []
     for t in members:
-        if t["type"] != "work" or t["status"] == "dropped" or t["fields"].get("merged"):
+        if not is_work(t) or t["status"] == "dropped" or t["fields"].get("merged"):
             continue
         branch = f"task/{t['id']}"
         path = worktree_of(branch)
@@ -4267,7 +4394,7 @@ STEPS = {("work", "prepare"): prepare_work, ("work", "finish"): finish_work,
 def pick(tid: str, ids: list[str]) -> None:
     """The tests the work task's agent chose: checked against `tests list`, kept in its field tests_pick."""
     task = tasks("show", tid)
-    if task["type"] != "work":
+    if not is_work(task):
         raise FlowError(f"#{tid} is not a work task")
     r = tests_cli("list", *(a for i in ids for a in ("--id", i)), check=False)
     if r.returncode != 0:

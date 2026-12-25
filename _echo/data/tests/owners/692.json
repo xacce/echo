@@ -1,0 +1,23 @@
+{
+ "task": 692,
+ "chain": "chain/gates-upkeep",
+ "areas": [],
+ "tests": [
+  "echo:dotnet-limits/test_dotnet_limits_gate.DotnetLimitsGateTests.test_a_named_file_of_the_project_reports_it_at_the_manifest",
+  "echo:dotnet-limits/test_dotnet_limits_gate.DotnetLimitsGateTests.test_files_the_project_does_not_count_do_not_report_it",
+  "echo:file-limits/test_file_limits_gate.FileLimitsGateTests.test_a_long_file_is_one_violation_with_the_guidance",
+  "echo:file-limits/test_file_limits_gate.FileLimitsGateTests.test_a_new_file_git_does_not_ignore_is_judged",
+  "echo:file-limits/test_file_limits_gate.FileLimitsGateTests.test_extensions_and_the_limit_are_the_units_settings",
+  "echo:file-limits/test_file_limits_gate.FileLimitsGateTests.test_the_gate_is_turned_off_by_its_own_settings_and_leaves_the_checks",
+  "echo:file-limits/test_file_limits_gate.FileLimitsGateTests.test_the_whole_file_is_judged_whatever_lines_were_asked_and_only_named_files",
+  "echo:file-limits/test_limits_upgrade.LimitsUpgradeTest.test_the_limits_move_to_gates_with_no_edits",
+  "echo:rust-limits/test_rust_limits_gate.RustLimitsGateTests.test_a_named_file_of_the_crate_reports_it_at_the_manifest",
+  "echo:rust-limits/test_rust_limits_gate.RustLimitsGateTests.test_files_the_crate_does_not_count_do_not_report_it",
+  "echo:unity-limits/test_unity_limits_gate.UnityLimitsGateTests.test_a_named_file_reports_its_assembly_at_the_asmdef",
+  "echo:unity-limits/test_unity_limits_gate.UnityLimitsGateTests.test_all_reports_what_the_check_does",
+  "echo:unity-limits/test_unity_limits_gate.UnityLimitsGateTests.test_an_asmref_into_an_assembly_reports_it",
+  "echo:unity-limits/test_unity_limits_gate.UnityLimitsGateTests.test_an_assembly_with_no_asmdef_in_the_project_is_reported_at_a_file_of_its_own",
+  "echo:unity-limits/test_unity_limits_gate.UnityLimitsGateTests.test_many_entries_inside_an_assembly_report_it_once",
+  "echo:unity-limits/test_unity_limits_gate.UnityLimitsGateTests.test_the_reported_path_run_again_reports_the_same"
+ ]
+}

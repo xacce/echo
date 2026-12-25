@@ -1,0 +1,13 @@
+{
+ "kinds": [
+  "project-lines"
+ ],
+ "grades": [
+  "B"
+ ],
+ "description": "A .NET project has at most max_lines lines of C# (the unit's setting).",
+ "extensions": [
+  ".cs",
+  ".csproj"
+ ]
+}

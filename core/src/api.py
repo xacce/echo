@@ -100,6 +100,11 @@ class Point:
             if c.get("exec") != "process":
                 try:
                     fn = self.api._rt.handler(u, c["run"])
+                except SystemExit as e:
+                    code = 0 if e.code is None else e.code
+                    if not isinstance(code, int):
+                        code = 1  # as for a message passed to sys.exit
+                    fault = EchoError(f"{cid}: SystemExit while loading handler (exit code {code})")
                 except Exception as e:  # its own failure, raised by its run
                     fault = e
 

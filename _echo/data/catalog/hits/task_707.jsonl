@@ -1,0 +1,4 @@
+{"time": "2026-12-25T08:24:11.969380+00:00", "sha": "2a22c631573a335abac063a7a16570c17fcc54bd", "areas": ["bundles", "tasks", "install"], "tags": ["code", "tests", "feature"], "served": [["*", "code"], ["*", "tests"], ["bundles", null], ["bundles", "code"], ["tasks", null], ["install", null], ["install", "code"]], "missing": [["bundles", "feature"], ["tasks", "feature"], ["install", "feature"]]}
+{"time": "2026-12-25T12:25:00.703903+00:00", "sha": "63f0232cbb5556b7e17ec9726810bb9d4cbb0747", "query": ["chain", "build"], "found": [["tasks.plan", null]]}
+{"time": "2026-12-25T12:41:38.592831+00:00", "sha": "b76d8bb4c6210602b737318b5f76fd2cf776d99d", "areas": ["bundles"], "tags": ["tests"], "served": [["*", "tests"], ["bundles", null]], "missing": []}
+{"time": "2026-12-25T13:05:45.392737+00:00", "sha": "ecb7da9ebc027c502f5bc0fbe8df93c92c56e30e", "areas": ["triggers"], "tags": ["code"], "served": [["*", "code"], ["triggers", null], ["triggers", "code"]], "missing": []}

@@ -984,5 +984,31 @@ class StepTests(TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
 
 
+class RepairChainTests(TestCase):
+    """The repair's plan made by the real `flow.plan`."""
+    tags = ("cpu-low", "disk-low")
+
+    def test_no_critic_with_matt_flow_s_setting_on_and_the_tests_stay_bound(self):
+        p = self.project(units=["tests-repair"], local={"requires": {"tests-repair": ">=1", "matt-flow": ">=1"},
+                                                        "configure": {"matt-flow": {"critic": True}}})
+        repair = module("tests-repair.repair")
+        repair.bind(p.api("tests-repair"))
+        flow = repair.flow
+        self.assertTrue(flow.settings()["critic"])
+        tid = flow.tasks("add", "Repair red tests", "--type", "tests-repair", "--field", "slot=s")["id"]
+        plan = {"name": f"repair-{tid}", "title": f"Repair red tests (#{tid})", "unit": "u", "token": "abc",
+                "tasks": [{"key": f"f{n}", "title": f"Fix {n}", "model_tag": "medium", "body": "Fix them.",
+                           "tests": tests} for n, tests in enumerate((["py:a", "py:b"], ["py:c"]), 1)]}
+        state = {"kind": "planning", "planned": False, "published": False, "token": "abc", "name": plan["name"],
+                 "chain": f"chain/{plan['name']}", "label": f"chain:{plan['name']}", "plan": plan}
+        repair.plan_and_record(tid, state)
+        self.assertEqual((state["kind"], state["planned"]), ("chain", True))
+        chain = flow.tasks("list", "--label", f"chain:repair-{tid}")
+        works = sorted((t for t in chain if t["type"] == "work"), key=lambda t: t["id"])
+        self.assertNotIn("critic", {t["type"] for t in chain})
+        self.assertEqual([(t["fields"]["repair_tests"], t["deps"]) for t in works], [(["py:a", "py:b"], []), (["py:c"], [])])
+        self.assertEqual(repair.taken(), {"py:a", "py:b", "py:c"})
+
+
 if __name__ == "__main__":
     unittest.main()

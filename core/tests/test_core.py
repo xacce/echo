@@ -329,6 +329,25 @@ class ProjectTests(Tmp):
         with self.assertRaisesRegex(EchoError, "is a data point"):
             p.api("greeter").point("greeter:names").handlers()
 
+    def test_exit_during_import_fails_only_that_handler(self):
+        p = self.greeter(contrib={"greeter:greeted": [
+            {"id": "first", "run": "first:run"},
+            {"id": "middle", "run": "middle:run"},
+            {"id": "third", "run": "third:run"}]})
+        for name in ("first", "third"):
+            p.write(f"_echo/local/src/{name}.py", f"def run(api, payload):\n    return '{name}'\n")
+        p.write("_echo/local/src/middle.py", "import sys\nsys.exit(17)\n")
+        point = p.api("greeter").point("greeter:greeted")
+        handlers = point.handlers()
+        self.assertEqual(["local:first", "local:middle", "local:third"], [cid for cid, _ in handlers])
+        self.assertEqual("first", handlers[0][1]({}))
+        with self.assertRaisesRegex(EchoError, r"local:middle.*exit code 17"):
+            handlers[1][1]({})
+        self.assertEqual("third", handlers[2][1]({}))
+        p.write("_echo/local/src/middle.py", "raise KeyboardInterrupt\n")
+        with self.assertRaises(KeyboardInterrupt):
+            point.handlers()
+
     def test_a_child_runs_on_another_set_when_given_one(self):
         p = self.greeter()
         p.write("_echo/local/src/where.py", "import os\n\ndef where(api, argv):\n"

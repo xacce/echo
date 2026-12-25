@@ -25,6 +25,73 @@ A new machine: `python get-echo.py` (an asset of every release on this repo's Gi
 Run echo: `python _echo/client/echo.py <unit> <command> [args]`; `python _echo/client/echo.py context` says what is
 there.
 
+## Gates
+
+`gates run` gives files and lines to every installed gate and makes one report of their answers: exit code 0 clean,
+10 violations, 11 incomplete. `gates run Assets/Foo.cs:120-164` checks these lines, `--changed-from main` the changed
+files, `--all` everything. The project requires the kinds of gate it wants: `script-gates` (scripts, no agents and
+no login) and `llm-gates` (prompts, it brings `agents`); a bundle can bring validators too.
+
+A script validator is two files in `_echo/local/script-validators/`. `meta.json`:
+
+```json
+{"description": "Every asset has its .meta", "kinds": ["no-meta"], "grades": ["A"], "exclude": ["**/*.meta"]}
+```
+
+`meta.py`:
+
+```python
+import json
+import sys
+
+given = json.load(sys.stdin)
+for entry in given["entries"]:
+    path = entry["path"]
+    if path.startswith("Assets/") and path + ".meta" not in given["all_files"]:
+        print(json.dumps({"path": path, "kind": "no-meta", "grade": "A", "why": "its GUID differs on every machine"}))
+```
+
+A prompt validator is two files in `_echo/local/llm-gates/`. `lost-errors.md`:
+
+```markdown
+Find the errors that are caught and never reach the caller or the log.
+```
+
+`lost-errors.json`:
+
+```json
+{"kinds": ["LOST-ERROR"], "grades": ["A", "B"], "sources": ["external input"], "extensions": [".cs", ".rift"]}
+```
+
+What to check, and when, is the project's to say. Its own picker is a command in `_echo/local/src/picker.py`, here
+another seventh of the code every day (`python _echo/client/echo.py local today`):
+
+```python
+import datetime
+
+from echo_ext.gates import gates
+
+
+def today(api, argv):
+    files = [f for f in api.git("ls-files", "-z", "Assets").split("\0") if f.endswith((".cs", ".rift"))]
+    report = gates.run(api, files[datetime.date.today().weekday()::7])
+    for v in report["violations"]:
+        print(f"{v['path']}:{v['line'] or 1}: {v['grade']} {v['kind']}: {v['why']}")
+    return report["exit"]
+```
+
+with this in `_echo/local/unit.json`:
+
+```json
+{
+ "requires": {"gates": ">=3", "script-gates": ">=1", "llm-gates": ">=1"},
+ "commands": {"today": "picker:today"}
+}
+```
+
+None of this makes tasks. A project that wants what is found repaired by agents and landed in dev adds `upkeep-tasks`
+(the chains), `upkeep` (a ready picker) and `upkeep-auto` (the runner calls it).
+
 ## This repo
 
 `core/` and `bundles/<name>/` are units, one template each (`unit.json`, `src/`, `tests/`, `changes/`, ...). The

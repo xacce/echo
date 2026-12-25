@@ -112,6 +112,47 @@ class TasksTest(TestCase):
         self.assertEqual([e["event"] for e in t.js("log", "2")], ["created", "moved", "moved", "moved"])
         self.assertEqual(set(t.js("show", "2")["times"]), {"draft", "open", "work", "done"})
 
+    def test_a_reader_never_sees_a_database_half_made(self):
+        """A reader beside the first writer (a status, the runner's live picture) finds no store or a whole one."""
+        api, seen, busy = self.tasks().api, [], []
+        real = sqlite3.connect
+
+        def read(statement):
+            if busy:
+                return  # a statement of the reader's own
+            busy.append(statement)
+            try:
+                with store_.Store(api, readonly=True) as reader:
+                    seen.append((reader.exists, reader.find() if reader.exists else None))
+            except Exception as e:  # sqlite drops what a trace raises
+                seen.append((statement[:60], repr(e)))
+            finally:
+                busy.clear()
+
+        def connect(*args, **kwargs):
+            db = real(*args, **kwargs)
+            if not kwargs.get("uri"):
+                read("connected")  # the file may lie there, nothing in it
+                db.set_trace_callback(read)
+            return db
+        with mock.patch.object(store_.sqlite3, "connect", connect):
+            made = store_.Store(api)
+        self.addCleanup(made.close)
+        made.db.set_trace_callback(None)
+        read("made")
+        self.assertEqual([], [x for x in seen if x not in ((False, None), (True, []))])
+        self.assertEqual(((False, None), (True, [])), (seen[0], seen[-1]))
+
+        # A file with nothing in it, as a writer stopped at once leaves it, is no store; the next writer makes it.
+        made.close()
+        for f in made.path.parent.glob("tasks.db*"):
+            f.unlink()
+        made.path.touch()
+        with store_.Store(api, readonly=True) as reader:
+            self.assertFalse(reader.exists)
+        with store_.Store(api) as writer:
+            self.assertEqual(1, writer.add("First", "task"))
+
     def test_add_with_a_key_makes_one_task_however_often_and_however_close_it_is_asked(self):
         """A caller retrying after a stop (or whose first `tasks add` outlived it) gets the task made with its key."""
         t = self.tasks()

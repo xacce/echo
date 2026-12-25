@@ -265,16 +265,22 @@ class Store:
         self.path = path = api.store("tasks").path / "tasks.db"
         if readonly:
             self.db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2) if path.exists() else None
+            if self.db is not None and not self._made():
+                self.close()  # a writer is only making it: no store yet
         else:
             self.db = sqlite3.connect(path, timeout=30)
             self.db.execute("PRAGMA journal_mode=WAL")
-            self.db.executescript(SCHEMA)
+            # A new database's tables come in one transaction: a reader beside it sees none of them or all.
+            self.db.executescript(SCHEMA if self._made() else f"BEGIN IMMEDIATE;{SCHEMA}COMMIT;")
         if self.db is not None:
             self.db.row_factory = sqlite3.Row
         scope = os.environ.get(SCOPE_ENV) if scoped else None
         self.scope = int(scope) if scope else None
         run = os.environ.get(RUN_ENV)
         self.run = int(run) if run else None
+
+    def _made(self) -> bool:
+        return self.db.execute("SELECT 1 FROM sqlite_master WHERE name='tasks'").fetchone() is not None
 
     @property
     def exists(self) -> bool:

@@ -113,10 +113,14 @@ class StandingProject(Running):
         agent, reviewer = testkit.stand_in(p, "agent", AGENT), testkit.stand_in(p, "reviewer", REVIEWER)
         testkit.stand_registry(p, {**dict.fromkeys(["low", "medium", "high", "review", "text"], agent),
                                    "reviewer": reviewer}, ["matt-flow", "tests-repair"], in_process=True)
-        self.assertEqual(0, p.run("tests", "list").returncode)  # it writes echo's data the project has in git
         p.git("add", "-A")
         p.git("commit", "-qm", "stand")
         p.git("switch", "-qc", "develop")
+        r = p.run("tests", "owners", "base")  # a project of some chains has it: its first one made it
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        if p.git("status", "--porcelain"):
+            p.git("add", "-A")
+            p.git("commit", "-qm", "owners")
         self.origin("tests-repair")
 
     def upgrade(self):

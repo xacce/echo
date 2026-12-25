@@ -168,7 +168,7 @@ class WholePath(TestCase):
                                    "reviewer": reviewer}, ["upkeep-tasks", "matt-flow"], in_process=True)
         p.git("add", "-A")
         p.git("commit", "-qm", "stand")
-        p.git("branch", "develop")
+        p.git("switch", "-qc", "develop")
         self.api = p.api("upkeep-auto")
         self.env = {"PRS": str(p.tmp / "prs"), "ECHO_GH": str(p.tmp / "gh.py"), "CLONE": str(p.tmp / "clone")}
         (p.tmp / "gh.py").write_text(GH, encoding="utf-8")

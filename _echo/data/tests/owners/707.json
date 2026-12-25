@@ -3,9 +3,12 @@
  "chain": "chain/gates-upkeep",
  "areas": [],
  "tests": [
+  "echo:gates/test_readme.ReadmeTest.test_the_picker_names_what_was_not_checked",
   "echo:gates/test_readme.ReadmeTest.test_the_picker_works_as_printed",
   "echo:gates/test_readme.ReadmeTest.test_the_prompt_validator_works_as_printed",
   "echo:gates/test_readme.ReadmeTest.test_the_script_validator_works_as_printed",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_an_agent_is_told_of_returns_when_a_kind_needs_them",
+  "echo:llm-gates/test_llm_gates.PromptGates.test_an_agent_is_told_the_format_its_records_are_checked_by",
   "echo:llm-gates/test_llm_gates_alone.AloneTest.test_a_path_with_spaces_and_cyrillic_is_checked",
   "echo:llm-gates/test_llm_gates_alone.AloneTest.test_a_rift_file_is_checked",
   "echo:llm-gates/test_llm_gates_alone.AloneTest.test_a_tests_folder_is_checked",

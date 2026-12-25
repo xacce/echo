@@ -93,7 +93,8 @@ class Running(TestCase):
         """Read in this process: a client started every moment beside the runner would only load the machine."""
         with module("tasks.store").Store(self.api, readonly=True, scoped=False) as store:
             found = store.find() if store.exists else []
-        return sorted((t for t in found if type_ in (None, t["type"])), key=lambda t: t["id"])
+        return sorted(({k: v for k, v in t.items() if k != "times"}  # they go on while nothing happens
+                       for t in found if type_ in (None, t["type"])), key=lambda t: t["id"])
 
     def runner(self):
         """The project's runner, as a person starts it: it goes on until it is stopped."""

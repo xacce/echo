@@ -266,7 +266,7 @@ def plain(planned, name):
 
     def of(value):
         if isinstance(value, dict):
-            return {k: of(v) for k, v in value.items() if k not in ("created", "updated", "times")}
+            return {k: of(v) for k, v in value.items() if k not in ("created", "updated")}
         if isinstance(value, list):
             return [of(v) for v in value]
         if isinstance(value, int) and not isinstance(value, bool) and value >= first:

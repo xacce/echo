@@ -5,7 +5,7 @@ exclusion read them as its own; the runner writes them through `Runs`, any reade
 read-only store reads, never writes).
 
 A run: task, backend (the instance name), model (the registry key), session (the echo ID), chat, log, cwd, pid, build (the set it ran on), started, ended, code, state
-(running, ended, failed, stuck, limited_wait, no_candidate, interrupted, cancelled, unfinished), note, finish (running, ok, failed),
+(running, ended, failed, stuck, limited_wait, no_candidate, interrupted, cancelled, unfinished), note, finish (pending, running, ok, failed, cancelled),
 finish_started, spend (JSON, what its agent spent), request (JSON, client filters and retry data)."""
 import json
 import os
@@ -172,11 +172,17 @@ class Runs:
         return [dict(r) for r in self.db.execute("SELECT * FROM runs WHERE ended IS NULL ORDER BY id")]
 
     def finishing(self) -> list[dict]:
-        """Runs whose session ended and whose type's `finish` has not."""
+        """Runs whose finish process is going."""
         return [dict(r) for r in self.db.execute("SELECT * FROM runs WHERE finish='running' ORDER BY id")]
 
+    def pending_finishes(self) -> list[dict]:
+        """Runs whose finish waits to start (the chain's set is behind its branch, it is suspended, or no place is
+        free): not an active process, but its task's finish is not concluded."""
+        return [dict(r) for r in self.db.execute("SELECT * FROM runs WHERE finish='pending' ORDER BY id")]
+
     def in_flight(self, tasks: list[int] | None = None) -> list[dict]:
-        """Every session and every `finish` going (of `tasks`, all when None), oldest first."""
+        """Every session and every running `finish` (of `tasks`, all when None), oldest first. A pending finish has no
+        process: it is not here."""
         out = []
         for part in self._slices(tasks):
             q, args = "SELECT * FROM runs WHERE (ended IS NULL OR finish='running')", ()
@@ -199,12 +205,23 @@ class Runs:
         return self.db.execute("SELECT COUNT(*) FROM runs WHERE task=? AND state=?", (task, state)).fetchone()[0]
 
     def prune(self, days: float) -> list[str]:
-        """Deletes events, ended runs older than `days` and their client results; returns the log files of the deleted runs."""
+        """Deletes events, ended runs older than `days` and their client results; returns the log files of the
+        deleted runs. A pending or running finish stays (its current waiting event too), as does the current waiting
+        event of an active task, until it settles or is cancelled."""
         cut = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
         with self.db:
-            self.db.execute("DELETE FROM runner_events WHERE time < ?", (cut,))
-            old = ("ended IS NOT NULL AND ended < ? AND id NOT IN "
-                   "(SELECT MAX(r.id) FROM runs r JOIN tasks t ON t.id=r.task WHERE t.status='work' GROUP BY r.task)")
+            self.db.execute(
+                "DELETE FROM runner_events WHERE time < ? AND id NOT IN ("
+                "SELECT MAX(e.id) FROM runner_events e JOIN tasks t ON t.id=e.task "
+                "WHERE e.event='waiting' "
+                "AND e.id=(SELECT MAX(x.id) FROM runner_events x WHERE x.task=e.task) "
+                "AND (t.status IN ('open','repeat','work') "
+                "OR EXISTS (SELECT 1 FROM runs r WHERE r.task=e.task AND r.finish='pending')) "
+                "GROUP BY e.task)", (cut,))
+            old = ("ended IS NOT NULL AND ended < ? "
+                   "AND (finish IS NULL OR finish NOT IN ('pending','running')) "
+                   "AND id NOT IN (SELECT MAX(r.id) FROM runs r JOIN tasks t ON t.id=r.task "
+                   "WHERE t.status='work' GROUP BY r.task)")
             logs = [r[0] for r in self.db.execute(f"SELECT log FROM runs WHERE {old}", (cut,)) if r[0]]
             self.db.execute(f"DELETE FROM runs WHERE {old}", (cut,))
         return logs

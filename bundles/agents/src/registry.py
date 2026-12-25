@@ -16,6 +16,15 @@ def tags(values, at):
     return values
 
 
+RANK = 100  # the priority of a tag a model lists without one: every such tag ranks the same
+
+
+def model_tags(model) -> dict:
+    """A model's tags as {tag: priority}: a list gives every tag RANK."""
+    found = model.get("tags", [])
+    return dict.fromkeys(found, RANK) if isinstance(found, list) else dict(found)
+
+
 def machine_settings(api):
     path = api.machine / "settings.json"
     try:
@@ -80,7 +89,8 @@ class Registry:
         kinds = set(adapters.BUILTINS)
         for name, entry in config["instances"].items():
             at = f"agents.instances.{name}"
-            inst = {"priority": 100, "host": "local", "handoff_at": 0.1, "max_parallel": 1,
+            parallel = None if entry.get("type") == "script" else 1
+            inst = {"priority": 100, "host": "local", "handoff_at": 0.1, "max_parallel": parallel,
                     "tags": [], **entry, "name": name}
             home = Path(inst["home"]).expanduser()
             if not home.is_absolute():
@@ -97,9 +107,15 @@ class Registry:
                              f"or supply a registry, for example {json.dumps(adapters.EXAMPLE)}")
         for name, model in self.models.items():
             at = f"agents.models.{name}"
+            if len(model_tags(model)) > 32:
+                raise ValueError(f"{at}.tags: expected up to 32 tags")
             for kind in model["runs_on"]:
                 if kind not in kinds:
                     raise ValueError(f"{at}.runs_on.{kind}: unknown agent type")
+
+    def priority(self, key, tag):
+        """The rank of a model for a call's model_tag: the smaller is taken first."""
+        return model_tags(self.models[key]).get(tag, RANK)
 
     def quota_models(self, name):
         kind = self.instances[name]["type"]
@@ -109,6 +125,14 @@ class Registry:
         if hasattr(self.adapters[name], "model_account") and not self.quota_models(name):
             return "provider quota unavailable without a compatible model"
         return None
+
+    def model_keys(self, name, tag):
+        """Models a non-modelless instance `name` can actually run for `tag`."""
+        if getattr(self.adapters[name], "modelless", False):
+            return []
+        inst = self.instances[name]
+        return [key for key, model in self.models.items()
+                if tag in model_tags(model) and inst["type"] in model["runs_on"]]
 
     def candidates(self, config, session=None):
         required = set(config.get("agent_tags", []))
@@ -122,6 +146,40 @@ class Registry:
                 if tag is None:
                     yield name, None
             elif tag is not None:
-                for key, model in self.models.items():
-                    if tag in model.get("tags", []) and inst["type"] in model["runs_on"]:
-                        yield name, key
+                for key in self.model_keys(name, tag):
+                    yield name, key
+
+    def unmatched(self, config, only=None):
+        """Why the hard filters leave no candidate pair, when they do. `only`: explain that pinned session instance."""
+        required = set(config.get("agent_tags", []))
+        tag = config.get("model_tag")
+        if only is not None:
+            inst = self.instances.get(only)
+            if inst is None:
+                return f"session instance {only} is no longer configured"
+            if not required.issubset(inst["tags"]):
+                if required:
+                    return f"session instance {only} does not match tags " + ", ".join(sorted(required))
+                return f"session instance {only} does not match the call"
+            if tag is not None:
+                if not self.model_keys(only, tag):
+                    if not any(tag in model_tags(model) for model in self.models.values()):
+                        return f"no model has tag {tag}"
+                    return f"session instance {only} has no model with tag {tag}"
+            elif not getattr(self.adapters[only], "modelless", False):
+                return f"session instance {only} cannot run without a model tag"
+            return None
+        names = [name for name, inst in self.instances.items() if required.issubset(inst["tags"])]
+        if not names:
+            if required:
+                return "no instance has tags " + ", ".join(sorted(required))
+            return "no instance is configured"
+        if tag is not None:
+            if not any(tag in model_tags(model) for model in self.models.values()):
+                return f"no model has tag {tag}"
+            if not any(self.model_keys(name, tag) for name in names):
+                return f"no instance runs model tag {tag}"
+        elif not any(getattr(self.adapters[name], "modelless", False) for name in names):
+            return ("no instance has tags " + ", ".join(sorted(required)) + " without a model tag"
+                    if required else "no instance can run without a model tag")
+        return None

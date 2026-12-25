@@ -17,9 +17,13 @@ over to a task depending on it with the same key.
 Runs (runs.py): the runner's ledger (the one runner, its runs, events and retry deadlines) is in this database too: one
 owner, so the hand-in, the guard against an ended run and the exclusion read it as tasks' own.
 """
+import hashlib
 import json
 import os
+import re
 import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass, field as _field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -45,6 +49,7 @@ CREATE TABLE IF NOT EXISTS joined (task INTEGER NOT NULL, root INTEGER NOT NULL,
 CREATE TABLE IF NOT EXISTS syncs (root INTEGER PRIMARY KEY, task INTEGER NOT NULL, held INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS handins (task INTEGER PRIMARY KEY, run INTEGER NOT NULL, time TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chain_keys (root INTEGER NOT NULL, key TEXT NOT NULL, PRIMARY KEY (root, key));
+CREATE TABLE IF NOT EXISTS task_keys (key TEXT PRIMARY KEY, task INTEGER NOT NULL, digest TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runner (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER, host TEXT, started TEXT,
     heartbeat TEXT, threads INTEGER, stop INTEGER NOT NULL DEFAULT 0, events INTEGER);
 CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, task INTEGER NOT NULL, backend TEXT, model TEXT,
@@ -124,6 +129,43 @@ def check_field(key: str, value) -> None:
 
 class TaskError(Exception):
     pass
+
+
+class KeyTaken(TaskError):
+    """`add` with a key a task was made with already, asking for the same task: that task."""
+
+    def __init__(self, tid: int):
+        super().__init__(f"task {tid} was made with this key")
+        self.tid = tid
+
+
+@dataclass
+class NewTask:
+    """A task as `add` makes it (labels, areas and fields normalized, the origin its maker's scope): its rows, and
+    what an add key's digest is taken of."""
+    title: str
+    type: str = "task"
+    origin: int | None = None
+    labels: list = _field(default_factory=list)
+    areas: list = _field(default_factory=list)
+    deps: list = _field(default_factory=list)
+    fields: dict = _field(default_factory=dict)
+    description: str | None = None
+
+    def digest(self) -> str:
+        doc = {"title": self.title, "type": self.type, "origin": self.origin, "labels": sorted(set(self.labels)),
+               "areas": sorted(set(self.areas)), "deps": sorted(set(self.deps)), "fields": self.fields,
+               "description": self.description}
+        return hashlib.sha256(json.dumps(doc, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+ADD_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+
+
+def check_add_key(key) -> None:
+    if not (isinstance(key, str) and ADD_KEY_RE.match(key)):
+        raise TaskError(f"an add key is letters, digits, . _ : - (at most 200, starting with a letter or digit), "
+                        f"not {key!r}")
 
 
 def now() -> str:
@@ -224,16 +266,22 @@ class Store:
         self.path = path = api.store("tasks").path / "tasks.db"
         if readonly:
             self.db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2) if path.exists() else None
+            if self.db is not None and not self._made():
+                self.close()  # a writer is only making it: no store yet
         else:
             self.db = sqlite3.connect(path, timeout=30)
             self.db.execute("PRAGMA journal_mode=WAL")
-            self.db.executescript(SCHEMA)
+            # A new database's tables come in one transaction: a reader beside it sees none of them or all.
+            self.db.executescript(SCHEMA if self._made() else f"BEGIN IMMEDIATE;{SCHEMA}COMMIT;")
         if self.db is not None:
             self.db.row_factory = sqlite3.Row
         scope = os.environ.get(SCOPE_ENV) if scoped else None
         self.scope = int(scope) if scope else None
         run = os.environ.get(RUN_ENV)
         self.run = int(run) if run else None
+
+    def _made(self) -> bool:
+        return self.db.execute("SELECT 1 FROM sqlite_master WHERE name='tasks'").fetchone() is not None
 
     @property
     def exists(self) -> bool:
@@ -249,6 +297,14 @@ class Store:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+    @contextmanager
+    def _writing(self):
+        """One write transaction taken at its start (BEGIN IMMEDIATE): what it reads stays as read until it commits,
+        so its checks hold for its writes; any failure inside writes nothing."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield
 
     # --- scope: an agent run on one task changes only that task and the tasks it made; it reads those, what they
     # depend on, what those made in turn, and any backlog item by id or through `list --backlog` ---
@@ -504,24 +560,31 @@ class Store:
         the keys go (all when none named). `root`: the chain's root, given (`release ID --exclusive`). Returns what
         the chain declares then. Tasks in a row holding a key together need no chain: each task's own keys are handed
         over to the next one with the same key."""
+        self._check_chain_keys(keys)
+        root = self.exclusive_root(tid) if root is None else root
+        self._get(root)
+        if not remove and not keys:
+            raise TaskError("name the keys: `chain ID exclusive KEY...`")
+        with self.db:
+            self._chain_keys(root, keys, remove)
+        return self.exclusive_of(root)
+
+    def _check_chain_keys(self, keys) -> None:
         if self.scope is not None:
             raise TaskError("a chain's exclusion keys are the user's call, not set from a task run")
         for k in keys:
             if excl.key_problem(k):
                 raise TaskError(excl.key_problem(k))
-        root = self.exclusive_root(tid) if root is None else root
-        self._get(root)
-        with self.db:
-            if not remove:
-                if not keys:
-                    raise TaskError("name the keys: `chain ID exclusive KEY...`")
-                self.db.executemany("INSERT OR IGNORE INTO chain_keys VALUES (?,?)", [(root, k) for k in keys])
-            else:
-                self.db.executemany("DELETE FROM chain_keys WHERE root=? AND key=?", [(root, k) for k in keys])
-                if not keys:
-                    self.db.execute("DELETE FROM chain_keys WHERE root=?", (root,))
-            self._log(root, "chain_exclusive", keys=keys, remove=remove)
-        return self.exclusive_of(root)
+
+    def _chain_keys(self, root: int, keys, remove: bool = False) -> None:
+        """exclusive's rows, inside the caller's transaction."""
+        if not remove:
+            self.db.executemany("INSERT OR IGNORE INTO chain_keys VALUES (?,?)", [(root, k) for k in keys])
+        else:
+            self.db.executemany("DELETE FROM chain_keys WHERE root=? AND key=?", [(root, k) for k in keys])
+            if not keys:
+                self.db.execute("DELETE FROM chain_keys WHERE root=?", (root,))
+        self._log(root, "chain_exclusive", keys=list(keys), remove=remove)
 
     def exclusive_root(self, tid: int) -> int:
         """The root of the chain whose keys `chain ID exclusive` reads or sets for `tid`: the chain going it heads or
@@ -638,9 +701,13 @@ class Store:
         `suspended`: it starts out suspended, in the same transaction. The chain's build is the set it was released
         on (`api.set.path`): its steps keep it (`ECHO_BUILD`) until the chain is over, whatever the pin becomes."""
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO chains VALUES (?,?,?,?)", (root, mode, now(), str(self.api.set.path)))
-            if suspended:
-                self._set_suspended(root, True)
+            self._register(root, mode, suspended)
+
+    def _register(self, root: int, mode: str, suspended: bool = False) -> None:
+        """released's rows, inside the caller's transaction."""
+        self.db.execute("INSERT OR IGNORE INTO chains VALUES (?,?,?,?)", (root, mode, now(), str(self.api.set.path)))
+        if suspended:
+            self._set_suspended(root, True)
 
     def joins(self, linked) -> int | None:
         """A new task or link touching `linked`: refused when one of them is in a static chain still going; else
@@ -678,14 +745,65 @@ class Store:
 
     # --- changes ---
 
+    def key_record(self, key: str) -> tuple[int, str] | None:
+        """(the task `add` made with the idempotency key KEY, the digest of what it was made as); None when there
+        is none."""
+        row = self.db.execute("SELECT k.task, k.digest FROM task_keys k JOIN tasks t ON t.id = k.task WHERE k.key=?",
+                              (key,)).fetchone()
+        return (int(row[0]), row[1]) if row else None
+
+    def as_made(self, tid: int) -> NewTask:
+        """Task TID as `add` would make it now (its title, type, origin, labels, areas, dependencies, fields and
+        description): its digest is its add key's while nothing of it changed."""
+        row = self._get(tid)
+        col = lambda sql: [r[0] for r in self.db.execute(sql, (tid,))]  # noqa: E731
+        desc = self.db.execute("SELECT text FROM sections WHERE task=? AND name='description'", (tid,)).fetchone()
+        return NewTask(row["title"], row["type"], row["origin"], col("SELECT label FROM labels WHERE task=?"),
+                       col("SELECT area FROM areas WHERE task=?"), col("SELECT on_task FROM deps WHERE task=?"),
+                       {r[0]: json.loads(r[1]) for r in self.db.execute("SELECT key, value FROM fields WHERE task=?",
+                                                                       (tid,))},
+                       desc[0] if desc else None)
+
+    def retried(self, key: str, new: NewTask) -> int | None:
+        """The task made with KEY as NEW: its id (KeyTaken's answer); None when the key made none. A task made with
+        it as anything else (another maker, payload or description), or one the caller cannot see, is a conflict:
+        a key is never an answer for another task."""
+        had = self.key_record(key)
+        if had is None:
+            return None
+        tid, digest = had
+        try:
+            self._get(tid)
+        except TaskError:
+            raise TaskError(f"the add key {key} is a task you cannot see") from None
+        if digest != new.digest():
+            raise TaskError(f"the add key {key} is task {tid}, made as another task (maker, title, type, labels, "
+                            "areas, dependencies, fields or description)")
+        return tid
+
+    def check_key(self, tid: int, key: str) -> None:
+        """Refuses unless task TID is the one made with KEY and is still what it was made as."""
+        check_add_key(key)
+        had = self.key_record(key)
+        if had is None or had[0] != tid:
+            raise TaskError(f"task {tid} is not the one made with the add key {key}")
+        if self.as_made(tid).digest() != had[1]:
+            raise TaskError(f"task {tid} changed since it was made with the add key {key}")
+
     def add(self, title: str, type_: str = "task", labels=(), areas=(), deps=(), fields=None,
-            backlog: bool = False) -> int:
-        labels = list(labels)
+            backlog: bool = False, key: str | None = None, description: str | None = None) -> int:
+        """A new draft; its id. DESCRIPTION: its description section, written with it. KEY: an idempotency key,
+        recorded in the same transaction: a key `add` made the same task with already raises KeyTaken with that task
+        (whoever made it first, however close in time); made as another task, or invisible to the caller, it is a
+        TaskError."""
+        self._live()
+        if key is not None:
+            check_add_key(key)
+        labels = list(dict.fromkeys(labels))
         if not backlog and BACKLOG not in labels:
             fields = {**self.workflow.defaults.get(type_, {}), **(fields or {})}
         for k, v in (fields or {}).items():
             check_field(k, v)
-        self._live()
         roots = []
         if backlog or BACKLOG in labels:  # a backlog item however it was asked for: no links, no chain is touched
             if deps:
@@ -695,18 +813,38 @@ class Store:
             for d in deps:
                 self._get(d)
             roots = self._joining({*deps, *([self.scope] if self.scope is not None else [])})
+        new = NewTask(title, type_, self.scope, labels, list(dict.fromkeys(areas)), list(dict.fromkeys(deps)),
+                      json.loads(json.dumps(fields or {}, ensure_ascii=False)), description)
+        if key is not None and (had := self.retried(key, new)) is not None:
+            raise KeyTaken(had)
+        try:
+            with self.db:
+                tid = self._insert(new, roots, key)
+        except sqlite3.IntegrityError:
+            if key is None or self.key_record(key) is None:
+                raise
+            had = self.retried(key, new)  # another process made it between the check and this transaction
+            raise KeyTaken(had) from None
+        return tid
+
+    def _insert(self, new: NewTask, roots, key: str | None) -> int:
+        """add's rows, inside its transaction; the key's row first among them, so a taken key writes nothing."""
         t = now()
-        with self.db:
-            tid = self.db.execute("INSERT INTO tasks (type, title, status, created, updated, origin) "
-                                  "VALUES (?,?,?,?,?,?)", (type_, title, START, t, t, self.scope)).lastrowid
-            self.db.executemany("INSERT OR IGNORE INTO labels VALUES (?,?)", [(tid, x) for x in labels])
-            self.db.executemany("INSERT OR IGNORE INTO areas VALUES (?,?)", [(tid, x) for x in areas])
-            self.db.executemany("INSERT OR IGNORE INTO deps VALUES (?,?)", [(tid, d) for d in deps])
-            self.db.executemany("INSERT OR IGNORE INTO joined VALUES (?,?)", [(tid, r) for r in roots])
-            self.db.executemany("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
-                                [(tid, k, json.dumps(v, ensure_ascii=False)) for k, v in (fields or {}).items()])
-            self._log(tid, "created", type=type_, title=title, labels=list(labels), areas=list(areas),
-                      deps=list(deps), fields=fields or {})
+        tid = self.db.execute("INSERT INTO tasks (type, title, status, created, updated, origin) "
+                              "VALUES (?,?,?,?,?,?)", (new.type, new.title, START, t, t, new.origin)).lastrowid
+        if key is not None:
+            self.db.execute("INSERT INTO task_keys VALUES (?,?,?)", (key, tid, new.digest()))
+        self.db.executemany("INSERT OR IGNORE INTO labels VALUES (?,?)", [(tid, x) for x in new.labels])
+        self.db.executemany("INSERT OR IGNORE INTO areas VALUES (?,?)", [(tid, x) for x in new.areas])
+        self.db.executemany("INSERT OR IGNORE INTO deps VALUES (?,?)", [(tid, d) for d in new.deps])
+        self.db.executemany("INSERT OR IGNORE INTO joined VALUES (?,?)", [(tid, r) for r in roots])
+        self.db.executemany("INSERT OR REPLACE INTO fields VALUES (?,?,?)",
+                            [(tid, k, json.dumps(v, ensure_ascii=False)) for k, v in new.fields.items()])
+        self._log(tid, "created", type=new.type, title=new.title, labels=list(new.labels), areas=list(new.areas),
+                  deps=list(new.deps), fields=new.fields)
+        if new.description is not None:
+            self.db.execute("INSERT INTO sections VALUES (?,?,?,?,?)", (tid, "description", new.description, None, 1))
+            self._log(tid, "section_set", name="description", opens_at=None, append=False)
         return tid
 
     def spawn(self, tid: int, title: str, type_: str = "task", labels=(), areas=(), fields=None) -> tuple[int, bool]:
@@ -781,20 +919,34 @@ class Store:
     def move(self, tid: int, status: str, reason: str = "") -> str:
         old = self.check_move(tid, status)
         with self.db:
-            self.db.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
-            if old == CLOSED and status != CLOSED:  # reopened: the link to the chain goes
-                self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, CLOSED_BY))
-            self._log(tid, "moved", old=old, new=status, reason=reason)
-            if status != old:  # a hand-in waits in work only: any move settles it
-                self.db.execute("DELETE FROM handins WHERE task=?", (tid,))
-            if status in FINISHED:  # a chain that is over is not suspended; a reopened root does not come back so
-                self.db.execute("DELETE FROM suspended WHERE root=?", (tid,))
-                self.db.execute("DELETE FROM syncs WHERE root=?", (tid,))
-            if status == "dropped":  # a sync given up: its chain stays suspended, by hand from now on
-                for (root,) in self.db.execute("SELECT root FROM syncs WHERE task=?", (tid,)).fetchall():
-                    self.db.execute("DELETE FROM syncs WHERE root=?", (root,))
-                    self._log(root, "chain_sync_dropped", task=tid)
+            self._moved(tid, old, status, reason)
         return old
+
+    def move_from(self, tid: int, old: str, status: str, reason: str = "") -> bool:
+        """Moves TID from OLD to STATUS in one write transaction, only while it is still OLD; whether it moved (a
+        caller that lost a race to another mover changes nothing)."""
+        with self._writing():
+            if self._writable(tid)["status"] != old:
+                return False
+            self.check_move(tid, status)
+            self._moved(tid, old, status, reason)
+        return True
+
+    def _moved(self, tid: int, old: str, status: str, reason: str) -> None:
+        """move's rows, inside the caller's transaction."""
+        self.db.execute("UPDATE tasks SET status=? WHERE id=?", (status, tid))
+        if old == CLOSED and status != CLOSED:  # reopened: the link to the chain goes
+            self.db.execute("DELETE FROM fields WHERE task=? AND key=?", (tid, CLOSED_BY))
+        self._log(tid, "moved", old=old, new=status, reason=reason)
+        if status != old:  # a hand-in waits in work only: any move settles it
+            self.db.execute("DELETE FROM handins WHERE task=?", (tid,))
+        if status in FINISHED:  # a chain that is over is not suspended; a reopened root does not come back so
+            self.db.execute("DELETE FROM suspended WHERE root=?", (tid,))
+            self.db.execute("DELETE FROM syncs WHERE root=?", (tid,))
+        if status == "dropped":  # a sync given up: its chain stays suspended, by hand from now on
+            for (root,) in self.db.execute("SELECT root FROM syncs WHERE task=?", (tid,)).fetchall():
+                self.db.execute("DELETE FROM syncs WHERE root=?", (root,))
+                self._log(root, "chain_sync_dropped", task=tid)
 
     def claim(self, tid: int) -> bool:
         """Moves an open task to work unless someone else did first; True when this caller got it."""
@@ -823,6 +975,56 @@ class Store:
                 raise TaskError(f"task {t} is a backlog item: it is not runnable as it is. Plan it into a chain "
                                 "(plan-tasks), then release the chain")
         return [t for t in order if self._get(t)["status"] == START]
+
+    def release_plan(self, root: int, key: str | None = None, suspended: bool = False, priority: int | None = None,
+                     keys=()) -> list[int]:
+        """The drafts `release ROOT` moves to open (ROOT and the drafts it depends on, dependencies first), after
+        every check of the release: KEY (ROOT is the task made with it, unchanged), each draft's selection and move,
+        a suspended release of a finished chain, the priority, the chain's keys. `release` checks it all again in its
+        transaction; this is what the caller asks the before-move vetoes about."""
+        if key is not None:
+            self.check_key(root, key)
+        ids = self.release_order(root)
+        for tid in ids:
+            try:
+                selection(self.as_made(tid).fields)
+            except TaskError as e:
+                raise TaskError(f"task #{tid} cannot be released: {e}") from None
+            self.check_move(tid, POOL)
+        status = self._get(root)["status"]
+        if suspended and status in FINISHED:
+            raise TaskError(f"#{root} is {status}: its chain is finished, nothing to release or suspend")
+        if priority is not None:
+            check_field("priority", priority)
+        if keys:
+            self._check_chain_keys(keys)
+        return ids
+
+    def release(self, root: int, mode: str, ids: list[int], key: str | None = None, suspended: bool = False,
+                priority: int | None = None, keys=()) -> list[int]:
+        """Releases ROOT in one write transaction: the checks of `release_plan`, the priority of the chain's
+        unfinished tasks, its keys, its chain (MODE, this set's build; SUSPENDED: held from the start) and the moves
+        of IDS to open, all or none: a stop in between leaves the drafts as they were, never open without their
+        chain. IDS are the drafts the before-move vetoes passed (`release_plan` before): drafts that are no longer
+        those (another writer added a dependency, released or changed one since) release nothing. Notifying is the
+        caller's, after this returns."""
+        with self._writing():
+            now_ids = self.release_plan(root, key, suspended, priority, keys)
+            if now_ids != list(ids):
+                raise TaskError(f"#{root}: its drafts changed while it was released (checked: "
+                                f"{' '.join('#' + str(t) for t in ids) or 'none'}; now: "
+                                f"{' '.join('#' + str(t) for t in now_ids) or 'none'}): release it again")
+            if priority is not None:
+                for tid in sorted(self.members(root) | set(ids)):
+                    if self._get(tid)["status"] not in FINISHED:
+                        self._writable(tid)
+                        self._set_field(tid, "priority", priority, remove=priority == 0)
+            if keys:
+                self._chain_keys(root, keys)
+            self._register(root, mode, suspended)
+            for tid in ids:
+                self._moved(tid, START, POOL, f"released with #{root}")
+        return list(ids)
 
     def _set_member(self, table: str, col: str, event: str, tid: int, value, on: bool) -> None:
         self._writable(tid)
@@ -1108,7 +1310,25 @@ class Store:
         work with (`list --backlog`)."""
         out = []
         suspended, exclusion = self.suspended(), self.exclusion() if exclusion else False
-        for tid in self.ids(backlog):
+        where, args = [], []
+        if statuses:
+            statuses = list(statuses)
+            where.append(f"status IN ({','.join('?' * len(statuses))})")
+            args += statuses
+        if types:
+            types = list(types)
+            where.append(f"type IN ({','.join('?' * len(types))})")
+            args += types
+        if ready:  # the cheap checks before get(): open, not backlog, every dependency done
+            where += ["status = ?", "id NOT IN (SELECT task FROM labels WHERE label = ?)",
+                      "NOT EXISTS (SELECT 1 FROM deps d JOIN tasks dt ON dt.id = d.on_task "
+                      "WHERE d.task = tasks.id AND dt.status != 'done')"]
+            args += [POOL, BACKLOG]
+        query = "SELECT id FROM tasks" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id"
+        vis = self.readable() if backlog else self.listed()
+        for (tid,) in self.db.execute(query, args):
+            if vis is not None and tid not in vis:
+                continue
             t = self.get(tid, all_sections=True, suspended=suspended, exclusion=exclusion)
             if statuses and t["status"] not in statuses or types and t["type"] not in types:
                 continue

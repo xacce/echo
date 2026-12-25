@@ -1,0 +1,10 @@
+{
+ "task": 621,
+ "chain": "chain/agent-availability",
+ "areas": [],
+ "tests": [
+  "echo:core/test_core.BuildTests.test_a_build_waits_out_a_short_hold_on_its_temp_dir",
+  "echo:core/test_core.BuildTests.test_a_lasting_refusal_is_raised_after_about_a_second_and_leaves_nothing",
+  "echo:core/test_core.BuildTests.test_an_artifact_another_builder_put_in_place_is_taken_at_once"
+ ]
+}

@@ -1,6 +1,7 @@
 """The project's versions: a version is the tag `v<version>` of the scheme (setting `scheme`); the last one is the
-highest such tag reachable from the ref. Schemes: `semver` (X.Y.Z; the bump is the caller's, else the biggest of
-what `versions:notes` says waits for the next version), `calver` (YYYY.MM.DD.N, N counts the versions of the day
+highest such tag reachable from the ref. Schemes: `semver` (X.Y.Z; the bump is the caller's, else a patch
+when `versions:notes` says something waits for the next version: a minor or a major is only ever the caller's
+`--bump`), `calver` (YYYY.MM.DD.N, N counts the versions of the day
 from 1), `counter` (1, 2, 3 ...).
 
 `make` (on the staging branch, a pr setting, current with origin) asks `versions:new-version` {version, base} (its
@@ -68,19 +69,23 @@ def notes(api, ref: str) -> list[dict]:
     return [n for _, found in api.point(NOTES).call({"ref": ref}) for n in found]
 
 
-def biggest(found: list[dict]) -> str | None:
-    return max((n["bump"] for n in found), key=BUMPS.index, default=None)
+AUTO_BUMP = "patch"  # what waits makes a patch; a minor or a major is the caller's decision, never automatic
+
+
+def auto_bump(found: list[dict]) -> str | None:
+    """The bump of a semver version nobody named one for: a patch when anything waits."""
+    return AUTO_BUMP if found else None
 
 
 def next_version(api, bump: str | None = None, ref: str = "HEAD", today: date | None = None) -> str:
-    """The project's next version after the versions reachable from `ref`. semver: the bump is the caller's, else the
-    biggest of `versions:notes` at `ref`."""
+    """The project's next version after the versions reachable from `ref`. semver: the bump is the caller's, else a
+    patch when `versions:notes` names anything at `ref`."""
     s = scheme(api)
     if s == "semver" and bump is None:
         if not api.point(NOTES).handlers():
             raise api.EchoError(f"semver needs a bump: pass --bump {'|'.join(BUMPS)}, or a unit contributes "
                                 f"{NOTES} (what waits for the next version)")
-        bump = biggest(notes(api, ref))
+        bump = auto_bump(notes(api, ref))
         if bump is None:
             raise NothingToRelease(f"nothing to release: {NOTES} names nothing at {ref}")
     return next_after(s, tagged(api, s, ref), bump, today)

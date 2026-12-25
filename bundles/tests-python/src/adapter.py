@@ -7,14 +7,23 @@ in such a file; a class also gets the test methods of its bases defined in the s
 arguments of a decorator named `tags` (`@tags("exclusive")`, `@helpers.tags("cpu-high", "exclusive")`) on the method and
 on its class. Id: the unittest name, module.Class.method; the group (tests sharing setUpClass): module.Class.
 
-run FOLDER IDS REPORT: each group in its own `python` process in FOLDER (several at once: setting `jobs`, default the
-CPU count up to 16), or each test (setting `isolate`: "test"); the groups start and their tests run in the order of the ids (the report says
+run FOLDER IDS REPORT: each group in its own `python` process in FOLDER (several at once: setting `jobs` when set;
+else the CPU count shared by this folder and the slots the run is split over — `ECHO_TEST_SLOTS`, at most 16, at
+least 1), or each test (setting `isolate`: "test"); the groups start and their tests run in the order of the ids (the report says
 "$ordered": true). Seconds per test: from setUp to tearDown; setUpClass is the group's. Load per test: the
 machine's CPU and disk load by others than the test over the same span (machine_load of unit tests),
 by which the runner scales the speed limit. The report's "$groups" gives each group's wall time (its process:
 interpreter start and imports included) and its setup (the time of its setUpClass and tearDownClass). With
 isolate "test" no test shares a process, so none has a group (list gives none, the report no "$groups"). The
 output of a group with failures is printed.
+
+Hang bound: ECHO_TEST_TIMEOUT (seconds, set by the tests unit from its setting test_timeout; 0 or unset: none). A test
+that runs longer is stopped: its group's process writes what it has, that test `timeout`, and exits; the group's
+tests after it run in a new process.
+
+Slots: ECHO_TEST_SLOTS (set by the tests unit from the split over borrowed slots; 0 or unset: this folder alone): the
+slots shared with this folder, so the automatic `jobs` are the CPU count over slots + 1; setting `jobs` stays the
+override.
 
 A group's process runs this file as a script: FOLDER is first on sys.path, never this file's folder, and only the
 standard library is imported before the project's tests.
@@ -26,13 +35,33 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path.cwd()  # the folder of the tests: FOLDER of list and run, the child's cwd
+TIMEOUT_ENV = "ECHO_TEST_TIMEOUT"  # one test's hard bound in seconds (0 or unset: none)
+SLOTS_ENV = "ECHO_TEST_SLOTS"  # borrowed slots the run is split over (0 or unset: solo)
+MAX_JOBS = 16
 machine_load = None  # the child's: machine_load of unit tests, loaded by its path
+
+
+def size_jobs(cfg: dict, cores: int | None = None, slots: int | None = None) -> int:
+    """Processes at once: setting `jobs` when set (0: automatic), else the CPU count shared by this folder and the
+    slots the run borrowed (ECHO_TEST_SLOTS), at least 1, at most 16."""
+    explicit = int(cfg.get("jobs") or 0)
+    if explicit > 0:
+        return explicit
+    if cores is None:
+        cores = os.cpu_count() or 4
+    if slots is None:
+        try:
+            slots = int(os.environ.get(SLOTS_ENV) or 0)
+        except ValueError:
+            slots = 0
+    return max(1, min(cores // (max(0, slots) + 1), MAX_JOBS))
 
 
 def load_machine_load(path: str):
@@ -48,7 +77,7 @@ def load_machine_load(path: str):
 
 def files(dirs: list[str]) -> list[str]:
     out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.py"], cwd=ROOT,
-                         capture_output=True, text=True, encoding="utf-8").stdout.splitlines()
+                         capture_output=True, text=True, encoding="utf-8", check=True).stdout.splitlines()
     keep = []
     for f in sorted(set(out)):
         name = f.rsplit("/", 1)[-1]
@@ -124,11 +153,17 @@ class Timed(unittest.TextTestResult):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.report, self.started, self.loads = {}, {}, {}
+        self.current = None  # (id, start) of the test running now, for the hang bound
 
     def startTest(self, test):
         self.loads[test.id()] = machine_load.snapshot() if machine_load else None  # before the clock: not its time
         self.started[test.id()] = time.perf_counter()
+        self.current = (test.id(), self.started[test.id()])
         super().startTest(test)
+
+    def stopTest(self, test):
+        self.current = None
+        super().stopTest(test)
 
     def done(self, test, result):
         start = self.started.get(test.id())
@@ -202,7 +237,15 @@ def cmd_child(load: str, report: str, ids: list[str]) -> int:
     sys.path[0] = str(ROOT)  # the project's modules, never this file's folder
     suite = unittest.TestLoader().loadTestsFromNames(ids)
     setup = time_fixtures(suite)
-    runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=1, resultclass=Timed)
+    results = []
+
+    def timed(*a, **k):
+        results.append(Timed(*a, **k))
+        return results[-1]
+    bound = float(os.environ.get(TIMEOUT_ENV) or 0)
+    if bound > 0:
+        threading.Thread(target=watch, args=(results, bound, report, setup), daemon=True).start()
+    runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=1, resultclass=timed)
     result = runner.run(suite)
     out = result.report
     if result.errors or result.failures:
@@ -212,22 +255,53 @@ def cmd_child(load: str, report: str, ids: list[str]) -> int:
     return 0
 
 
+def watch(results: list, bound: float, report: str, setup: list[float]) -> None:
+    """The hang bound in the group's process: a test running over `bound` seconds is reported `timeout` with what ran
+    before it, and the process ends at once (a hung test cannot be stopped otherwise)."""
+    while True:
+        time.sleep(min(1.0, bound / 4))
+        if not results or results[-1].current is None:
+            continue
+        test_id, start = results[-1].current
+        took = time.perf_counter() - start
+        if took > bound:
+            out = {**results[-1].report, test_id: {"result": "timeout", "seconds": round(took, 3)},
+                   "$setup": round(setup[0], 3)}
+            Path(report).write_text(json.dumps(out), encoding="utf-8")
+            print(f"timeout: {test_id} ran over {bound:g}s and was stopped", flush=True)
+            os._exit(3)
+
+
+def child(ids: list[str], load: str, report: Path) -> tuple[subprocess.CompletedProcess, dict]:
+    r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "child", load, str(report), *ids], cwd=ROOT,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
+    except ValueError:
+        got = {}
+    report.unlink(missing_ok=True)
+    return r, got
+
+
 def run_part(ids: list[str], load: str, whole_group: bool = True) -> tuple[dict, str, dict]:
-    """(the tests' results, the output when something failed, the group's times: {group: {"seconds", "setup"}})."""
+    """(the tests' results, the output when something failed, the group's times: {group: {"seconds", "setup"}}).
+    A test stopped by the hang bound: the tests after it run in a new process."""
+    got, outs, setup, left = {}, [], None, list(ids)
+    began = time.perf_counter()
     with tempfile.TemporaryDirectory() as d:
-        report = Path(d) / "part.json"
-        began = time.perf_counter()
-        r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "child", load, str(report), *ids], cwd=ROOT,
-                           capture_output=True, text=True, encoding="utf-8", errors="replace")
-        try:
-            got = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
-        except ValueError:
-            got = {}
-    setup = got.pop("$setup", None)
+        while left:
+            r, part = child(left, load, Path(d) / "part.json")
+            setup = part.pop("$setup", setup)
+            got.update(part)
+            outs.append(r.stdout + r.stderr)
+            if not any(v.get("result") == "timeout" for v in part.values()):
+                break
+            left = [i for i in left if i not in got]
     wall = round(time.perf_counter() - began, 3)
     groups = {ids[0].rsplit(".", 1)[0]: {"seconds": wall, "setup": setup}} if whole_group and ids else {}
-    bad = r.returncode != 0 or any(v.get("result") == "failed" for v in got.values()) or len(got) < len(ids)
-    return got, (r.stdout + r.stderr) if bad else "", groups
+    bad = r.returncode != 0 or any(v.get("result") in ("failed", "timeout") for v in got.values()) \
+        or len(got) < len(ids)
+    return got, "".join(outs) if bad else "", groups
 
 
 def cmd_run(cfg: dict, ids_file: str, report: str, load: str) -> int:
@@ -235,7 +309,7 @@ def cmd_run(cfg: dict, ids_file: str, report: str, load: str) -> int:
     parts: dict[str, list[str]] = {}
     for i in ids:
         parts.setdefault(i if cfg["isolate"] == "test" else i.rsplit(".", 1)[0], []).append(i)
-    jobs = int(cfg["jobs"] or min(os.cpu_count() or 4, 16))
+    jobs = size_jobs(cfg)
     results, groups = {}, {}
     with ThreadPoolExecutor(max(1, jobs)) as pool:
         for got, out, times in pool.map(lambda p: run_part(p, load, cfg["isolate"] != "test"), parts.values()):

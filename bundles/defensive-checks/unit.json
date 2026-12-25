@@ -1,0 +1,6 @@
+{
+ "name": "defensive-checks",
+ "description": "A prompt validator for gates run: checks that hide failures, duplicate guarantees or merge distinct failures.",
+ "api": 1,
+ "requires": {"llm-gates": ">=1"}
+}

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import schema
 from .errors import Busy, EchoError, Refuse, Refused
-from .host import gh_command, owner_confirm, python_m
+from .host import gh_command, owner_confirm, python_launcher, python_m
 
 __all__ = ["Api", "Busy", "EchoError", "Refuse", "Refused"]
 
@@ -65,7 +65,7 @@ class Point:
             if errs:
                 raise EchoError(f"{self.qname}: payload:\n  " + "\n  ".join(errs))
 
-    def _run(self, cid: str, unit, c: dict, payload):
+    def _run(self, cid: str, unit, c: dict, payload, fn=None):
         rt = self.api._rt
         if c.get("exec") == "process":
             r = subprocess.run([*python_m("echo.run"), str(rt.root), cid, self.qname],
@@ -76,7 +76,7 @@ class Point:
             if r.returncode != 0:
                 raise EchoError(f"{cid}: failed (exit code {r.returncode}):\n{r.stderr.strip()}")
             return json.loads(r.stdout) if r.stdout.strip() else None
-        result = rt.handler(unit, c["run"])(Api(rt, unit.name), payload)
+        result = (fn or rt.handler(unit, c["run"]))(Api(rt, unit.name), payload)
         if "result" in self.spec and self.spec["mode"] in ("call", "provide"):
             errs = schema.errors(result, self.spec["result"])
             if errs:
@@ -90,13 +90,29 @@ class Point:
 
     def handlers(self) -> list[tuple[str, object]]:
         """call: every contribution in order as `(id, run)`; `run(payload)` calls that one alone (payload and result
-        checked as `call` does): for an owner that runs them its own way, each failure its own."""
+        checked as `call` does): for an owner that runs them its own way, each failure its own. In-process handlers
+        are loaded here, in the caller's thread, so runs in threads never import at once (Python hands a thread that
+        imports beside another a partly initialized module); one that fails to load fails its own run."""
         self._mode("call")
 
         def one(cid, u, c):
+            fn, fault = None, None
+            if c.get("exec") != "process":
+                try:
+                    fn = self.api._rt.handler(u, c["run"])
+                except SystemExit as e:
+                    code = 0 if e.code is None else e.code
+                    if not isinstance(code, int):
+                        code = 1  # as for a message passed to sys.exit
+                    fault = EchoError(f"{cid}: SystemExit while loading handler (exit code {code})")
+                except Exception as e:  # its own failure, raised by its run
+                    fault = e
+
             def run(payload=None):
+                if fault is not None:
+                    raise fault
                 self._check_payload(payload)
-                return self._run(cid, u, c, payload)
+                return self._run(cid, u, c, payload, fn)
             return run
         return [(cid, one(cid, u, c)) for cid, u, c in self.api._rt.effective(self.qname)]
 
@@ -197,6 +213,10 @@ class Api:
     def python(self) -> str:
         return sys.executable
 
+    def python_launcher(self) -> str:
+        """The Python command a generated launcher runs: `python` on Windows, `python3` elsewhere (spec/api.md)."""
+        return python_launcher()
+
     def _worktree(self, root: Path | str | None) -> Path:
         """The project root a child runs for: this one, or another worktree of this clone (a borrowed slot)."""
         if root is None:
@@ -227,6 +247,19 @@ class Api:
         kw.setdefault("env", self.env(build))
         kw.setdefault("cwd", self._worktree(root))
         return subprocess.run(argv, **kw)
+
+    def scope(self, root: Path | str):
+        """A runtime of this set scoped to the worktree at `root` (another worktree of this clone): installed units
+        reused, its `_echo/local` unit, settings and handlers loaded and isolated. The caller owns it: call
+        `close()` when done (spec/api.md)."""
+        return self._rt.scope(root)
+
+    def dispatch(self, argv, runtime=None) -> int:
+        """A command in this process on `runtime` (default: this runtime), with the client's error mapping: stdout
+        and stderr are this process's streams; returns the exit code (Refused 2, EchoError 1, KeyboardInterrupt 130,
+        an unexpected error its traceback and 1). The runtime is never closed here (spec/api.md)."""
+        from .boot import run
+        return run(runtime or self._rt, list(argv))
 
     def detach(self, argv: list[str], cwd: Path | None = None, log: Path | None = None) -> str:
         """`argv` as a process that outlives this one and its session, on this set's environment; output appended

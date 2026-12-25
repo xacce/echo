@@ -25,6 +25,8 @@ on module globals or instance mutations to communicate between hooks. Return a n
 id and write evidence to the log or transcript. Optional opened(inst, session, log) must confirm
 this exact session from CLI evidence, even on failure. Without it, a matching native id plus a
 new visible action in export or successful completion confirms the transfer.
+Optional final_event(inst, log) returns whether the CLI has written its terminal result event.
+The supervisor then gives the process 60 seconds to exit before stopping it and keeping the answer.
 """
 import hashlib
 import importlib.util
@@ -37,7 +39,7 @@ from . import claude, codex, opencode, script
 
 BUILTINS = {"claude": claude, "codex": codex, "opencode": opencode, "script": script}
 EXAMPLE = {"agents": {"instances": {"work": {"type": "claude", "home": "~/.claude", "tags": ["local"]}},
-                      "models": {"opus": {"tags": ["high"], "runs_on": {"claude": {"model": "claude-opus-5-5"}}}}}}
+                      "models": {"opus": {"tags": ["high"], "runs_on": {"claude": {"model": "claude-opus-5-6"}}}}}}
 REQUIRED = {"health": 1, "limits": 1, "start": 3, "resume": 4, "classify": 3,
             "export": 2, "safe_point": 2, "spend": 4, "reply": 2}
 
@@ -73,7 +75,8 @@ def load(inst):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     signatures = dict(REQUIRED)
-    for hook, count in {"session_binding": 1, "import_": 2, "migrate": 3, "notify": 3, "opened": 3}.items():
+    for hook, count in {"session_binding": 1, "import_": 2, "migrate": 3, "notify": 3, "opened": 3,
+                        "final_event": 2}.items():
         if hasattr(module, hook):
             signatures[hook] = count
     for name, arity in signatures.items():

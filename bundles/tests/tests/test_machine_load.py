@@ -3,7 +3,6 @@ import io
 import os
 import subprocess
 import sys
-import tempfile
 import time
 import types
 import unittest
@@ -11,7 +10,7 @@ from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
-from echo.testkit import module
+from echo.testkit import cleanup_temp_root, module, temp_root
 from fixture import scripts_api
 
 
@@ -270,6 +269,20 @@ class BudgetTests(unittest.TestCase):
         self.assertTrue(line.startswith("budget: 10.0s clean of 10s spent in 22.0s wall; load by others: "), line)
         self.assertTrue(line.endswith("cpu 55% (peak 80%), x3.18 (peak x5, cap 5)"), line)
 
+    def test_load_accounting_off_spends_a_wall_second_as_a_clean_second(self):
+        """load_cap 1 (the default): the load by others does not stretch the budget."""
+        b, clock = self.budget(10, {"cpu": 0.8, "own": 0.1, "disk": 0.0}, cap=1)
+        clock.t += 4
+        self.assertEqual(b.tick(), 6.0)
+        self.assertEqual((b.spent, b.wall()), (4.0, 4.0))
+        self.assertIn("x1.00 (peak x1, cap 1)", b.verdict())
+
+    def test_load_cap_5_scales_the_budget_under_load_as_before(self):
+        b, clock = self.budget(10, {"cpu": 0.8, "own": 0.1, "disk": 0.0}, cap=5)
+        clock.t += 5  # x5: 5 wall seconds spend 1 clean second
+        self.assertEqual(b.tick(), 9.0)
+        self.assertEqual(b.spent, 1.0)
+
     def test_the_run_s_own_work_is_no_load(self):
         b, clock = self.budget(10, {"cpu": 0.0, "own": 1.0, "disk": 0.0})
         clock.t += 3
@@ -459,9 +472,8 @@ class BudgetRunTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        cls.addClassCleanup(tmp.cleanup)
-        cls.folder = Path(tmp.name)
+        cls.folder = temp_root()
+        cls.addClassCleanup(cleanup_temp_root, cls.folder)
         adapters = cls.folder
         (adapters / "sleeper.py").write_text(SLEEPER, encoding="utf-8")
         (adapters / "spawner.py").write_text(SPAWNER, encoding="utf-8")
@@ -478,27 +490,36 @@ class BudgetRunTests(unittest.TestCase):
         self.addCleanup(patched.stop)
 
     def call(self, name: str, budget: float, load: dict, then: dict | None = None,
-             after: float = 0.0) -> "tests_script.Run":
+             after: float = 0.0, cap: float = machine_load.CAP) -> "tests_script.Run":
         """load: what the meter sees; then: what it sees from `after` seconds on."""
         began = time.monotonic()
         meter = lambda: then if then is not None and time.monotonic() - began >= after else load  # noqa: E731
-        clock = machine_load.Budget(budget, meter=meter)
-        run = tests_script.Run(budget, dict(tests_script.LIMITS), clock=clock, tick=0.02)
+        clock = machine_load.Budget(budget, cap, meter=meter)
+        run = tests_script.Run(budget, dict(tests_script.LIMITS), cap=cap, clock=clock, tick=0.02)
         test = self.tests[name]
         self.result = run.call(self.folder, "sleeper", [test])[0][test.id]
         run.finish()
         return run
 
-    def test_an_idle_machine_kills_it_when_the_wall_clock_spends_the_budget(self):
-        run = self.call("long", 0.3, IDLE)
-        self.assertTrue(run.over.is_set())
+    def assert_killed_at_wall_time(self, run: "tests_script.Run") -> None:
+        """The run went over 0.3s of budget at wall speed, killed only once its budget was spent."""
+        self.assertTrue(run.over.is_set(), run.clock.verdict())
         self.assertEqual(self.result["result"], tests_script.TIMEOUT)
         self.assertGreaterEqual(run.clock.spent, 0.3)
-        self.assertLess(run.clock.wall(), 1.5)  # at wall speed: x5 would take 1.5s
+        self.assertLess(run.clock.wall(), 1.5)  # x5 would take 1.5s
+
+    def test_an_idle_machine_kills_it_when_the_wall_clock_spends_the_budget(self):
+        run = self.call("long", 0.3, IDLE)
+        self.assert_killed_at_wall_time(run)
         self.assertRegex(run.clock.verdict(), r"^budget: [\d.]+s clean of 0\.3s spent in [\d.]+s wall; load by ")
 
+    def test_load_accounting_off_kills_at_wall_time_under_load(self):
+        run = self.call("long", 0.3, BUSY, cap=1)  # load_cap 1: the busy machine does not stretch it
+        self.assert_killed_at_wall_time(run)
+        self.assertIn("x1.00 (peak x1, cap 1)", run.clock.verdict())
+
     def test_under_load_the_same_run_is_not_killed_for_the_load_s_time(self):
-        run = self.call("short", 0.7, BUSY)  # idle would kill it at 0.7s (it sleeps 0.8s); x5 leaves it 3.5s
+        run = self.call("short", 0.7, BUSY, cap=5)  # idle would kill it at 0.7s (it sleeps 0.8s); x5 leaves it 3.5s
         self.assertFalse(run.over.is_set(), run.clock.verdict())
         self.assertEqual(self.result["result"], "passed")
         self.assertGreater(run.clock.wall(), run.budget)  # past the budget's seconds on the wall clock

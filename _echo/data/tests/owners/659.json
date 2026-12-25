@@ -1,0 +1,9 @@
+{
+ "task": 659,
+ "chain": "chain/repair-658",
+ "areas": [],
+ "tests": [
+  "echo:compress/test_compress.CompressTests.test_a_set_is_compressed_then_keyed",
+  "echo:compress/test_compress.CompressTests.test_a_slot_given_to_another_task_blocks_the_task_it_queued"
+ ]
+}

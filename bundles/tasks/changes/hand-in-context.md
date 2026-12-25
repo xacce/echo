@@ -8,5 +8,5 @@ field is read for it: a broken field value breaks neither the context nor the ha
 guard: a failure is a warning and the hand-in stands, the point is not told). `chain_roots(TASK, live=False)` answers
 every released chain a task was in, closed ones too; `knows(TASK)` says whether this clone's store holds it. Handlers
 of the point record there (tests: the tests a task made, with its creator, chain roots, areas and commit) and write
-only into the work's folder and branch; a repeated hand-in tells it again. The point is api 3: a unit contributing to
-it needs `tasks >= 3`.
+only into the work's folder and branch; a repeated hand-in tells it again. The point is api 5: a unit contributing to
+it needs `tasks >= 5`.

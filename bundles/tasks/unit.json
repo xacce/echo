@@ -1,7 +1,7 @@
 {
  "name": "tasks",
  "description": "Task system: tasks with dependencies, chains, statuses and task types other units extend, findings, a log of every change, the backlog, exclusion keys, the runner's ledger of runs.",
- "api": 3,
+ "api": 5,
  "requires": {"catalog": ">=1"},
  "exports": {"modules": ["store", "events", "exclusion", "status", "runs"]},
  "commands": {

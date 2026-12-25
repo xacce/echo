@@ -3,6 +3,7 @@ of an adapter. The engine's API is a stand-in that runs an adapter as a Python s
 import contextlib
 import io
 import json
+import random
 import sys
 import tempfile
 import threading
@@ -28,6 +29,26 @@ def journal_in(d: str) -> Store:
 
 
 class GroupTests(unittest.TestCase):
+    tags = ("cpu-low", "disk-low")
+
+    def fake_run(self, parallel=None):
+        runs = types.SimpleNamespace(by_test={}, by_group={}, head="HEAD",
+                                     actuality=types.SimpleNamespace(of=lambda branch: {}))
+        run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(), parallel=parallel, clock=None,
+                                    cap=1.0, left=lambda: None, finish=lambda: None, unordered=set(), deep=True,
+                                    timeout=0.0, timeouts={}, bound=lambda t: 0.0, own_bound=lambda tid: None,
+                                    call=lambda folder, adapter, ts, slots=0: ({t.id: {"result": "passed"} for t in ts}, {}))
+        return runs, run
+
+    def slots_asked(self, todo, parallel=None, setting=4) -> list[int]:
+        """The borrow calls of one execute of TODO: run.parallel is PARALLEL, the machine setting is SETTING."""
+        asked: list[int] = []
+        runs, run = self.fake_run(parallel)
+        with mock.patch.multiple(engine, borrow=lambda n: asked.append(n) or [],
+                                 settings=lambda: {"parallel": setting}):
+            engine.execute(todo, runs, run, clean=True)
+        return asked
+
     def test_a_test_without_a_group_is_its_own(self):
         self.assertEqual(make("a").group_id, "fake:a")
         self.assertEqual(make("a", "G").group_id, "fake:G")
@@ -81,12 +102,17 @@ class GroupTests(unittest.TestCase):
         walls: dict = {}
         engine.add_walls(walls, {"fake:G": {"seconds": 5.0, "setup": 4.0}})  # the shared call
         engine.add_walls(walls, {"fake:G": {"seconds": 20.0, "setup": 19.0}})  # the exclusive test's call
-        self.assertEqual(walls["fake:G"], {"seconds": 25.0, "setup": 23.0})
+        self.assertEqual(walls["fake:G"], {"seconds": 25.0, "setup": 23.0, "setups": [4.0, 19.0],
+                                           "calls": [{"wall": 5.0, "tests": None, "setup": 4.0},
+                                                     {"wall": 20.0, "tests": None, "setup": 19.0}]})
         results = {"fake:a": {"result": "passed", "seconds": 0.5}, "fake:b": {"result": "passed", "seconds": 0.5}}
         (cost,) = engine.group_costs(results, tests, walls)
         self.assertEqual((cost["wall"], cost["tests"], cost["setup"]), (25.0, 1.0, 23.0))
         engine.add_walls(walls, {"fake:G": {"seconds": 1.0, "setup": None}})  # a call that does not tell its setup
-        self.assertEqual(walls["fake:G"], {"seconds": 26.0, "setup": 23.0})
+        self.assertEqual(walls["fake:G"], {"seconds": 26.0, "setup": 23.0, "setups": [4.0, 19.0],
+                                           "calls": [{"wall": 5.0, "tests": None, "setup": 4.0},
+                                                     {"wall": 20.0, "tests": None, "setup": 19.0},
+                                                     {"wall": 1.0, "tests": None, "setup": None}]})
 
     def test_a_group_with_a_test_that_did_not_pass_has_no_cost(self):
         tests = [make("a", "G"), make("b", "G"), make("c", "H"), make("d", "I")]
@@ -173,16 +199,52 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines(), ["fake:G: 9.0s wall, 1.0s in its 1 test, 7.0s setup"])
 
     def test_a_group_that_dominates_the_run_does_not_take_slots_it_cannot_use(self):
-        asked = []
-        runs = types.SimpleNamespace(by_test={}, by_group={})
-        run = types.SimpleNamespace(limits=engine.LIMITS, over=threading.Event(),
-                                    call=lambda folder, adapter, ts: ({t.id: {"result": "passed"} for t in ts}, {}))
         big = engine.Test("fake:big", "fake", "f.fake", frozenset(), engine.Speed("very-slow", 100.0, 5),
                           "G")  # 150s: its group dominates
         small = [make(f"s{i}") for i in range(5)]  # 1.5s each
-        with mock.patch.multiple(engine, borrow=lambda n: asked.append(n) or [], settings=lambda: {"parallel": 4}):
-            engine.execute([big, *small], runs, run, clean=True)
-        self.assertEqual(asked, [1])  # one more part holds all the small ones; four slots would only wait
+        self.assertEqual(self.slots_asked([big, *small]), [1])  # one part for all small; four slots would only wait
+
+    def test_the_run_cap_lowers_but_never_raises_the_setting_parallel(self):
+        todo = [make(f"s{i}", f"G{i}") for i in range(40)]  # 60s in 40 groups: worth slots by the setting
+        for setting, parallel, asked in ((4, None, [4]), (4, 0, [0]), (4, 2, [2]), (0, 4, [0]), (2, 4, [2])):
+            self.assertEqual(self.slots_asked(todo, parallel=parallel, setting=setting), asked, (setting, parallel))
+
+    def test_the_filler_window_also_keeps_the_smaller_parallel_cap(self):
+        todo = [make(f"s{i}", f"G{i}") for i in range(40)]
+
+        def window_factory(_budget, limits, cap=1.0, clock=None, parallel=None, deep=True, timeout=0.0,
+                           timeouts=None):
+            _, window = self.fake_run(parallel)
+            window.limits, window.cap = limits, cap
+            return window
+        for setting, parallel, asked in ((4, 0, [0]), (0, 4, [0]), (4, 2, [2])):
+            got: list[int] = []
+            runs, run = self.fake_run(parallel)
+            with mock.patch.multiple(engine, borrow=lambda n: got.append(n) or [],
+                                     settings=lambda: {"parallel": setting},
+                                     dev_branch=lambda: "main", pick=lambda *a: todo,
+                                     Run=window_factory, settle=lambda *a: [], report_moved=lambda *a, **k: None,
+                                     keep_run=lambda *a: None, filler_lines=lambda *a: []):
+                engine.fill(todo, runs, run, random.Random(0))
+            self.assertEqual(got, asked, (setting, parallel))
+
+    def test_a_split_run_tells_each_adapter_part_how_many_slots_it_borrowed(self):
+        todo = [make(f"s{i}", f"G{i}") for i in range(40)]  # 60s: worth slots
+        slots = [Path("slot1"), Path("slot2")]
+        for borrowed, want in (([], 0), (slots, len(slots))):
+            with self.subTest(borrowed=len(borrowed)):
+                runs, run = self.fake_run()
+                seen: list[tuple[Path, int]] = []
+
+                def call(folder, adapter, tests, slots=0):
+                    seen.append((folder, slots))
+                    return {t.id: {"result": "passed"} for t in tests}, {}
+                run.call = call
+                with mock.patch.multiple(engine, borrow=lambda n, got=list(borrowed): got, give_back=lambda f: None,
+                                         settings=lambda: {"parallel": 4}):
+                    engine.execute(todo, runs, run, clean=True)
+                self.assertEqual(len(seen), 1 + len(borrowed))  # this folder and each borrowed slot
+                self.assertEqual({s for _, s in seen}, {want})
 
 
 class AdapterCallTests(unittest.TestCase):
@@ -252,6 +314,19 @@ class AdapterCallTests(unittest.TestCase):
         with mock.patch.multiple(engine, API=scripts_api(self.root), KNOWN={"own": own}):
             results, _ = engine.Run(None, engine.LIMITS).call(slot, "own", [t])
         self.assertEqual((results[t.id]["result"], results[t.id]["folder"]), ("passed", str(slot)))
+
+    def test_a_call_tells_the_adapter_how_many_slots_the_run_borrowed(self):
+        (self.root / "own.py").write_text(
+            "import json, os, sys\nfrom pathlib import Path\n"
+            "ids = Path(sys.argv[3]).read_text().split()\n"
+            "Path(sys.argv[4]).write_text(json.dumps({i: {'result': 'passed', 'seconds': 0.1, "
+            "'slots': os.environ.get('ECHO_TEST_SLOTS')} for i in ids}))\n", encoding="utf-8")
+        t = engine.Test("own:o1", "own", "f.own", frozenset())
+        own = engine.Adapter("own", "local", "own", "local:own")
+        with mock.patch.multiple(engine, API=scripts_api(self.root), KNOWN={"own": own}):
+            solo, _ = engine.Run(None, engine.LIMITS).call(self.root, "own", [t])
+            split, _ = engine.Run(None, engine.LIMITS).call(self.root, "own", [t], slots=4)
+        self.assertEqual((solo[t.id]["slots"], split[t.id]["slots"]), ("0", "4"))
 
 
 def alive_within(pid: int, seconds: float) -> bool:

@@ -34,5 +34,5 @@ and its areas; `created` stays out (an old test's author is unknown) and a file 
 record whose task this clone's store does not hold is left as it is and named. It is not committed: run it once on the
 dev branch after the upgrade (echo's own catalog recorded before links is migrated that way; the release the project
 still runs keeps writing `chain` records until it is upgraded). The pre-commit lint lists no adapter when every staged
-file is one the tests unit ignores (docs, echo's own data). The unit is api 2 and needs `tasks >= 3`: a unit that
-relies on the links (matt-flow) requires `tests >= 2`.
+file is one the tests unit ignores (docs, echo's own data). The unit is api 8 and needs `tasks >= 5`: a unit that
+relies on the links (matt-flow) requires `tests >= 8`.

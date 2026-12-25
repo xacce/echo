@@ -1,8 +1,10 @@
 """`python _echo/client/echo.py slots <command>`:
 
   init                         make the missing slots, detached at the dev branch, and prepare them
-  status                       each slot: its tags, who holds it, whether it is prepared
-  prepare [--slot N]           slots:created again on free slots (after a new contribution to it)
+  status                       each slot: its tags, who holds it, whether it is prepared (an unprepared one: its
+                               last refusal and when `reserve` tries it again)
+  prepare [--slot N]           slots:created again on free slots, at once (after a new contribution to it, or a fix
+                               of what refused it); `reserve` waits out the pause of a refused one
   reserve TASK [--branch B] [--base BASE] [--tag T]
                                a free slot of the tag, branch B (default task/TASK) from the dev branch (or BASE); a B
                                on origin (without origin: a local one) is continued. `pr start` does this.

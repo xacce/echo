@@ -25,6 +25,8 @@ def inspect(adapter, inst, sid, log, code, since=None, until=None):
         sid = sid or result["native"]
     if sid and hasattr(adapter, "opened"):
         result["opened"] = adapter.opened(inst, sid, log) is True
+    if hasattr(adapter, "final_event"):
+        result["final_event"] = adapter.final_event(inst, log) is True
     if hasattr(adapter, "observed_limits"):
         result["observed"] = adapter.observed_limits(inst, log)
     if code is not None:

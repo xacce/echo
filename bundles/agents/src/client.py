@@ -2,8 +2,12 @@
 
 In ECHO_HOME/settings.json, set agents.instances to a map of names to entries such as
 {"type": "claude", "home": "~/.claude", "tags": ["work"]}. Optional agents.models replaces
-the default map in unit.json. Instance home is the CLI configuration directory for Claude
-and Codex, the XDG data root for OpenCode. A script uses command="<unit> <command> [args]".
+the default map in unit.json; a model's tags are a list or {tag: priority}: for the call's
+model_tag the model with the smaller priority goes first, the next while it is limited or
+busy (a listed tag ranks 100). Instance home is the CLI configuration directory for Claude
+and Codex, the XDG data root for OpenCode. A script uses command="<unit> <command> [args]";
+without max_parallel a script instance has no parallel limit, while model instances default to
+max_parallel 1 and an explicit max_parallel holds for either.
 
 agents call --config FILE takes e.g. {"agent_tags":["work"], "model_tag":"high",
 "prompt_file":"job.md", "tools":false}. Omit model_tag for a modelless adapter.
@@ -12,11 +16,12 @@ network_retries can override the machine default per call. The runner passes its
 own retry budget so a network error does not start two separate retry loops.
 The result names the registry model. Pass session back with the same project and task
 and a new message to continue. With no available instance, free_at is the earliest
-known release in UTC, or null. Unknown quota ranks after known quota at equal model
-priority. The CLI exit code is the result's code.
+known release in UTC, or null, and why says briefly why no instance could take the call.
+Unknown quota ranks after known quota at equal model priority. The CLI exit code is the
+result's code.
 
-Claude supports tools=false. Codex exec and OpenCode run cannot guarantee this mode,
-so these pairs are rejected. OpenCode uses one active connection of the model's provider.
+Claude supports tools=false; OpenCode runs it as an agent with every permission denied; Codex
+keeps its tools but runs where none can act (read-only, no user config, code features off). OpenCode uses one active connection of the model's provider.
 Without a connection id it can start a session, but cannot verify it for resume.
 After a limit with no reset time one call may try again after retry_seconds (default 900).
 Use agents status to check occupancy. If a client disappeared before registering a PID,
@@ -105,8 +110,12 @@ class Admission:
         return self.choice.candidates[tuple(self.answer["chosen"])]
 
 
-def earliest(*times):
-    return min((value for value in times if value), key=selection.timestamp, default=None)
+def earliest(*pairs):
+    chosen = (None, None)
+    for until, why in pairs:
+        if until and (chosen[0] is None or selection.timestamp(until) < selection.timestamp(chosen[0])):
+            chosen = (until, why)
+    return chosen
 
 
 class Invocation:
@@ -121,6 +130,9 @@ class Invocation:
         self.active = None
         self.redirect = self.grant = self.target = self.transfer = self.wait_until = None
         self.deadline = channel.deadline
+        self.source_entries, self.source_raw = [], []
+        self.alternative_entries, self.alternative_raw = [], []
+        self.rejected_entries = {}
 
     def announce(self):
         if self.progress:
@@ -162,9 +174,102 @@ class Invocation:
         self.transfer.commit()
         self.skipped = {name}
         self.wait_until = None
+        self.source_entries, self.source_raw = [], []
+        self.alternative_entries, self.alternative_raw = [], []
+        self.rejected_entries = {}
+        self.rejected_entries = {}
 
-    def earliest_wait(self, available):
-        return earliest(self.wait_until, available)
+    @staticmethod
+    def _entries(answer):
+        if not isinstance(answer, dict):
+            return None
+        entries = answer.get("why_reasons")
+        if isinstance(entries, list):
+            return [dict(entry) for entry in entries if isinstance(entry, dict)]
+        return None
+
+    @staticmethod
+    def _add_raw(target, why):
+        if not isinstance(why, str):
+            return
+        for part in why.split("; "):
+            part = part.strip()
+            if part and part not in target:
+                target.append(part)
+
+    def set_source(self, answer):
+        entries = self._entries(answer)
+        self.source_entries = entries or []
+        self.source_raw = []
+        if not entries:
+            if isinstance(answer, dict):
+                self._add_raw(self.source_raw, answer.get("why"))
+            else:
+                self._add_raw(self.source_raw, answer)
+
+    def add_source(self, answer):
+        """Keep prior source reasons through an unconfirmed exit, combining its own reason."""
+        entries = self._entries(answer)
+        if entries:
+            self.source_entries.extend(entries)
+        elif isinstance(answer, dict):
+            self._add_raw(self.source_raw, answer.get("why"))
+        else:
+            self._add_raw(self.source_raw, answer)
+
+    def set_alternatives(self, answer):
+        entries = self._entries(answer)
+        self.alternative_entries = entries or []
+        self.alternative_raw = []
+        for name in {entry.get("instance") for entry in self.alternative_entries}:
+            if isinstance(name, str):
+                self.rejected_entries.pop(name, None)
+        if not entries:
+            if isinstance(answer, dict):
+                self._add_raw(self.alternative_raw, answer.get("why"))
+            else:
+                self._add_raw(self.alternative_raw, answer)
+
+    def add_rejected(self, name, answer):
+        entries = self._entries(answer)
+        if entries:
+            own = [entry for entry in entries if entry.get("instance") in (name, None)]
+            self.rejected_entries[name] = own or entries
+
+    def wait_entries(self):
+        now = selection.now()
+        self.network_until = {name: end for name, end in self.network_until.items()
+                              if selection.timestamp(end) > now}
+        network = [{"instance": name, "reason": "network", "until": end}
+                   for name, end in self.network_until.items()]
+        rejected = [entry for name, entries in self.rejected_entries.items()
+                    if name in self.skipped for entry in entries]
+        return self.source_entries + self.alternative_entries + rejected + network
+
+    def free_at(self):
+        """When to ask again; None (soon, the time unknown) while a candidate is only busy. A network pause keeps its
+        own short time: asking sooner would skip it."""
+        entries = self.wait_entries()
+        if selection.any_moment(entries) and not any(entry.get("reason") == "network" for entry in entries):
+            return None
+        return self.wait_until
+
+    def wait_why(self):
+        text = selection.format_reasons(self.wait_entries())
+        raw = []
+        for part in [*self.source_raw, *self.alternative_raw]:
+            if part not in raw and part != text:
+                raw.append(part)
+        return "; ".join([part for part in (text, *raw) if part]) or None
+
+    def earliest_wait(self, available, why=None):
+        """Keep the earliest release time; the reasons themselves come from the source and latest reservation."""
+        if available and (self.wait_until is None
+                          or selection.timestamp(available) < selection.timestamp(self.wait_until)):
+            self.wait_until = available
+        if why:
+            self._add_raw(self.source_raw, why)
+        return self.wait_until
 
     def expired(self):
         return self.deadline is not None and time.monotonic() >= self.deadline
@@ -187,11 +292,16 @@ class Invocation:
                                     redirect=None if key else self.redirect, refresh=bool(key and len(self.result["hops"]) > 1))
         except Rejected as exc:
             self.channel.event("reservation_failed", instance=source, reason=str(exc))
+            self.set_alternatives({"why": exc.why, "why_reasons": getattr(exc, "why_reasons", None)})
             return exc.free_at
         self.grant = answer.get("reservation")
         if self.grant:
             self.target = choice
-        return earliest(answer.get("free_at"), *self.network_until.values())
+            self.set_alternatives(None)
+            return None
+        self.set_alternatives(answer)
+        return earliest((answer.get("free_at"), None),
+                        *((end, None) for end in self.network_until.values()))[0]
 
     def recipient(self, key, directory):
         grant = self.grant
@@ -230,7 +340,7 @@ class Invocation:
             if not self.grant:
                 available = self.reserve(source, key)
                 if not self.grant:
-                    self.wait_until = self.earliest_wait(available)
+                    self.earliest_wait(available)
                     return None
             name = self.grant["instance"]
             try:
@@ -239,7 +349,9 @@ class Invocation:
             except (OSError, ValueError, RuntimeError) as exc:
                 reason = str(exc) if isinstance(exc, Rejected) else type(exc).__name__
                 self.channel.event("target_lost", instance=name, reason=reason)
-                self.wait_until = self.earliest_wait(getattr(exc, "free_at", None))
+                if isinstance(exc, Rejected) and (exc.why or getattr(exc, "why_reasons", None)):
+                    self.add_rejected(name, {"why": exc.why, "why_reasons": exc.why_reasons})
+                self.earliest_wait(getattr(exc, "free_at", None))
                 if self.active != key:
                     # Y was admitted but never started. Its incoming lease
                     # authorizes reselection with the untouched X packet.
@@ -264,14 +376,19 @@ class Invocation:
             self.own(answer)
             return Admission(choice, answer, job, session.get("native") if session else None)
         self.wait_until = answer["free_at"]
-        if session and job.get("model_tag") and session.get("filters") == selection.filters(job):
+        self.set_source(answer)
+        if session and answer.get("reason") == "session_account_changed":
+            self.result["reason"] = answer["reason"]
+        elif session and job.get("model_tag") and session.get("filters") == selection.filters(job):
             self.redirect = answer.get("redirect")
             self.skipped.add(session["instance"])
-            self.wait_until = self.earliest_wait(self.reserve(session["instance"], None))
+            self.earliest_wait(self.reserve(session["instance"], None))
         if not self.grant:
             if choice.binding_error:
                 raise Rejected(choice.binding_error)
-            self.result.update(outcome="no_candidate", free_at=self.wait_until)
+            self.result.update(outcome="no_candidate", free_at=self.free_at())
+            if self.wait_why():
+                self.result["why"] = self.wait_why()
             return None
         self.transfer = Transfer(self.channel, job, session["baseline"], self.deadline, session)
         self.transfer.files = session.get("transfer") or {}
@@ -286,7 +403,9 @@ class Invocation:
             self.transfer.capture(inst, adapter, session["native"], None, choice.registry.output_chars)
         item = self.claim(session["instance"], None)
         if not item:
-            self.result.update(outcome="limited_wait", free_at=self.wait_until)
+            self.result.update(outcome="limited_wait", free_at=self.free_at())
+            if self.wait_why():
+                self.result["why"] = self.wait_why()
         return item
 
     def step(self, item):
@@ -323,7 +442,7 @@ class Invocation:
             return None
         self.result["stage"] = "handoff"
         if not self.grant:
-            self.wait_until = self.earliest_wait(self.reserve(name, key))
+            self.earliest_wait(self.reserve(name, key))
         if run.confirmed and not self.expired():
             self.transfer.capture(inst, run.adapter, run.sid, run.note.written, choice.registry.output_chars)
             # If nobody can take over, checkpoint X without changing the next
@@ -341,8 +460,10 @@ class Invocation:
             # from a wait for a busy or quota-limited alternative.
             if all(agent in self.network_until for agent, _ in choice.registry.candidates(self.job)):
                 self.result["reason"] = "network"
-        self.result.update(outcome="limited_wait", free_at=self.wait_until)
-        self.channel.event("handoff_wait", instance=name, reason=kind, free_at=self.wait_until)
+        self.result.update(outcome="limited_wait", free_at=self.free_at())
+        if self.wait_why():
+            self.result["why"] = self.wait_why()
+        self.channel.event("handoff_wait", instance=name, reason=kind, free_at=self.result["free_at"])
         return None
 
     def run(self):
@@ -374,6 +495,7 @@ class Invocation:
             if self.expired():
                 self.result.update(code=process.TIMEOUT_CODE, outcome="failed", reason="call deadline exceeded")
                 self.result.pop("free_at", None)
+                self.result.pop("why", None)
                 self.result.pop("reply", None)
             try:
                 self.leases.close()
@@ -391,7 +513,7 @@ def call(config, *, api=None):
     return invoke(config, api, api.unit.name)
 
 
-def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=False, deadline=None):
+def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=False, deadline=None, fits=None):
     pairs = [pair for pair in registry.candidates(job, session) if pair[0] not in exclude]
     names = dict.fromkeys(name for name, _ in pairs)
     binding_error = None
@@ -419,33 +541,49 @@ def prepare(api, registry, job, previous, session=None, *, exclude=(), refresh=F
         registry.poll_seconds = 0
     try:
         if deadline is not None:
-            prepared = polling.bounded(api, registry, pairs, previous, session, deadline)
+            prepared = polling.bounded(api, registry, pairs, previous, session, deadline, fits=fits)
         elif previous is not None:
-            prepared = polling.offline(api, registry, pairs, previous, session)
+            prepared = polling.offline(api, registry, pairs, previous, session, fits=fits)
         else:
-            prepared = polling.prepare(registry, pairs, None, session)
+            prepared = polling.prepare(registry, pairs, None, session, fits=fits)
     finally:
         registry.poll_seconds = interval
     prepared.choice.binding_error = binding_error or prepared.binding_error
     return prepared
 
 
+def ready_for(channel, job, reservation):
+    """Whether one of the candidates checked so far could take this call, judged as the decision will judge it."""
+    def fits(candidates):
+        state = Machine(channel.api).snapshot()
+        options = selection.choose(candidates, state, channel.info, selection.now(), reservation,
+                                   selection.filters(job))[0]
+        return any(not reservation or state["reservations"].get(name, {}).get("token") == reservation
+                   for name, _ in options)
+    return fits
+
+
 def decide(channel, job, *, source=None, key=None, session=None, reservation=None, exclude=(), redirect=None,
            checking=False, refresh=False):
     """Retry preparation only after an explicit refusal to commit stale policy."""
     op = "handoff" if key and source else "reserve" if source else "admit"
-    for _ in range(3):
+    fits, stale_policy = ready_for(channel, job, reservation), 0
+    while stale_policy < 3:
         if channel.deadline is not None and time.monotonic() >= channel.deadline:
             raise TimeoutError("call deadline exceeded")
         registry = Registry(channel.api)
         prepared = prepare(channel.api, registry, job, channel.snapshot(), session,
                            exclude=set(exclude) | ({source} if source else set()), refresh=bool(reservation) or refresh,
-                           deadline=channel.deadline)
+                           deadline=channel.deadline, fits=fits)
         answer = channel.decide(op, prepared, job, source=source, key=key, session=session, reservation=reservation,
                                 redirect=redirect, checking=checking)
-        if not answer.get("retry"):
+        if answer.get("retry"):
+            stale_policy += 1
+            channel.event("prepare_retry", reason="registry or broker changed")
+        elif fits and prepared.skipped and not answer.get("chosen") and "why" in answer:
+            fits = None  # The one which looked ready cannot take the call after all: wait for the slow ones.
+        else:
             return prepared.choice, answer
-        channel.event("prepare_retry", reason="registry or broker changed")
     raise Rejected("registry changed repeatedly during admission")
 
 

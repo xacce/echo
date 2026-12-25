@@ -692,7 +692,7 @@ def plan_and_record(tid: int, state: dict) -> None:
     fd, path = tempfile.mkstemp(suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(plan, f)
+            json.dump({**plan, "critic": False}, f)  # a repair never pays for a critic
         made = flow.plan(Path(path))  # validates every task before it makes one
     finally:
         os.unlink(path)

@@ -14,3 +14,5 @@ A picker requiring upkeep-tasks can import `upkeep` from `echo_ext.upkeep_tasks`
 A picker running as a task can read its own submissions and their repair results. Findings from rechecks keep their numbers and appear in the fixed and false lists. A repair must change the tree where the finding was observed and recheck the surviving file with the same validator. A finding on the same tree still needs a fix or an explanation even when the next run omits it.
 
 Resuming an incomplete scan at the same commit keeps earlier findings. A validator name shared by multiple handlers makes the scan incomplete. Group findings count against the selected inputs even when reported at another path. Rechecks cover the full files behind additional findings, including reverted files. A different violation on a previously explained line needs its own explanation or fix.
+
+A repair chain never starts with matt-flow's critic, whatever the project's setting `critic`.

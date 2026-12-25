@@ -238,6 +238,20 @@ class Upkeep(TestCase):
         self.assertFalse(self.prs.exists())
         self.assertEqual(self.head, self.p.git("rev-parse", "develop").strip())
 
+    def test_a_repair_chain_gets_no_critic_with_matt_flow_s_setting_on(self):
+        p = self.project(units=["upkeep-tasks"], local={"requires": {"upkeep-tasks": ">=1", "matt-flow": ">=1"},
+                                                        "configure": {"matt-flow": {"critic": True}}})
+        upkeep = testkit.module("upkeep-tasks.upkeep")
+        flow = upkeep.flow
+        flow.bind(p.api("upkeep-tasks").of("matt-flow"))
+        self.assertTrue(flow.settings()["critic"])
+        tid = flow.tasks("add", "Scan", "--type", "upkeep-scan", "--field", 'token="abcdefabcdef"')["id"]
+        upkeep.make_plan(flow.tasks("show", str(tid)), {"violations": [{"path": FILE, "line": 1}]}, "HEAD")
+        chain = sorted(flow.tasks("list", "--label", f"chain:upkeep-{tid}-abcdefabcdef"), key=lambda t: t["id"])
+        self.assertEqual(["upkeep-fix", "owner-check", "tests", "chain-end", "merge-dev", "post-merge-tests", "land"],
+                         [t["type"] for t in chain])
+        self.assertEqual([], chain[0]["deps"])
+
     def test_project_picker_without_upkeep_runs_two_chains_concurrently_without_holding_dev(self):
         self.setup_project("EXAMPLE\nEXAMPLE\n", count=3)
         self.env["PAIR"] = "1"

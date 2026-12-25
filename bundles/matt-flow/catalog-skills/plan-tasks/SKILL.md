@@ -95,6 +95,10 @@ from the code before escalating. Do not assign high merely because the scope is 
   decisions from the spec that matter here.
 - **test_wishes**: which behaviours the tests should pin down, the edge cases first. The agent gets them after it
   hands the work in, and then writes the tests.
+- **request** (on the plan, not on a task): what the user asked for in their own words, copied, not retold: every wish,
+  limit, number and refusal that concerns this chain, corrections included. The critic judges the plan by it.
+- Optional **critic** (on the plan; true or false): whether the chain starts with a critic, over the project's setting
+  `critic`. Only when the user asks for it.
 - Optional **priority** (an integer from -10 to 10, 0 by default; the runner takes a higher one more often, not strictly first), on
   a task, or on the plan for every task without its own; the chain-end, merge-dev, post-merge-tests and land tasks get the highest of them all.
   Only when the user asks for it. Priority does not follow dependencies: a task waits for its dependencies at their
@@ -123,14 +127,15 @@ and the user agreed with; each work item here specifies a `model_tag`.
 
 Example: the login form and its API deliver one result. Keep them together.
 
-    {"name": "login", "title": "Login", "unit": "One sign-in method. Verify access in a browser. Reach spans the form, endpoint and session store.", "tasks": [
+    {"name": "login", "title": "Login", "request": "I want people to sign in with a password and stay signed in after a refresh.", "unit": "One sign-in method. Verify access in a browser. Reach spans the form, endpoint and session store.", "tasks": [
       {"key": "password", "title": "Sign in with a password", "model_tag": "medium", "body": "Connect the form to password verification and session creation. A registered user can open a protected page after signing in.", "test_wishes": "Wrong password leaves the page protected. Valid credentials grant access after refresh."}
     ]}
 
     python _echo/client/echo.py matt-flow plan plan.json
 
 The plan needs `unit` and valid selection tags after type defaults apply. The unit is written into every work task. It prints JSON: `chain` (the branch name, not an id), `tasks` (the ids per key), `end`
-(the chain-end task, the hand-in), `merge` (the merge-dev task), `post_merge` (its tests), `land` (the chain's last
+(the chain-end task, the hand-in), `critic` (only when the setting `critic` or the plan's own `critic` is on: the first task; before any work starts it
+checks the plan against `request` and the code and may rewrite, add or drop tasks), `merge` (the merge-dev task), `post_merge` (its tests), `land` (the chain's last
 task, the chain's id) and `release` (the command, with the `land` id). The tasks are drafts: nothing runs yet. Run the release command only when the user
 says to start.
 

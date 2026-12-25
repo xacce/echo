@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from echo import install, sets, testkit, trees
-from echo.testkit import cleanup_temp_root, environ, temp_root
+from echo.testkit import cleanup_temp_root, environ, module, temp_root
 from running_project import ADAPTER, Running
 
 REPO = Path(__file__).resolve().parents[3]
@@ -116,7 +116,7 @@ class StandingProject(Running):
         p.git("add", "-A")
         p.git("commit", "-qm", "stand")
         p.git("switch", "-qc", "develop")
-        self.origin("tasks")
+        self.origin("tests-repair")
 
     def upgrade(self):
         """echo-install use of a release with every unit of this set, and its commit. The artifacts are supplied
@@ -195,29 +195,67 @@ class StandingProject(Running):
             self.assertEqual(before[name], after[name], name)
             self.assertNotIn("upkeep", str(after[name]), name)
 
-    def plan(self, name) -> list[dict]:
-        """The drafts of a planned chain."""
+    def plan(self, name) -> tuple[dict, list[dict]]:
+        """A planned chain: what the plan answers and the drafts it made."""
         known = {t["id"] for t in self.tasks()}
         plan = self.p.tmp / "plan.json"
         plan.write_text(json.dumps({"name": name, "unit": "u", "tasks": [
             {"key": "a", "title": name, "model_tag": "medium", "body": "Make it."}]}), encoding="utf-8")
-        self.call("matt-flow", "plan", str(plan))
-        return [t for t in self.tasks() if t["id"] not in known]
+        said = json.loads(self.call("matt-flow", "plan", str(plan)))
+        return said, [t for t in self.tasks() if t["id"] not in known]
 
-    def release(self, chain):
-        """Released as a person does it: with the chain's last question to them."""
-        self.call("tasks", "release", *[str(t["id"]) for t in chain if t["status"] == "draft"])
+    def of(self, chain) -> list[dict]:
+        return [t for t in self.tasks() if f"chain:{chain}" in t["labels"]]
 
-    def landed(self, name):
-        return lambda: any(t["status"] == "done" and t["chain"] == name for t in self.tasks("land"))
-
-    def sweep(self) -> dict:
-        return json.loads(self.call("tests-repair", "sweep", "--json"))
+    def swept(self) -> dict | None:
+        """The last finished sweep."""
+        return module("tests-repair.sweep").read(self.api).get("last")
 
     def test_a_chain_and_the_sweep_go_on(self):
         self.start()
-        first = self.plan("first")
-        print(json.dumps(first, indent=1)[:6000])
-        self.release(first)
+        said, _ = self.plan("first")
+        self.call("tasks", "release", str(said["release"]))
         self.runner()
-        self.until("landed chain", self.landed("first"))
+        self.until("landed chain and sweep", lambda: self.swept() and self.of("first")[-1]["status"] == "done")
+        self.stop_runner()
+        second = self.plan("second")  # planned and released on the last release, done after the move
+        self.call("tasks", "release", str(second[0]["release"]))
+        view = json.loads(self.call("tests-repair", "sweep", "--json"))
+        self.assertEqual({"passed"}, set(view["last"]["results"].values()))
+        before = self.tasks()
+
+        self.upgrade()
+        self.assertEqual(before, self.tasks())
+        moved = json.loads(self.call("tests-repair", "sweep", "--json"))
+        self.assertEqual(view, {k: v for k, v in moved.items() if k in view})
+        third = self.plan("third")
+        self.assertEqual(plain(second, "second"), plain(third, "third"))
+
+        self.runner()
+        self.until("landed chain and next sweep", lambda: self.swept()["id"] > view["last"]["id"]
+                   and self.of("second")[-1]["status"] == "done")
+        self.stop_runner()
+        self.assertEqual({"passed"}, set(self.swept()["results"].values()))
+        first, second = self.of("first"), self.of("second")
+        self.assertEqual({"done"}, {t["status"] for t in first + second})
+        self.assertEqual([sorted(t["fields"]) for t in first], [sorted(t["fields"]) for t in second])
+        self.assertEqual({"draft"}, {t["status"] for t in self.of("third")})
+        for name in ("first", "second"):
+            self.assertEqual("int Made;", self.show("develop", f"src/{name}.cs").strip())
+
+
+def plain(planned, name):
+    """A planned chain without what differs between two of one content: its name, the tasks' numbers and the time."""
+    said, tasks = planned
+    first = tasks[0]["id"]
+
+    def of(value):
+        if isinstance(value, dict):
+            return {k: of(v) for k, v in value.items() if k not in ("created", "updated", "times")}
+        if isinstance(value, list):
+            return [of(v) for v in value]
+        if isinstance(value, int) and not isinstance(value, bool) and value >= first:
+            return f"#{value - first}"
+        return re.sub(r"(?<=#)\d+", lambda m: f"+{int(m[0]) - first}", value.replace(name, "NAME")) \
+            if isinstance(value, str) else value
+    return of(said), of(tasks)

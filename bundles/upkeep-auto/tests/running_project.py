@@ -109,8 +109,8 @@ class Running(TestCase):
 
     def said(self) -> str:
         self.out.flush()
-        logs = sorted(self.p.root.rglob("service-upkeep-auto-serve.log")) + [self.p.tmp / "runner.out"]
-        return "\n".join(f.read_text(encoding="utf-8", errors="replace")[-3000:] for f in logs)
+        logs = sorted(self.p.root.rglob("service-*.log")) + [self.p.tmp / "runner.out"]
+        return "\n".join(f"--- {f.name}\n" + f.read_text(encoding="utf-8", errors="replace")[-3000:] for f in logs)
 
     def until(self, what, fact):
         """The first true answer of FACT while the runner runs."""

@@ -211,6 +211,9 @@ class StandingProject(Running):
     def of(self, chain) -> list[dict]:
         return [t for t in self.tasks() if f"chain:{chain}" in t["labels"]]
 
+    def said(self) -> str:
+        return super().said() + "\n--- sweep\n" + self.p.run("tests-repair", "sweep", "--json", env=self.env).stdout
+
     def swept(self) -> dict | None:
         """The last finished sweep."""
         return module("tests-repair.sweep").read(self.api).get("last")

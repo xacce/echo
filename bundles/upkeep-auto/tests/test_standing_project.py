@@ -255,10 +255,10 @@ class StandingProject(Running):
 
     def test_a_chain_is_planned_as_before(self):
         self.start()
-        before = self.plan("before")
+        first = self.plan("first")
         self.upgrade()
         self.maxDiff = None
-        self.assertEqual(plain(before, "before"), plain(self.plan("after"), "after"))
+        self.assertEqual(plain(first, "first"), plain(self.plan("second"), "second"))
 
     def test_a_chain_released_before_the_move_lands_after_it(self):
         self.start()

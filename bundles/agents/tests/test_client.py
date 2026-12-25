@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
@@ -25,6 +25,7 @@ transport = module("agents.transport")
 broker = module("agents.broker")
 registry = module("agents.registry")
 channel_module = module("agents.channel")
+supervision = module("agents.supervision")
 
 CUSTOM = """
 import json
@@ -112,7 +113,7 @@ class Calls(TestCase):
         self.settings = self.p.home / "settings.json"
         self.path = str(self.p.write("adapter.py", CUSTOM))
         self.binding = {"model": "native", "effort": "high"}
-        self.models = {"base": {"tags": ["high"], "priority": 2, "runs_on": {"demo": self.binding}}}
+        self.models = {"base": {"tags": {"high": 2}, "runs_on": {"demo": self.binding}}}
 
     def instance(self, name, remaining=None, **options):
         record = {"limits": {"remaining": remaining, "source": "fake"}, **options}
@@ -188,7 +189,7 @@ class Calls(TestCase):
         jobs = [dict(self.config, id=i, message=name) for i, name in enumerate(("first", "second"))]
         with mock.patch.object(client, "call", overlap):
             results, _ = client.batch(api, jobs, parallel=2)
-        self.assertEqual(deadlines, [tomorrow])
+        self.assertEqual(deadlines, [None])  # the busy peer comes back long before tomorrow
         blocked, = [e for e in client.Machine(api).journal(None, None, 3)
                     if e["event"] == "selection" and not e["chosen"]]
         self.assertEqual({row["instance"]: row["reasons"] for row in blocked["candidates"]},
@@ -213,9 +214,9 @@ class Calls(TestCase):
                      "lower": dict(self.instance("c", 0.2), priority=1),
                      "equal": dict(self.instance("d", 0.7), priority=9),
                      "best": dict(self.instance("e", 0.7), priority=3)}
-        other = {"tags": ["high"], "priority": 1, "runs_on": {"codex": self.binding}}
-        self.models.update(unavailable=other, wrong=dict(self.models["base"], tags=["low"], priority=1),
-                           larger=dict(self.models["base"], priority=3))
+        other = {"tags": {"high": 1}, "runs_on": {"codex": self.binding}}
+        self.models.update(unavailable=other, wrong=dict(self.models["base"], tags={"low": 1}),
+                           larger=dict(self.models["base"], tags={"high": 3}))
         api = self.configure(instances)
         r = client.call(self.config, api=api)
         self.assertEqual((r["instance"], r["model"], r["hops"], r["reply"]), ("best", "base", ["best"], "native high"))
@@ -235,10 +236,58 @@ class Calls(TestCase):
     def test_model_priority_precedes_capacity_and_threshold_includes_equality(self):
         slow = self.instance("slow", 0.1)
         full = dict(self.instance("full", 1), type="second")
-        self.models["large"] = {"tags": ["high"], "priority": 3, "runs_on": {"second": self.binding}}
+        self.models["large"] = {"tags": {"high": 3}, "runs_on": {"second": self.binding}}
         api = self.configure({"slow": slow, "full": full})
         result = client.call(self.config, api=api)
         self.assertEqual((result["instance"], result["model"]), ("slow", "base"))
+
+    def test_resume_refuses_a_known_account_switch_even_with_a_spare_instance(self):
+        primary = self.instance("one", limits={"account": "original", "remaining": 1})
+        api = self.configure({"one": primary})
+        first = client.call(self.config, api=api)
+        self.assertEqual(first["outcome"], "done")
+        resume = dict(self.config, session=first["session"])
+        self.p.write("one.json", '{"limits":{"account":null}}')
+        unavailable = client.call(resume, api=api)
+        self.assertEqual(unavailable["outcome"], "no_candidate")
+        self.assertNotEqual(unavailable.get("reason"), "session_account_changed")
+        self.p.write("one.json", '{"limits":{"account":"original","remaining":1}}')
+        restored = client.call(resume, api=api)
+        self.assertEqual((restored["outcome"], restored["session"]), ("done", first["session"]))
+
+        self.p.write("one.json", '{"limits":{"account":"replacement","remaining":1}}')
+        api = self.configure({"one": primary, "spare": self.instance("spare", 1)})
+        refused = client.call(resume, api=api)
+        self.assertEqual((refused["outcome"], refused.get("reason"), refused["hops"]),
+                         ("no_candidate", "session_account_changed", []))
+        self.p.write("one.json", '{"limits":{"account":"original","remaining":1}}')
+        restored = client.call(resume, api=api)
+        self.assertEqual((restored["outcome"], restored["session"], restored["instance"]),
+                         ("done", first["session"], "one"))
+
+    def test_priority_belongs_to_the_tag(self):
+        """opus first for high, astra first for review; each takes the other's place while it is limited."""
+        self.models = {"opus": {"tags": {"high": 10, "review": 20}, "runs_on": {"demo": self.binding}},
+                       "astra": {"tags": {"review": 10, "high": 20}, "runs_on": {"second": self.binding}}}
+
+        def picked(tag, claude, codex):
+            api = self.configure({f"claude-{claude}": self.instance(f"claude-{claude}", claude),
+                                  f"codex-{codex}": dict(self.instance(f"codex-{codex}", codex), type="second")})
+            r = client.call(dict(self.config, model_tag=tag), api=api)
+            return r["instance"].partition("-")[0], r["model"]
+
+        self.assertEqual(picked("high", 1, 1), ("claude", "opus"))
+        self.assertEqual(picked("review", 1, 1), ("codex", "astra"))
+        self.assertEqual(picked("review", 1, 0), ("claude", "opus"))  # astra limited: opus reviews
+        self.assertEqual(picked("high", 0, 1), ("codex", "astra"))  # opus limited: astra writes
+
+    def test_listed_tags_rank_alike_and_too_many_tags_are_refused(self):
+        self.models["listed"] = {"tags": ["high"], "runs_on": {"demo": self.binding}}
+        self.assertEqual(registry.Registry(self.configure({"one": self.instance("one", 1)})).priority("listed", "high"),
+                         100)
+        self.models["many"] = {"tags": {f"t{i}": i for i in range(33)}, "runs_on": {"demo": self.binding}}
+        with self.assertRaisesRegex(Exception, "up to 32 tags"):
+            registry.Registry(self.configure({"one": self.instance("one", 1)}))
 
     def test_expired_reset_and_clock_rollback_force_a_fresh_poll(self):
         api = self.configure({"one": self.instance("one", 0.5)})
@@ -251,6 +300,163 @@ class Calls(TestCase):
                 machine.save(state)
             self.assertEqual(client.call(self.config, api=api)["outcome"], "done")
         self.assertEqual((self.p.root / "one.poll").read_text().splitlines(), ["poll", "poll"])
+
+    def test_client_result_carries_short_why_for_busy_limit_and_unmatched_tags(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(minute=5, second=0, microsecond=0)
+        limited_api = self.configure({"one": self.instance("one", limits={"resets_at": reset.isoformat()})})
+        limited = client.call(self.config, api=limited_api)
+        self.assertEqual((limited["outcome"], limited["free_at"], limited["why"]),
+                         ("no_candidate", reset.isoformat(), f"limit until {reset.strftime('%H:%M')}"))
+        api = self.configure({"matt-flow": self.instance("matt-flow", 1)})
+        job = client.normalize(self.config, self.p.root)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "holder")
+            self.assertEqual(answer["chosen"], ["matt-flow", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            busy = client.call(self.config, api=api)
+            self.assertEqual((busy["outcome"], busy["free_at"], busy["why"]),
+                             ("no_candidate", None, "busy: matt-flow 1/1 (max_parallel)"))
+        unmatched = client.call(dict(self.config, agent_tags=["matt-flow"]), api=api)
+        self.assertEqual((unmatched["outcome"], unmatched["free_at"], unmatched["why"]),
+                         ("no_candidate", None, "no instance has tags matt-flow"))
+        hit = {"kind": "limit", "resets_at": reset.isoformat()}
+        limited_api = self.configure({"hit": self.instance("hit", .9, classification=hit)})
+        waited = client.call(self.config, api=limited_api)
+        self.assertEqual((waited["outcome"], waited["free_at"], waited["why"]),
+                         ("limited_wait", reset.isoformat(), f"limit until {reset.strftime('%H:%M')}"))
+        both_api = self.configure({"a-busy": self.instance("a-busy", 1),
+                                   "b-limit": self.instance("b-limit", limits={"resets_at": reset.isoformat()})})
+        job = client.normalize(self.config, self.p.root)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(both_api, job, "both-holder")
+            self.assertEqual(answer["chosen"], ["a-busy", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            both = client.call(self.config, api=both_api)
+            # the busy one may be free any moment: the other's quota date is not the time to ask again
+            self.assertEqual((both["outcome"], both["free_at"], both["why"]),
+                             ("no_candidate", None, f"limit: b-limit until {reset.strftime('%H:%M')}; "
+                                              "busy: a-busy 1/1 (max_parallel)"))
+
+    def test_resume_combines_source_and_alternative_reasons_and_dedupes_models(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(minute=5, second=0, microsecond=0)
+        clock = reset.strftime("%H:%M")
+        job = client.normalize(self.config, self.p.root)
+        api = self.configure({"a": self.instance("a", .9),
+                              "b": self.instance("b", limits={"resets_at": reset.isoformat()})})
+        first = client.call(self.config, api=api)
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "a"))
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "resume-holder")
+            self.assertEqual(answer["chosen"], ["a", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            follow = client.call(dict(self.config, session=first["session"]), api=api)
+            self.assertEqual((follow["outcome"], follow["free_at"], follow["why"]),
+                             ("no_candidate", None,
+                              f"limit: b until {clock}; busy: a 1/1 (max_parallel)"))
+
+        # Both full: neither named reason is lost merely because it has no release time.
+        api = self.configure({"c": self.instance("c", .9), "d": self.instance("d", .8)})
+        first = client.call(self.config, api=api)
+        with ExitStack() as leases:
+            for name in ("holder-c", "holder-d"):
+                channel, answer = self.decide_call(api, job, name)
+                self.assertEqual(answer["chosen"][0], name[-1])
+                leases.enter_context(channel.lease(answer["key"]))
+            follow = client.call(dict(self.config, session=first["session"]), api=api)
+            self.assertEqual((follow["outcome"], follow["free_at"], follow["why"]),
+                             ("no_candidate", None,
+                              "busy: c 1/1 (max_parallel), d 1/1 (max_parallel)"))
+
+        # Two matching models on one full instance are one named reason, not two.
+        models = {**self.models, "other": {"tags": {"high": 1}, "runs_on": {"demo": self.binding}}}
+        api = self.configure({"m": self.instance("m", 1)}, models)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "model-holder")
+            self.assertEqual(answer["chosen"][0], "m")
+            leases.enter_context(channel.lease(answer["key"]))
+            busy = client.call(self.config, api=api)
+            self.assertEqual((busy["outcome"], busy["why"]),
+                             ("no_candidate", "busy: m 1/1 (max_parallel)"))
+        fact = {"name": "m", "reasons": ["limit"], "problem": None, "busy": None, "reserved_at": None}
+        times = [datetime(2030, 1, 1, 14, 5, tzinfo=timezone.utc),
+                 datetime(2030, 1, 1, 14, 5, tzinfo=timezone.utc),
+                 datetime(2030, 1, 1, 15, 0, tzinfo=timezone.utc)]
+        self.assertEqual(selection.explain([{**fact, "limit_at": at} for at in times]),
+                         "limit until 14:05, 15:00")
+
+    def test_resume_pinned_session_and_limit_exit_keep_only_their_own_named_reasons(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(minute=5, second=0, microsecond=0)
+        later = reset + timedelta(hours=1)
+        clock, later_clock = reset.strftime("%H:%M"), later.strftime("%H:%M")
+        job = client.normalize(self.config, self.p.root)
+
+        # Both limited: each limit keeps its instance name and its own reset.
+        api = self.configure({"e": self.instance("e", limits={"resets_at": reset.isoformat()}),
+                              "f": self.instance("f", limits={"resets_at": later.isoformat()})})
+        both = client.call(self.config, api=api)
+        self.assertEqual((both["outcome"], both["free_at"], both["why"]),
+                         ("no_candidate", reset.isoformat(), f"limit: e until {clock}, f until {later_clock}"))
+
+        # A hits its limit: the exit names only A, the reservation names B once, with no stale probe.
+        hit = {"kind": "limit", "resets_at": reset.isoformat()}
+        api = self.configure({"g": self.instance("g", .9, classification=hit),
+                              "h": self.instance("h", limits={"resets_at": later.isoformat()})})
+        waited = client.call(self.config, api=api)
+        self.assertEqual((waited["outcome"], waited["free_at"], waited["why"]),
+                         ("limited_wait", reset.isoformat(), f"limit: g until {clock}, h until {later_clock}"))
+
+        # A session pinned to i cannot move to j just because only j has the new tag.
+        api = self.configure({"i": self.instance("i", .9),
+                              "j": dict(self.instance("j", 1), tags=["matt-flow"])})
+        first = client.call(dict(self.config, agent_tags=["local", "work"]), api=api)
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "i"))
+        moved = client.call(dict(self.config, session=first["session"], agent_tags=["matt-flow"]), api=api)
+        self.assertEqual((moved["outcome"], moved["free_at"], moved["why"]),
+                         ("no_candidate", None, "session instance i does not match tags matt-flow"))
+
+    def test_wait_keeps_unconfirmed_rejected_network_and_modelless_reasons(self):
+        reset = datetime(2030, 1, 1, 14, 5, tzinfo=timezone.utc)
+        later = datetime(2030, 1, 1, 15, 0, tzinfo=timezone.utc)
+
+        def invocation():
+            return client.Invocation(mock.Mock(deadline=None), {}, None, {}, None)
+
+        inv = invocation()
+        inv.set_source({"why_reasons": [{"instance": "a", "reason": "limit", "until": reset.isoformat()}]})
+        inv.wait_until = reset.isoformat()
+        inv.add_source({"why_reasons": [{"instance": "b", "reason": "limit", "until": later.isoformat()}]})
+        inv.earliest_wait(later.isoformat())
+        self.assertEqual(inv.wait_until, reset.isoformat())
+        self.assertEqual(inv.wait_why(), "limit: a until 14:05, b until 15:00")
+
+        inv = invocation()
+        inv.set_source({"why_reasons": [{"instance": "a", "reason": "busy", "text": "a 1/1 (max_parallel)"}]})
+        inv.skipped.add("b")
+        inv.add_rejected("b", {"why_reasons": [{"instance": "b", "reason": "limit", "until": later.isoformat()}]})
+        inv.wait_until = later.isoformat()
+        inv.set_alternatives({"why": "", "why_reasons": []})
+        self.assertEqual(inv.wait_why(), "limit: b until 15:00; busy: a 1/1 (max_parallel)")
+
+        inv = invocation()
+        inv.set_alternatives({"why_reasons": [{"instance": "b", "reason": "limit", "until": later.isoformat()}]})
+        inv.network_until = {"a": reset.isoformat()}
+        self.assertEqual(inv.wait_why(), "limit: b until 15:00; network: a until 14:05")
+        inv.network_until = {"a": "2000-01-01T00:00:00Z"}
+        self.assertEqual(inv.wait_why(), "limit until 15:00")
+        self.assertEqual(inv.network_until, {})
+
+        command = stand_in(self.p, "plainmatch", "print('plain')")
+        api = self.configure({"plain": {"type": "script", "command": command, "home": str(self.p.home),
+                                        "tags": ["local", "work"]}},
+                             {"tagged": {"tags": {"high": 1}, "runs_on": {"script": {"model": "x"}}}})
+        none = client.call(self.config, api=api)
+        self.assertEqual((none["outcome"], none["free_at"], none["why"]),
+                         ("no_candidate", None, "no instance runs model tag high"))
+        first = client.call(dict(self.config, model_tag=None), api=api)
+        self.assertEqual((first["outcome"], first["instance"]), ("done", "plain"))
+        pinned = client.call(dict(self.config, session=first["session"]), api=api)
+        self.assertEqual((pinned["outcome"], pinned["free_at"], pinned["why"]),
+                         ("no_candidate", None, "session instance plain has no model with tag high"))
 
     def test_health_threshold_reservation_and_first_release(self):
         future = datetime.now(timezone.utc) + timedelta(hours=2)
@@ -563,7 +769,7 @@ def start(inst, model, call):
         result = client.call(dict(job, cwd=str(other.root)), api=api)
         self.assertEqual((result["outcome"], result["error"], result["hops"]), ("failed", "EchoError", []))
         event = next(e for e in self.events() if e["event"] == "worktree")
-        self.assertEqual((Path(event["root"]), event["in_git"]), (other.root, True))
+        self.assertEqual((Path(event["root"]).resolve(), event["in_git"]), (other.root.resolve(), True))
         self.assertIn("worktree of the calling clone", result["reason"])
         self.assertEqual(self.events()[-1]["result"]["reason"], result["reason"])
 
@@ -634,6 +840,15 @@ def start(inst, model, call):
             return
         with channel.lease(answer["key"]):
             yield tuple(answer["chosen"]), channel, answer["key"]
+
+    def decide_call(self, api, job, name):
+        info = {"call": name, "session": name, "task": 7, "unit": None,
+                "project": str(api.project.common_dir)}
+        channel = client.Channel(api, info)
+        log = str(self.p.root / (name + ".log"))
+        channel.event("call", config={"log": log})
+        _, answer = client.decide(channel, dict(job, log=log))
+        return channel, answer
 
     def test_dead_socket_with_live_pid_cannot_discard_offline_preparation(self):
         api = self.configure({"one": self.instance("one", .8)})
@@ -794,7 +1009,7 @@ def start(inst, model, call):
 
     def test_handoff_claim_keeps_filters_even_when_the_same_model_has_both_tags(self):
         instances = {"x": self.instance("x", .9), "y": self.instance("y", .6)}
-        self.models["base"]["tags"].append("low")
+        self.models["base"]["tags"]["low"] = 2
         api = self.configure(instances)
         info = {"call": "a", "task": 7, "unit": None, "session": "a", "project": str(api.project.common_dir)}
         job = client.normalize(self.config, self.p.root)
@@ -1086,6 +1301,39 @@ def start(inst, model, call):
         with machine.store.lock():
             self.assertEqual(machine.read()["limits"]["one"], replacement)
 
+    def test_a_slow_custom_check_given_up_on_is_stopped_with_its_children(self):
+        # A custom check runs in an isolated child: health under a caller's deadline, limits with no broker.
+        for stage, limit in (("health", {"timeout": 30}), ("limits", {})):
+            with self.subTest(stage=stage):
+                marker = self.p.tmp / (stage + ".hung")
+                adapter = self.p.write(stage + ".py", CUSTOM + f"""
+import os, subprocess, sys
+checked = {stage}
+
+def {stage}(inst):
+    marker = Path({str(marker)!r})
+    if inst["name"] == "one":
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        marker.with_suffix(".tmp").write_text(json.dumps([os.getpid(), child.pid]))
+        marker.with_suffix(".tmp").replace(marker)
+        time.sleep(60)
+    end = time.monotonic() + 20
+    while not marker.exists() and time.monotonic() < end:
+        time.sleep(.025)
+    return checked(inst)
+""")
+                api = self.configure({name: dict(self.instance(name), adapter=str(adapter), priority=rank)
+                                      for rank, name in enumerate(("one", "two"))})
+                with mock.patch.object(client.polling, "PATIENCE_SECONDS", .1):
+                    result = client.call(dict(self.config, **limit), api=api)
+                self.assertEqual((result["outcome"], result["instance"]), ("done", "two"), result)
+                pids = json.loads(marker.read_text())
+                end = time.monotonic() + 5
+                while any(map(client.process.birth, pids)) and time.monotonic() < end:
+                    time.sleep(.025)
+                self.assertEqual([bool(client.process.birth(pid)) for pid in pids], [False, False])
+
     def test_timeout_stops_a_custom_agents_child_in_a_shared_process_group(self):
         worker = self.p.write("worker.py", """import subprocess, sys, time
 from pathlib import Path
@@ -1116,7 +1364,7 @@ while not Path('release').exists():
     time.sleep(.025)
 Path('ended').touch()
 """)
-        one = {"type": "script", "command": cmd, "home": str(self.p.home), "tags": ["first"]}
+        one = {"type": "script", "command": cmd, "home": str(self.p.home), "tags": ["first"], "max_parallel": 1}
         api = self.configure({"one": one, "two": dict(one, tags=["second"])}, {})
         config = {"prompt_file": self.prompt, "log": str(self.p.root / "shared.log"), "agent_tags": ["first"],
                   "timeout": 12}
@@ -1231,7 +1479,8 @@ Path('wrapper.pid').write_text(str(os.getpid()))
 subprocess.Popen([sys.executable, 'descendant.py'], stdin=subprocess.DEVNULL,
                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 """)
-        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home)}}, {})
+        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home),
+                                      "max_parallel": 1}}, {})
         job = {"prompt_file": self.prompt, "timeout": 12}
         proc = subprocess.Popen(api.command("agents", "call", ["--config", str(self.p.write("job", json.dumps(job)))]),
                                 cwd=self.p.root, env=api.env(), stdout=subprocess.DEVNULL)
@@ -1269,7 +1518,8 @@ Path('running').touch()
 while not Path('release').exists():
     time.sleep(.025)
 """)
-        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home)}}, {})
+        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home),
+                                      "max_parallel": 1}}, {})
         config = {"prompt_file": self.prompt, "timeout": 15, "task": 7}
         path = self.p.write("call.json", json.dumps(config))
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1285,6 +1535,83 @@ while not Path('release').exists():
             finally:
                 self.p.write("release", "")
             self.assertEqual(first.result().returncode, 0)
+
+    def test_script_without_max_parallel_runs_two_calls_at_once(self):
+        cmd = stand_in(self.p, "both", """from pathlib import Path
+import sys, time
+name = sys.stdin.read().strip()
+Path("seen-" + name).touch()
+end = time.monotonic() + 30  # serialized calls never meet; this outlasts two CLI start-ups under load
+while not (Path("seen-a").exists() and Path("seen-b").exists()):
+    if time.monotonic() >= end:
+        sys.exit(1)
+    time.sleep(.025)
+print("ran-" + name)
+""")
+        api = self.configure({"one": {"type": "script", "command": cmd, "home": str(self.p.home)}}, {})
+        configs = {name: self.p.write("call-" + name + ".json", json.dumps(
+            {"prompt_file": str(self.p.write("prompt-" + name, name)), "task": 7, "timeout": 45}))
+            for name in ("a", "b")}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = {name: pool.submit(self.p.run, "agents", "call", "--config", str(path))
+                     for name, path in configs.items()}
+            results = {name: future.result() for name, future in calls.items()}
+        for name in ("a", "b"):
+            proc = results[name]
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            result = json.loads(proc.stdout)
+            self.assertEqual((result["outcome"], result["reply"]), ("done", "ran-" + name))
+
+    def test_instance_types_default_parallel_limits(self):
+        command = stand_in(self.p, "defaults", "print('defaults')")
+        api = self.configure({"script": {"type": "script", "command": command, "home": str(self.p.home)},
+                              "capped": {"type": "script", "command": command, "home": str(self.p.home),
+                                         "max_parallel": 2},
+                              "model": self.instance("model")})
+        status = self.p.run("agents", "status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        rows = json.loads(status.stdout)
+        self.assertEqual({name: row["max_parallel"] for name, row in rows.items()},
+                         {"script": None, "capped": 2, "model": 1})
+
+    def test_script_without_max_parallel_admits_many_calls_at_once(self):
+        command = stand_in(self.p, "many", "print('many')")
+        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home)}}, {})
+        job = client.normalize({"prompt_file": self.prompt, "task": 7, "tools": False}, self.p.root)
+        with ExitStack() as leases:
+            for index in range(5):
+                channel, answer = self.decide_call(api, job, "call" + str(index))
+                self.assertEqual(answer["chosen"], ["one", None])
+                leases.enter_context(channel.lease(answer["key"]))
+
+    def test_script_max_parallel_two_makes_the_third_call_busy(self):
+        command = stand_in(self.p, "capped", "print('capped')")
+        api = self.configure({"one": {"type": "script", "command": command, "home": str(self.p.home),
+                                      "max_parallel": 2}}, {})
+        job = client.normalize({"prompt_file": self.prompt, "task": 7, "tools": False}, self.p.root)
+        with ExitStack() as leases:
+            for index in range(2):
+                channel, answer = self.decide_call(api, job, "call" + str(index))
+                self.assertEqual(answer["chosen"], ["one", None])
+                leases.enter_context(channel.lease(answer["key"]))
+            channel, answer = self.decide_call(api, job, "third")
+            self.assertIsNone(answer["chosen"])
+            self.assertIsNone(answer["free_at"])
+        event = next(e for e in self.events(1) if e["event"] == "selection")
+        self.assertEqual([row["reasons"] for row in event["candidates"]], [["busy"]])
+
+    def test_model_instance_without_max_parallel_still_admits_one(self):
+        api = self.configure({"one": self.instance("one", .8)})
+        job = client.normalize(self.config, self.p.root)
+        with ExitStack() as leases:
+            channel, answer = self.decide_call(api, job, "first")
+            self.assertEqual(answer["chosen"], ["one", "base"])
+            leases.enter_context(channel.lease(answer["key"]))
+            channel, answer = self.decide_call(api, job, "second")
+            self.assertIsNone(answer["chosen"])
+            self.assertIsNone(answer["free_at"])
+        event = next(e for e in self.events(1) if e["event"] == "selection")
+        self.assertEqual([row["reasons"] for row in event["candidates"]], [["busy"]])
 
 
 HANDOFF = CUSTOM + r'''
@@ -1379,12 +1706,22 @@ if mode == "start" and name == "x":
             time.sleep(.025)
 if mode == "note" and config.get("ignore"):
     time.sleep(30)
+if mode == "note" and config.get("note_linger"):
+    Path(name + ".slow_probe").touch()
+    time.sleep(30)
 if mode == "resume" and config.get("slow_refusal"):
     time.sleep(1)
     sys.exit(1)
 if mode == "start" and config.get("start_failure"):
     sys.exit(1)
 """
+
+# a call cut while a hook hangs (60 s): it outlasts the worker run and the hook's spawn before the hang on a loaded
+# machine (10 s ran out before the export hook started), under the workers' 30 s hangs and half the hooks' 60 s
+HANG_DEADLINE = 25
+# a whole call's safety net (several hops, each a few process spawns; 14 s ran out under a full suite's load), under
+# the workers' 30 s hangs: a linger or note bound that breaks still fails the call instead of waiting the hang out
+CALL_DEADLINE = 25
 
 
 class Handoffs(TestCase):
@@ -1394,7 +1731,7 @@ class Handoffs(TestCase):
         self.p = self.project(units=["agents"], files={"tracked": "baseline"})
         self.p.write("worker.py", WORKER)
         self.job = {"task": 7, "tools": True, "message": "initial input", "agent_tags": ["local", "work"],
-                    "model_tag": "high", "prompt_file": str(self.p.write("task", "private prompt")), "timeout": 14}
+                    "model_tag": "high", "prompt_file": str(self.p.write("task", "private prompt")), "timeout": CALL_DEADLINE}
 
     def configure(self, entries, extra="", **settings):
         adapter = self.p.write("agent.py", HANDOFF + extra)
@@ -1509,6 +1846,303 @@ def export(inst, session):
         self.assertIn("old task", self.rows[-1][-1])
         self.assertIn("handoff note:\nnote", self.rows[-1][-1])
         self.assertNotIn("interrupted", self.rows[-1][-1])
+
+    def test_custom_adapter_final_event_is_stopped_within_isolation(self):
+        self.configure({"x": {}}, extra="""
+def final_event(inst, log):
+    import os
+    log_event(inst, "final_event", os.getpid())
+    return Path(log).read_text().strip().startswith("start")
+""")
+        self.p.write("worker.py", "import time\nprint('start', flush=True)\ntime.sleep(30)\n")
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        probes = [row[2] for row in self.rows if row[1] == "final_event"]
+        self.assertTrue(probes)
+        self.assertNotIn(os.getpid(), probes)
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+
+    def test_completed_note_resume_lingers_and_is_stopped_after_grace(self):
+        self.configure({"x": {"live": True, "note_linger": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return Path(log).read_text().strip().endswith("note")
+""", note_seconds=10)  # headroom for the hook host's and the worker's spawns: the answer, not the budget, ends it
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertIn("private progress", self.rows[-1][-1])
+        events = [e["event"] for e in self.events]
+        self.assertIn("lingered_after_answer", events)
+        self.assertNotIn("note_timeout", events)
+
+    def test_note_deadline_earlier_than_grace_still_times_out(self):
+        self.configure({"x": {"live": True, "note_linger": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return Path(log).read_text().strip().endswith("note")
+""", note_seconds=1)
+        with mock.patch.object(supervision, "LINGER_SECONDS", 5):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        events = [e["event"] for e in self.events]
+        self.assertIn("note_timeout", events)
+        self.assertNotIn("lingered_after_answer", events)
+        note, = [e for e in self.events if e["event"] == "note_finished"]
+        self.assertFalse(note["written"])
+
+    def test_completed_live_notification_lingering_is_stopped_after_grace(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+
+
+def notify(inst, session, command):
+    with Path(inst["_call"]["log"]).open("a") as out:
+        out.write("answer\\n")
+""", note_seconds=10)
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
+        events = [e["event"] for e in self.events]
+        self.assertIn("lingered_after_answer", events)
+        self.assertNotIn("note_timeout", events)
+
+    def test_a_stop_that_outlasts_the_note_budget_keeps_the_answer(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+
+
+def notify(inst, session, command):
+    with Path(inst["_call"]["log"]).open("a") as out:
+        out.write("answer\\n")
+""", note_seconds=30)
+        event = supervision.Supervisor.event
+
+        def stopped_late(supervisor, name, **fields):
+            if name == "lingered_after_answer":  # written right after the stop: it took the rest of the budget
+                supervisor.note.deadline = time.monotonic()
+            event(supervisor, name, **fields)
+
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2), \
+                mock.patch.object(supervision.Supervisor, "event", stopped_late):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
+        events = [e["event"] for e in self.events]
+        self.assertIn("lingered_after_answer", events)
+        self.assertNotIn("note_failed", events)
+
+    def test_final_answer_during_reservation_releases_the_grant(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+""")
+        self.p.write("worker.py", """
+from pathlib import Path
+import time
+print("start", flush=True)
+while not Path("reserve_started").exists():
+    time.sleep(.01)
+print("answer", flush=True)
+Path("answer_written").touch()
+time.sleep(30)
+""")
+        original = client.Invocation.reserve
+        reserve_started, answered = self.p.root / "reserve_started", self.p.root / "answer_written"
+
+        def slow_reserve(invocation, source, key):
+            reserve_started.touch()
+            end = time.monotonic() + 5
+            while not answered.exists() and time.monotonic() < end:
+                time.sleep(.01)
+            return original(invocation, source, key)
+
+        with mock.patch.object(client.Invocation, "reserve", slow_reserve), \
+                mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        events = [e["event"] for e in self.events]
+        self.assertLess(events.index("reservation_released"), events.index("lingered_after_answer"))
+        self.assertNotIn("note_requested", events)
+        self.assertFalse(any(row[0] == "y" for row in self.rows))
+
+    def test_answer_timer_is_not_lost_to_a_probe_at_the_grace_boundary(self):
+        self.configure({"x": {}}, extra="""
+def final_event(inst, log):
+    marker = Path(inst["home"]).with_suffix(".final_calls")
+    calls = marker.read_text() if marker.exists() else ""
+    marker.write_text(calls + "x")
+    if calls:
+        time.sleep(.4)
+    return "answer" in Path(log).read_text()
+""", active_poll_seconds=1)
+        self.p.write("worker.py", """
+import time
+print("answer", flush=True)
+time.sleep(30)
+""")
+        with mock.patch.object(supervision, "LINGER_SECONDS", 1):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        self.assertEqual(len((self.p.root / "x.final_calls").read_text()), 2)
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+
+    def test_note_inspection_is_bounded_by_the_early_note_deadline(self):
+        self.configure({"x": {"live": True, "note_linger": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    marker = Path(inst["home"]).with_suffix(".slow_probe")
+    if marker.exists():
+        marker.unlink()
+        time.sleep(5)
+    return False
+""", note_seconds=2)
+        with mock.patch.object(supervision, "LINGER_SECONDS", 5):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        note_start = [e for e in self.events if e["event"] == "start" and e["instance"] == "x"][-1]
+        timeout = next(e for e in self.events if e["event"] == "note_timeout")
+        elapsed = (datetime.fromisoformat(timeout["at"]) - datetime.fromisoformat(note_start["at"])).total_seconds()
+        self.assertLess(elapsed, 3)
+        events = [e["event"] for e in self.events]
+        self.assertIn("note_timeout", events)
+        self.assertIn("observation_failed", events)
+        self.assertNotIn("lingered_after_answer", events)
+
+    def test_one_off_snapshot_error_does_not_stop_the_running_cli(self):
+        self.configure({"x": {}}, active_poll_seconds=1)
+        self.p.write("worker.py", """
+from pathlib import Path
+import time
+Path("raise_snapshot").touch()
+time.sleep(1.6)
+Path("tracked").write_text("finished")
+""")
+        original = client.Channel.snapshot
+
+        def flaky(channel):
+            marker = self.p.root / "raise_snapshot"
+            if marker.exists():
+                marker.unlink()
+                raise OSError("one-off")
+            return original(channel)
+
+        with mock.patch.object(client.Channel, "snapshot", flaky):
+            result = self.invoke()
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
+        self.assertEqual((self.p.root / "tracked").read_text(), "finished")
+        failures = [e for e in self.events if e["event"] == "observation_failed"]
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["reason"], "OSError")
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_custom_popen_start_new_session_group_is_stopped_after_leader_exit(self):
+        self.configure({"x": {}}, extra="""
+import subprocess, sys
+def start(inst, model, call):
+    with open(call["log"], "w") as out:
+        proc = subprocess.Popen([sys.executable, "orphan.py"], cwd=call["cwd"], stdout=out,
+                                start_new_session=True)
+    return proc, "orphan-id"
+
+
+def resume(inst, model, session, message):
+    return start(inst, model, inst["_call"])
+
+
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+""")
+        self.p.write("orphan.py", """
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+Path("child.pid").write_text(str(child.pid))
+time.sleep(.1)
+print("answer", flush=True)
+""")
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"], result["code"]), ("done", ["x"], 0))
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+        pid = int((self.p.root / "child.pid").read_text())
+        end = time.monotonic() + 3
+        while client.process.birth(pid) is not None and time.monotonic() < end:
+            time.sleep(.025)
+        self.assertIsNone(client.process.birth(pid))
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_failing_wrapper_with_lingering_child_keeps_failure_status(self):
+        self.configure({"x": {}}, extra="""
+import subprocess, sys
+def start(inst, model, call):
+    with open(call["log"], "w") as out:
+        proc = subprocess.Popen([sys.executable, "orphan.py"], cwd=call["cwd"], stdout=out,
+                                start_new_session=True)
+    return proc, "orphan-id"
+
+
+def resume(inst, model, session, message):
+    return start(inst, model, inst["_call"])
+
+
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+""")
+        self.p.write("orphan.py", """
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+Path("child.pid").write_text(str(child.pid))
+time.sleep(.1)
+print("answer", flush=True)
+sys.exit(1)
+""")
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["code"]), ("failed", 1))
+        self.assertIn("lingered_after_answer", [e["event"] for e in self.events])
+        pid = int((self.p.root / "child.pid").read_text())
+        end = time.monotonic() + 3
+        while client.process.birth(pid) is not None and time.monotonic() < end:
+            time.sleep(.025)
+        self.assertIsNone(client.process.birth(pid))
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_dead_leader_tool_after_note_timeout_is_not_forced_before_it_finishes(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return False
+
+
+def safe_point(inst, session):
+    return not Path(inst["home"]).with_name("tool_writing").exists()
+""", note_seconds=1)
+        self.p.write("worker.py", """
+import json, subprocess, sys, time
+from pathlib import Path
+name, mode = sys.argv[1:]
+config = json.loads(Path(name + ".json").read_text())
+if mode == "note":
+    Path("tool_writing").touch()
+    subprocess.Popen([sys.executable, "tool.py"])
+    time.sleep(.1)
+    sys.exit(0)
+print(mode, flush=True)
+if mode == "start" and name == "x" and config.get("live"):
+    while not Path("stop").exists():
+        time.sleep(.025)
+""")
+        self.p.write("tool.py", """
+import time
+from pathlib import Path
+time.sleep(2)
+Path("tracked").write_text("tool finished")
+Path("tool_writing").unlink()
+""")
+        result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x", "y"]))
+        self.assertEqual((self.p.root / "tracked").read_text(), "tool finished")
+        self.assertIn("note_timeout", [e["event"] for e in self.events])
 
     def test_slow_resume_refusal_then_failed_clean_start_preserves_source_for_z(self):
         self.configure({"x": {"live": True}, "y": {"slow_refusal": True, "start_failure": True}, "z": {}})
@@ -1687,7 +2321,7 @@ def health(inst):
 """)
         self.p.write("worker.py", "import os\nfrom pathlib import Path\n"
                      'Path("source.pid").write_text(str(os.getpid()))\n' + WORKER)
-        result = self.invoke(timeout=4)
+        result = self.invoke(timeout=HANG_DEADLINE)
         self.assertEqual((result["code"], result["outcome"]), (client.process.TIMEOUT_CODE, "failed"))
         for path in ("health.pid", "source.pid"):
             self.assertIsNone(client.process.birth(int((self.p.root / path).read_text())))
@@ -1713,7 +2347,7 @@ def notify(inst, session, command):
     Path(inst["home"]).with_suffix(".pid").write_text(str(__import__("os").getpid()))
     time.sleep(60)
 """, note_seconds=2)
-        result = self.invoke()
+        result = self.invoke(timeout=30)  # under the hang (60 s), over both hops: the note budget must cut it
         self.assertEqual((result["outcome"], result["instance"]), ("done", "y"))
         self.assertIn("interrupted", self.rows[-1][-1])
         self.assertIsNone(client.process.birth(int((self.p.root / "x.pid").read_text())))
@@ -1726,7 +2360,7 @@ def export(inst, session):
     Path(inst["home"]).with_suffix(".pid").write_text(str(__import__("os").getpid()))
     time.sleep(60)
 """)
-        result = self.invoke(timeout=4)
+        result = self.invoke(timeout=HANG_DEADLINE)
         self.assertEqual((result["outcome"], result["code"]), ("failed", client.process.TIMEOUT_CODE))
         self.assertNotIn("free_at", result)
         self.assertIsNone(client.process.birth(int((self.p.root / "x.pid").read_text())))
@@ -1741,7 +2375,7 @@ def import_(inst, history):
         first = self.invoke()
         self.p.write("x.json", '{"limits":{"remaining":0}}')
         with mock.patch.object(selection, "now", return_value=selection.now() + timedelta(seconds=2)):
-            result = self.invoke(session=first["session"], timeout=4)
+            result = self.invoke(session=first["session"], timeout=HANG_DEADLINE)
         self.assertEqual((result["outcome"], result["code"]), ("failed", client.process.TIMEOUT_CODE))
         self.assertIsNone(client.process.birth(int((self.p.root / "y.pid").read_text())))
         self.assertEqual(self.machine.session(first["session"], {})["instance"], "x")
@@ -2243,8 +2877,10 @@ def opened(inst, session, log):
     def test_target_disappears_or_cannot_launch_and_selection_reuses_the_note(self):
         self.configure({"x": {"live": True}, "y": {"disappear": True},
                         "z": {"broken": True}, "last": {}})
-        result = self.invoke()
+        # Two extra isolated import and revalidation rounds before the successful handoff.
+        result = self.invoke(timeout=2 * CALL_DEADLINE)
         self.assertEqual((result["outcome"], result["instance"]), ("done", "last"))
+        self.assertEqual([r[0] for r in self.rows if r[1] == "resume"], ["z", "last"])
         self.assertEqual(sum(r[1] == "note" for r in self.rows), 1)
         self.assertIn("private progress", self.rows[-1][-1])
         self.assertEqual([e["instance"] for e in self.events if e["event"] == "reserved"], ["y", "z", "last"])
@@ -2329,7 +2965,7 @@ def export(inst, session):
         settings = self.p.home / "settings.json"
         doc = json.loads(settings.read_text())
         models = doc["agents"]["models"]
-        models["small"] = {"tags": ["low"], "priority": 1, "runs_on": {"low": models["m"]["runs_on"].pop("low")}}
+        models["small"] = {"tags": {"low": 1}, "runs_on": {"low": models["m"]["runs_on"].pop("low")}}
         settings.write_text(json.dumps(doc))
         self.api = self.p.api("agents")
         result = self.invoke()
@@ -2774,7 +3410,8 @@ def start(inst, model, call):
                 other = peer.run("agents", "call", "--config", "-", input=json.dumps(self.job),
                                  env={"ECHO_HOME": str(self.p.home)})
                 blocked = json.loads(other.stdout)
-                self.assertEqual((blocked["outcome"], blocked["free_at"]), ("no_candidate", target["expires_at"]))
+                # x is only busy: it may be free before y's reservation ends
+                self.assertEqual((blocked["outcome"], blocked["free_at"]), ("no_candidate", None))
                 decision, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
                 self.assertEqual(decision["task"], info["task"])
                 self.assertNotEqual(decision["project"], info["project"])
@@ -3170,30 +3807,68 @@ def limits(inst):
         self.hang_first_probe()
         self.gate.touch()
         poller = self.machine.poller = broker.Poller(self.api, self.machine, Event())
-        probes = []
+        chosen = []
 
         def exchange(address, request):
             reply = self.machine.dispatch(request, broker=123)
             if request["op"] == "admit":
-                self.assertEqual(reply["chosen"], ["y", "m"])
-                probe = json.loads(self.probe_marker.read_bytes())
-                self.assert_probe_stopped(probe)
-                probes.append(probe)
-                self.assertFalse(poller.flights)
+                chosen.append(reply["chosen"])
             return reply
 
         with mock.patch.object(transport, "discover", return_value={"version": 2}), \
                 mock.patch.object(transport, "exchange", side_effect=exchange), \
                 mock.patch.object(client.polling, "PROBE_TIMEOUT", 4):
             answer = client.call(self.job, api=self.api)
+            # The decision need not wait for the hung probe. The probe still ends at its own bound.
+            self.until(lambda: not poller.flights)
+        self.assertEqual(chosen, [["y", "m"]])
         self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))
-        probe, = probes
-        self.assert_probe_stopped(probe)
-        self.assertFalse(poller.flights)
+        self.assert_probe_stopped(json.loads(self.probe_marker.read_bytes()))
+
+        def failures():
+            return [e for e in self.machine.journal(None, None, 10) if e["event"] == "poll_failed"]
+
+        self.until(failures)  # recorded just after the flight ends
+        failure, = failures()
+        self.assertEqual(failure["instance"], "x")
+        self.assertIn("TimeoutError", failure["reason"])
         selection_event, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
         self.assertEqual(selection_event["broker"], 123)
         x, = [r for r in selection_event["candidates"] if r["instance"] == "x"]
-        self.assertIn("TimeoutError", x["detail"])
+        # Refused as still running, or with the probe's own failure when that came first.
+        self.assertRegex(x["detail"], "quota probe timed out|TimeoutError")
+
+    def test_a_slow_poll_does_not_hold_back_a_ready_instance_and_publishes_later(self):
+        adapter = self.p.write("slow.py", CUSTOM + """
+def limits(inst):
+    release = Path(inst["home"]).with_suffix(".release")
+    end = time.monotonic() + 20
+    while not release.exists() and time.monotonic() < end:
+        time.sleep(.05)
+    return {"remaining": .5}
+""")
+        self.settings["instances"]["x"]["adapter"] = str(adapter)
+        (self.p.home / "settings.json").write_text(json.dumps({"agents": self.settings}), encoding="utf-8")
+        poller = self.machine.poller = broker.Poller(self.api, self.machine, Event())
+        waiting = []
+        self.gate.touch()  # the agent may answer as soon as it starts
+
+        def exchange(address, request):
+            if request["op"] != "admit":
+                return self.machine.dispatch(request, broker=123)
+            # Only the broker is short of patience: the client's own check before it must offer both instances.
+            with mock.patch.object(client.polling, "PATIENCE_SECONDS", .5):
+                reply = self.machine.dispatch(request, broker=123)
+            waiting.append((reply["chosen"], bool(poller.flights)))
+            (self.p.root / "x.release").touch()
+            return reply
+
+        with mock.patch.object(transport, "discover", return_value={"version": 2}), \
+                mock.patch.object(transport, "exchange", side_effect=exchange):
+            answer = client.call(self.job, api=self.api)
+        self.assertEqual(waiting, [(["y", "m"], True)])
+        self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))
+        self.until(lambda: self.state()["limits"].get("x", {}).get("remaining") == .5)
 
     def test_active_polling_is_faster_and_remote_instances_are_never_probed(self):
         adapter = Path(self.settings["instances"]["x"]["adapter"])
@@ -3386,12 +4061,13 @@ def session_binding(inst):
 
 
 FAKE = r"""
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 
 kind, *args = sys.argv[1:]
 home = Path(os.environ[{"codex": "CODEX_HOME", "opencode": "XDG_DATA_HOME", "claude": "CLAUDE_CONFIG_DIR"}[kind]])
-assert home == Path(__file__).parent.parent / ("account-" + kind)
+# The registry resolves the home, including Windows short names in the temporary root.
+assert home == (Path(__file__).parent.parent / ("account-" + kind)).resolve()
 if os.environ.get("CHECK_ACCOUNT"):
     for key in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
         assert key not in os.environ
@@ -3406,7 +4082,26 @@ def check_session(initial_flag, resume_flag):
 
 
 def emit(**event):
+    if "type" in event and (pidfile := os.environ.pop("FAKE_CLI_PIDFILE", None)):
+        Path(pidfile).write_text(str(os.getpid()))
     print(json.dumps(event), flush=True)
+
+
+def after_answer():
+    if orphan := os.environ.get("FAKE_CLI_ORPHAN"):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        Path(orphan).write_text(str(child.pid))
+        return
+    if delay := os.environ.get("FAKE_CLI_LINGER"):
+        time.sleep(float(delay))
+
+if args[0] in ("auth", "login", "models"):
+    time.sleep(float(os.environ.get("FAKE_SLOW_" + kind.upper(), 0)))
+    if os.environ.get("FAKE_HANG") in (kind, args[0]):
+        # A .cmd or shell shim leaves the real CLI as a descendant which holds the output open.
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        Path(__file__).with_name("hung.pid").write_text(str(child.pid))
+        time.sleep(60)
 
 if args[0] == "auth":
     if kind == "claude":
@@ -3415,6 +4110,8 @@ if args[0] == "auth":
         assert "--standalone" in args
         accounts = [{"id": "test", "connections": [{"type": "credential", "label": "work", "id": "a"}]}]
         print(os.environ.get("FAKE_CONNECTIONS") or json.dumps(accounts))
+elif args[0] == "models":
+    print(os.environ.get("FAKE_MODELS", ""))
 elif args[0] == "login":
     assert args[1] == "status"
 elif args[0] == "app-server":
@@ -3458,15 +4155,29 @@ elif os.environ.get("FAKE_CLI_ERROR"):
     print(os.environ["FAKE_CLI_ERROR"])
     sys.exit(1)
 elif os.environ.get("FAKE_CLI_EVENT"):
-    print(os.environ["FAKE_CLI_EVENT"])
+    print(os.environ["FAKE_CLI_EVENT"], flush=True)
+    after_answer()
 elif kind == "claude":
     check_session("--session-id", "--resume")
-    assert args[args.index("--tools") + 1] == "" and "stream-json" in args
+    if "--tools" in args:
+        assert args[args.index("--tools") + 1] == ""
+    else:
+        assert "--dangerously-skip-permissions" in args
+    assert "stream-json" in args
+    denied = args[args.index("--disallowedTools") + 1:]
+    assert denied == ["ScheduleWakeup", "CronCreate", "CronDelete", "Monitor", "RemoteTrigger"], denied
     emit(type="rate_limit_event", rate_limit_info={"status": "allowed", "utilization": .4,
                                                  "resetsAt": int(time.time()) + 1800})
     emit(type="result", result=sys.stdin.read().strip())
+    after_answer()
 elif kind == "codex":
     assert "--json" in args and "native" in args
+    tools = "--dangerously-bypass-approvals-and-sandbox" in args
+    if not tools:
+        assert args[args.index("-s") + 1] == "read-only" and "--ignore-user-config" in args
+        assert args[args.index("shell_tool") - 1] == "--disable" and 'web_search="disabled"' in args
+    with Path(__file__).with_name("codex.modes").open("a") as out:
+        print("tools" if tools else "read-only", file=out)
     if native.exists():
         assert args[args.index("resume") + 1] == native.read_text()
     else:
@@ -3474,12 +4185,20 @@ elif kind == "codex":
     emit(type="thread.started", thread_id="server-thread")
     emit(type="item.completed", item={"type": "agent_message", "text": sys.stdin.read().strip()})
     emit(type="turn.completed")
+    after_answer()
 else:
     check_session("--session", "--session")
-    assert "--standalone" in args and args[args.index("-m") + 1] in ("native#high", "test/native#high")
+    assert "--standalone" in args and args[args.index("-m") + 1] in ("native#high", "test/native#high", "go/native#high",
+                                                                        "opencode-go/native#high")
     assert "--auto" in args and args[args.index("--format") + 1] == "json"
+    agent = args[args.index("--agent") + 1] if "--agent" in args else ""
+    if agent:
+        assert json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])["agent"][agent]["permission"] == {"*": "deny"}
+    with Path(__file__).with_name("opencode.agents").open("a") as out:
+        print(agent or "-", file=out)
     emit(type="text", part={"text": Path(args[args.index("-f") + 1]).read_text()})
     emit(type="step_finish", part={"reason": "stop"})
+    after_answer()
 """
 
 
@@ -3696,6 +4415,75 @@ class FakeCLI(TestCase):
                 self.assertTrue(target.safe_point(dest, imported))
                 self.assertIn("second", Path(target.export(dest, imported)).read_text())
 
+    def test_claude_disallows_tools_that_defer_work(self):
+        api = self.account("claude")
+        for tools in (False, True):
+            with self.subTest(tools=tools):
+                (self.p.root / "claude.session").unlink(missing_ok=True)
+                result = client.call(dict(self.job, tools=tools), api=api)
+                self.assertEqual(result["outcome"], "done", result)
+                self.assertEqual(result.get("reply"), "private prompt")
+
+    def test_every_cli_is_stopped_after_its_answer_lingers(self):
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            for kind in ("claude", "codex", "opencode"):
+                with self.subTest(kind=kind):
+                    api = self.account(kind)
+                    pidfile = self.p.root / (kind + ".pid")
+                    env = {"FAKE_CLI_LINGER": "30", "FAKE_CLI_PIDFILE": str(pidfile)}
+                    started = time.monotonic()
+                    result = client.call(dict(self.job, env=env), api=api)
+                    self.assertLess(time.monotonic() - started, 8)
+                    pid = int(pidfile.read_text())
+                    while client.process.birth(pid) is not None and time.monotonic() - started < 8:
+                        time.sleep(.025)
+                    self.assertIsNone(client.process.birth(pid))
+                    self.assertEqual((result["outcome"], result["code"]), ("done", 0), result)
+                    self.assertEqual(self.answer(result), "private prompt")
+                    events = client.Machine(api).journal(None, None, 1)
+                    self.assertEqual([e["instance"] for e in events
+                                      if e["event"] == "lingered_after_answer"], [kind])
+
+    def test_cli_that_exits_after_its_final_event_is_not_stopped(self):
+        with mock.patch.object(supervision, "LINGER_SECONDS", 2):
+            for kind in ("claude", "codex", "opencode"):
+                with self.subTest(kind=kind):
+                    api = self.account(kind)
+                    result = client.call(dict(self.job, env={"FAKE_CLI_LINGER": ".7"}), api=api)
+                    self.assertEqual((result["outcome"], self.answer(result)), ("done", "private prompt"))
+                    events = client.Machine(api).journal(None, None, 1)
+                    self.assertNotIn("lingered_after_answer", [e["event"] for e in events])
+
+    @__import__("unittest").skipUnless(os.name != "nt", "POSIX process groups")
+    def test_exited_wrapper_lingering_child_is_stopped_after_grace(self):
+        api = self.account("claude")
+        pidfile = self.p.root / "orphan.pid"
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            started = time.monotonic()
+            result = client.call(dict(self.job, env={"FAKE_CLI_ORPHAN": str(pidfile)}), api=api)
+            self.assertLess(time.monotonic() - started, 8)
+        self.assertEqual((result["outcome"], result["code"], result["reply"]),
+                         ("done", 0, "private prompt"), result)
+        pid = int(pidfile.read_text())
+        end = time.monotonic() + 3
+        while client.process.birth(pid) is not None and time.monotonic() < end:
+            time.sleep(.025)
+        self.assertIsNone(client.process.birth(pid))
+        events = client.Machine(api).journal(None, None, 1)
+        self.assertIn("lingered_after_answer", [e["event"] for e in events])
+
+    def test_final_error_event_that_lingers_still_classifies_as_failed(self):
+        api = self.account("claude")
+        event = json.dumps({"type": "result", "is_error": True, "result": "invalid argument"})
+        plain = client.call(dict(self.job, env={"FAKE_CLI_EVENT": event}), api=api)
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2):
+            lingering = client.call(dict(self.job, env={"FAKE_CLI_EVENT": event, "FAKE_CLI_LINGER": "30"}),
+                                    api=api)
+        self.assertEqual((lingering["outcome"], lingering["code"]), (plain["outcome"], plain["code"]))
+        self.assertEqual((lingering["outcome"], lingering["code"]), ("failed", 1))
+        events = client.Machine(api).journal(None, None, 1)
+        self.assertIn("lingered_after_answer", [e["event"] for e in events])
+
     def test_claude_requires_explicit_login_but_email_is_optional(self):
         api = self.account("claude")
         for auth in ({}, {"loggedIn": False}, {"loggedIn": "true"}, {"loggedIn": True, "authMethod": "none"}):
@@ -3872,18 +4660,33 @@ class FakeCLI(TestCase):
                 wait = client.call(self.job, api=api)
                 self.assertEqual((wait["outcome"], wait["free_at"]), ("no_candidate", stopped["free_at"]))
 
-    def test_no_tools_rejects_unsupported_start_and_resume_before_launch(self):
-        for kind in ("codex", "opencode"):
-            api = self.account(kind)
-            first = client.call(self.job, api=api)
-            self.assertEqual(first["outcome"], "done")
-            for session in (None, first["session"]):
-                with self.subTest(kind=kind, session=session):
-                    result = client.call(dict(self.job, tools=False, session=session), api=api)
-                    self.assertEqual((result["outcome"], result["hops"]), ("no_candidate", []))
-                    events = client.Machine(api).journal(None, None, 1)
-                    row, = next(e["candidates"] for e in events if e["event"] == "selection")
-                    self.assertIn("cannot disable all tools", row["detail"])
+    def test_codex_without_tools_runs_where_no_tool_can_act(self):
+        # 2026-12-21: codex refused every call without tools; its model keeps a fixed tool set, so the call runs
+        # read-only, without the user's config and with the code-running features off.
+        api = self.account("codex")
+        first = client.call(dict(self.job, tools=False), api=api)
+        self.assertEqual(first["outcome"], "done")
+        again = client.call(dict(self.job, tools=False, session=first["session"], message="follow up"), api=api)
+        self.assertEqual(again["outcome"], "done")
+        self.assertIn("follow up", again["reply"])
+        fake = Path(self.executables["codex"])
+        fake.with_name("codex.session").unlink()  # the fake takes a known session as a resume
+        self.assertEqual(client.call(self.job, api=api)["outcome"], "done")
+        self.assertEqual(fake.with_name("codex.modes").read_text().split(), ["read-only", "read-only", "tools"])
+
+    def test_opencode_without_tools_runs_as_an_agent_with_every_permission_denied(self):
+        # 2026-12-21: opencode refused every call without tools, so text tasks never reached a model it serves.
+        api = self.account("opencode")
+        first = client.call(dict(self.job, tools=False), api=api)
+        self.assertEqual(first["outcome"], "done")
+        again = client.call(dict(self.job, tools=False, session=first["session"], message="follow up"), api=api)
+        self.assertEqual(again["outcome"], "done")
+        self.assertIn("follow up", again["reply"])
+        fake = Path(self.executables["opencode"])
+        fake.with_name("opencode.session").unlink()  # the fake takes a known session as a resume
+        self.assertEqual(client.call(self.job, api=api)["outcome"], "done")
+        agents = fake.with_name("opencode.agents").read_text().split()
+        self.assertEqual(agents, [adapters.opencode.NO_TOOLS_AGENT] * 2 + ["-"])
 
     def test_zero_exit_needs_complete_protocol_even_for_an_empty_answer(self):
         for kind, incomplete in [("claude", '{"type":"result"}'), ("codex", '{"type":"turn.completed"}'),
@@ -3930,6 +4733,22 @@ class FakeCLI(TestCase):
         self.assertEqual(result["outcome"], "done")
         self.assertIsNone(client.Machine(api).read()["limits"]["codex"]["account"])
 
+    def test_another_provider_does_not_prove_a_login_change_on_the_session_provider(self):
+        api = self.account("opencode", "test/native")
+        first = client.call(self.job, api=api)
+        self.assertEqual(first["outcome"], "done", first)
+        settings = self.p.home / "settings.json"
+        config = json.loads(settings.read_text(encoding="utf-8"))
+        config["agents"]["models"]["other"] = {
+            "tags": ["high"], "runs_on": {"opencode": {"model": "other/native", "effort": "high"}}}
+        settings.write_text(json.dumps(config), encoding="utf-8")
+        for connections, changed in (([], False), ([{"id": "replacement"}], True)):
+            providers = [{"id": "test", "connections": connections}, {"id": "other", "connections": [{"id": "b"}]}]
+            job = dict(self.job, session=first["session"], env={"FAKE_CONNECTIONS": json.dumps(providers)})
+            result = client.call(job, api=api)
+            self.assertEqual(result["outcome"], "no_candidate")
+            self.assertEqual(result.get("reason") == "session_account_changed", changed)
+
     def test_opencode_session_and_limit_belong_only_to_the_model_connection(self):
         api = self.account("opencode", "test/native")
         first = client.call(self.job, api=api)
@@ -3953,6 +4772,28 @@ class FakeCLI(TestCase):
         wait = follow([{"id": "a"}])
         self.assertEqual((wait["outcome"], wait["free_at"]), ("no_candidate", hit["free_at"]))
 
+    def test_opencode_model_of_another_provider_runs_on_the_one_connection_that_opencode_lists_it_for(self):
+        api = self.account("opencode", "go/native")
+        self.assertEqual(client.call(self.job, api=api)["outcome"], "no_candidate")
+        listed = dict(self.job, env={"FAKE_MODELS": "test/other\ngo/native"})
+        done = client.call(listed, api=api)
+        self.assertEqual(done["outcome"], "done", done)
+        two = json.dumps([{"id": "test", "connections": [{"id": "a"}]}, {"id": "other", "connections": [{"id": "b"}]}])
+        both = dict(self.job, env={"FAKE_MODELS": "go/native", "FAKE_CONNECTIONS": two})
+        self.assertEqual(client.call(both, api=api)["outcome"], "no_candidate")
+
+    def test_opencode_go_runs_on_the_opencode_connection_beside_another_provider(self):
+        # 2026-12-24: OpenRouter added next to the OpenCode account made every opencode-go call ambiguous.
+        api = self.account("opencode", "opencode-go/native")
+        both = json.dumps([{"id": "opencode", "connections": [{"id": "a"}]},
+                           {"id": "openrouter", "connections": [{"id": "b"}]}])
+        done = client.call(dict(self.job, env={"FAKE_CONNECTIONS": both}), api=api)
+        self.assertEqual(done["outcome"], "done", done)
+        self.assertEqual(list(client.Machine(api).read()["providers"]["opencode"]), ["opencode"])
+        other = json.dumps([{"id": "openrouter", "connections": [{"id": "b"}]}])
+        lone = client.call(dict(self.job, env={"FAKE_CONNECTIONS": other}), api=api)
+        self.assertEqual(lone["outcome"], "no_candidate")
+
     def test_reactive_accounts_retry_once_after_each_refusal_then_recover(self):
         for kind in ("claude", "opencode"):
             api = self.account(kind)
@@ -3970,3 +4811,89 @@ class FakeCLI(TestCase):
                 record = state["limits"][kind] if kind == "claude" else state["providers"][kind]["test"]
                 self.assertFalse(record.get("exhausted"))
                 self.assertNotIn("retry_at", record)
+
+
+class SlowCLI(TestCase):
+    """2026-12-24: `opencode auth list` took 11.5 s on Windows, so every OpenCode instance was refused."""
+    tags = ("cpu-low", "disk-low")
+    setUp = FakeCLI.setUp
+    account = FakeCLI.account
+
+    def both(self):
+        """An OpenCode instance preferred over a Claude one."""
+        self.job["tools"] = True
+        instances = {kind: {"type": kind, "home": str(self.p.tmp / ("account-" + kind)), "priority": rank,
+                            "tags": [kind]}
+                     for rank, kind in enumerate(("opencode", "claude"))}
+        model = {"tags": ["high"], "runs_on": {kind: {"model": "native", "effort": "high"} for kind in instances}}
+        config = {"agents": {"instances": instances, "models": {"m": model}}}
+        (self.p.home / "settings.json").write_text(json.dumps(config), encoding="utf-8")
+        return self.p.api("agents")
+
+    def assert_hung_cli_stopped(self):
+        pid = int(Path(self.executables["opencode"]).with_name("hung.pid").read_text())
+        end = time.monotonic() + 5
+        while client.process.birth(pid) and time.monotonic() < end:
+            time.sleep(.05)
+        self.assertFalse(client.process.birth(pid))
+
+    def timed(self, job, api):
+        began = time.monotonic()
+        result = client.call(job, api=api)
+        return result, time.monotonic() - began
+
+    def test_a_check_which_answers_after_more_than_the_old_ten_seconds_is_healthy(self):
+        api = self.account("opencode")
+        budget = adapters.common.budget
+        # Every time limit of a check at a tenth: the old 10 s is 1 s here, and this CLI takes 1.5 s.
+        with mock.patch.object(adapters.common, "budget", lambda inst, limit: budget(inst, limit / 10)):
+            result = client.call(dict(self.job, env={"FAKE_SLOW_OPENCODE": "1.5"}), api=api)
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "opencode"), result)
+
+    def test_a_hung_cli_is_refused_and_its_whole_tree_stopped(self):
+        api = self.account("opencode")
+        with mock.patch.object(adapters.common, "CLI_SECONDS", 2):
+            result, took = self.timed(dict(self.job, env={"FAKE_HANG": "opencode"}), api)
+        self.assertEqual(result["outcome"], "no_candidate", result)
+        self.assertIn("health: opencode", result["why"])
+        self.assertLess(took, 8)
+        self.assert_hung_cli_stopped()
+
+    def test_a_hung_model_list_refuses_the_instance_and_does_not_fail_the_call(self):
+        api = self.account("opencode", "go/native")
+        with mock.patch.object(adapters.common, "CLI_SECONDS", 2):
+            result = client.call(dict(self.job, env={"FAKE_HANG": "models"}), api=api)
+        self.assertEqual(result["outcome"], "no_candidate", result)
+        self.assertIn("health: opencode", result["why"])
+
+    def test_a_hung_instance_does_not_delay_a_ready_one(self):
+        api = self.both()
+        with mock.patch.object(client.polling, "PATIENCE_SECONDS", 1.5):
+            result, took = self.timed(dict(self.job, env={"FAKE_HANG": "opencode"}), api)
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "claude"), result)
+        self.assertLess(took, 12)
+        self.assert_hung_cli_stopped()
+
+    def test_a_short_caller_deadline_ends_the_check_of_a_hung_cli(self):
+        api = self.account("opencode")
+        began = time.monotonic()
+        result = client.call(dict(self.job, timeout=2, env={"FAKE_HANG": "opencode"}), api=api)
+        self.assertEqual((result["outcome"], result["reason"]), ("failed", "call deadline exceeded"), result)
+        self.assertLess(time.monotonic() - began, 8)
+        self.assert_hung_cli_stopped()
+
+    def test_a_hung_instance_leaves_a_short_deadline_to_the_ready_one(self):
+        api = self.both()
+        with mock.patch.object(client.polling, "PATIENCE_SECONDS", 60):
+            result = client.call(dict(self.job, timeout=6, env={"FAKE_HANG": "opencode"}), api=api)
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "claude"), result)
+        self.assert_hung_cli_stopped()
+
+    def test_a_slow_instance_is_awaited_when_the_ready_one_is_limited(self):
+        api = self.both()
+        hit = client.call(dict(self.job, agent_tags=["claude"], env={"FAKE_CLI_ERROR": "Usage limit reached"}),
+                          api=api)
+        self.assertEqual(hit["instance"], "claude", hit)
+        with mock.patch.object(client.polling, "PATIENCE_SECONDS", .5):
+            result = client.call(dict(self.job, env={"FAKE_SLOW_OPENCODE": "1.5"}), api=api)
+        self.assertEqual((result["outcome"], result["instance"]), ("done", "opencode"), result)

@@ -2,13 +2,17 @@
 
   test [unit ...]            the named units and every unit that requires them (all units when core is named or none
                              is): a line per unit, the output of what failed; exit 1 when something failed
-  test --list [unit ...]     the tests:adapters `list`: JSON [{id, file, tags, group}]
+  test --list [unit ...]     the tests:adapters `list`: JSON [{id, file, tags, group, incomplete?}]; an item
+                             `incomplete` (a module that failed to import or a module-level SkipTest) says the
+                             listing is partial and still runs as the failing test; an ordinary skipped method does
+                             not
   test --run IDS REPORT      the tests:adapters `run`: the ids (a file, one a line); REPORT {id: {result, seconds},
                              "$ordered": true, "$groups": {group: {seconds, setup}}}
 
 A test's id: `<unit>/alone` (the unit's `check` with only what it requires, testkit.alone) and
 `<unit>/<module.Class.method>` (unittest discovery over the unit's tests/); its group `<unit>/<module.Class>`. Each
-group runs in its own process in the unit's tests/, several at once, with the testkit environment: ECHO_TEST_SET
+group runs in its own process in the unit's tests/, several at once (the cores shared by the slots a run is split over
+— `ECHO_TEST_SLOTS`, at least 1, at most 16), with the testkit environment: ECHO_TEST_SET
 (the tree's set), ECHO_TEST_BUILDS, the built core on PYTHONPATH, no other ECHO_* variable.
 
 `python -m echo.testing list` and `python -m echo.testing child REPORT ID...` are the processes' own entries."""
@@ -25,11 +29,26 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import build, sets, trees
+from . import build, sets, testkit, trees
 from .errors import EchoError
 
 ALONE = "alone"
 USAGE = "usage: test [unit ...] | test --list [unit ...] | test --run IDS REPORT  (each may take --tree DIR)"
+SLOTS_ENV = "ECHO_TEST_SLOTS"  # borrowed slots a split run uses: cores are shared by slots + 1 parts
+MAX_JOBS = 16
+
+
+def jobs(cores: int | None = None, slots: int | None = None) -> int:
+    """Processes of one run: the cores shared by the borrowed slots and this folder (slots + 1 parts), at least 1,
+    at most 16; slots defaults to ECHO_TEST_SLOTS (0 or unset: solo, as before)."""
+    if cores is None:
+        cores = os.cpu_count() or 4
+    if slots is None:
+        try:
+            slots = int(os.environ.get(SLOTS_ENV) or 0)
+        except ValueError:
+            slots = 0
+    return max(1, min(cores // (max(0, slots) + 1), MAX_JOBS))
 
 
 def tree_set(tree: Path, out: Path) -> tuple[Path, dict]:
@@ -61,7 +80,7 @@ class Tree:
     """The built tree: its units, the set, the tests' environment."""
 
     def __init__(self, tree: Path, common_dir: Path):
-        self.tree = tree
+        self.tree = tree = tree.resolve()  # list_unit names files, resolved, relative to it
         self.out = common_dir / "echo" / "build"
         self.set_path, self.found = tree_set(tree, self.out)
         core = self.found["core"]
@@ -98,7 +117,10 @@ class Tree:
                 file = rel(file)
             except ValueError:
                 file = rel(tests)
-            out.append({"id": f"{unit}/{t['id']}", "file": file, "tags": [], "group": f"{unit}/{t['group']}"})
+            row = {"id": f"{unit}/{t['id']}", "file": file, "tags": [], "group": f"{unit}/{t['group']}"}
+            if t.get("incomplete"):
+                row["incomplete"] = t["incomplete"]  # e.g. a module that failed to import: discovery is partial
+            out.append(row)
         return out
 
     def list(self, names: list[str]) -> list[dict]:
@@ -138,6 +160,7 @@ class Tree:
 
     def run(self, ids: list[str]) -> tuple[dict, dict, list[str]]:
         """The ids, a group a process: (results in the ids' order, the groups' times, the failed parts' output)."""
+        testkit.sweep_temp_dirs()
         parts: dict[tuple, list[str]] = {}
         for i in ids:
             unit, _, test = i.partition("/")
@@ -146,7 +169,7 @@ class Tree:
             key = (unit, ALONE) if test == ALONE else (unit, test.rsplit(".", 1)[0])
             parts.setdefault(key, []).append(test)
         results, groups, outputs = {}, {}, []
-        with ThreadPoolExecutor(max(1, min(len(parts) or 1, os.cpu_count() or 4, 16))) as pool:
+        with ThreadPoolExecutor(min(len(parts) or 1, jobs())) as pool:
             for got, out, times in pool.map(lambda kv: self.run_part(kv[0][0], kv[1]), parts.items()):
                 results.update(got)
                 groups.update(times)
@@ -213,20 +236,26 @@ def _cases(suite):
 
 
 def child_list() -> int:
-    """Discovery in the current directory (a unit's tests/): JSON [{id, file, group}]; a module that does not import
-    is one test, named by the module, that fails when run."""
+    """Discovery in the current directory (a unit's tests/): JSON [{id, file, group, incomplete?}]; a module that
+    does not import is one test, named by the module, that fails when run and marks the listing incomplete; a module
+    skip at import is incomplete too, while an ordinary skipped method stays complete."""
     sys.path.insert(0, os.getcwd())
     found = []
     for t in _cases(unittest.TestLoader().discover(".", top_level_dir=".")):
-        if type(t).__name__ == "_FailedTest":
+        kind = type(t).__name__
+        if kind == "_FailedTest":
             name = t.id().rsplit(".", 1)[-1]
-            found.append({"id": name, "file": str(Path(name.replace(".", "/") + ".py").resolve()), "group": name})
+            found.append({"id": name, "file": str(Path(name.replace(".", "/") + ".py").resolve()), "group": name,
+                          "incomplete": "module did not import"})
             continue
         try:
             file = inspect.getsourcefile(type(t)) or ""
         except TypeError:
             file = ""
-        found.append({"id": t.id(), "file": file, "group": t.id().rsplit(".", 1)[0]})
+        row = {"id": t.id(), "file": file, "group": t.id().rsplit(".", 1)[0]}
+        if kind == "ModuleSkipped":
+            row["incomplete"] = "module skipped at import"
+        found.append(row)
     print(json.dumps(found))
     return 0
 

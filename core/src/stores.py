@@ -18,20 +18,27 @@ def location(scope: str, unit: str, store: str, worktree: Path, common_dir: Path
     return base[scope] / unit / store
 
 
+REPLACE_TRIES = 10  # Windows: a reader and a replace of one file refuse each other for a moment
+
+
 def stamp(path: Path) -> int | None:
-    try:
-        return int(json.loads((path / STAMP).read_text(encoding="utf-8"))["format"])
-    except FileNotFoundError:
-        return None
-    except (ValueError, KeyError, TypeError) as e:
-        raise EchoError(f"{path / STAMP}: not a format stamp ({e})")
+    """The store's format; None: no store yet. Windows refuses to open a stamp another process is putting in place
+    (two first uses of a store at once): tried again, REPLACE_TRIES times 50 ms."""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            return int(json.loads((path / STAMP).read_text(encoding="utf-8"))["format"])
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            if attempt == REPLACE_TRIES - 1:
+                raise
+            time.sleep(0.05)
+        except (ValueError, KeyError, TypeError) as e:
+            raise EchoError(f"{path / STAMP}: not a format stamp ({e})")
 
 
 def set_stamp(path: Path, fmt: int) -> None:
     write_atomic(path / STAMP, (json.dumps({"format": fmt}) + "\n").encode())
-
-
-REPLACE_TRIES = 10  # Windows: a reader holding the file open refuses the replace for a moment
 
 
 def write_atomic(path: Path, data: bytes) -> None:

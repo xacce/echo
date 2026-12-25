@@ -5,7 +5,7 @@ import subprocess
 import types
 
 from echo.testkit import TestCase, module
-from fixture import TestsProject, git
+from fixture import TestsProject, adapter_source, git
 
 OWNERS = "_echo/data/tests/owners"
 PERMA = "_echo/data/tests/perma/red.json"
@@ -17,6 +17,20 @@ def adapter(api, argv):
         print(json.dumps([{"id": "d", "file": "bare.txt"}]))
     else:
         (Path(argv[1]) / "ran").write_text("")
+    return 0
+"""
+BROKEN = """import sys
+def adapter(api, argv):
+    if argv[0] == "list":
+        print("list failed", file=sys.stderr)
+        return 1
+    return 0
+"""
+BAD_UTF8 = """import sys
+def adapter(api, argv):
+    if argv[0] == "list":
+        sys.stdout.buffer.write(b'[{"id": "caf\\xe9", "file": "base.fake"}]')
+        return 0
     return 0
 """
 
@@ -220,6 +234,160 @@ class OwnersCatalogTests(TestsProject, TestCase):
         self.assertEqual(ids("--area", "api", "--task", "8"), [])
         (base,) = [r for r in json.loads(self.run_tests("owners", "--json").stdout) if r["id"] == "fake:b1"]
         self.assertEqual(base, {"id": "fake:b1", "task": None, "chain": None, "areas": []})
+
+    def test_owners_marks_ids_no_adapter_lists_any_more(self):
+        """A deleted or renamed test keeps its catalog entry, marked gone in the text and `listed: false` in JSON."""
+        self.seed_owners()
+        self.commit("more.fake", "t1\n")
+        self.record("7", "--chain", "chain/x", "--area", "api")
+        self.commit("more.fake", "t1b\n")  # renamed
+        self.commit("base.fake", "b1b\n")  # renamed
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "fake:b1  base  (no longer listed)",
+            "fake:t1  #7  chain/x  api  (no longer listed)",
+            "2 tests",
+        ])
+        rows = {row["id"]: row for row in json.loads(self.run_tests("owners", "--json").stdout)}
+        self.assertEqual(rows["fake:t1"], {"id": "fake:t1", "task": 7, "chain": "chain/x", "areas": ["api"],
+                                           "listed": False})
+        self.assertEqual(rows["fake:b1"], {"id": "fake:b1", "task": None, "chain": None, "areas": [],
+                                           "listed": False})
+        self.assertNotIn("no longer listed", self.run_tests("owners", "--task", "8").stdout)
+
+    def test_owners_base_drops_ids_no_longer_listed_from_base_json(self):
+        """`owners base` drops base.json's gone ids and adds unowned listed ones; a still-listed id stays and another
+        task's file with a gone id is only marked, never rewritten."""
+        self.seed_owners()  # base: fake:b1
+        self.commit("keep.fake", "k1\n")
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1", "fake:k1"]})
+        git(self.repo, "add", OWNERS)
+        git(self.repo, "commit", "-q", "-m", "owners base k1")
+        self.commit("more.fake", "t1\nt2\n")
+        self.record("7", "--chain", "chain/x")  # 7: fake:t1, fake:t2
+        self.commit("more.fake", "t1\n")  # t2 deleted; t1 still listed
+        self.commit("base.fake", "b1b\n")  # b1 renamed; k1 still listed
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "fake:b1  base  (no longer listed)",
+            "fake:k1  base",
+            "fake:t1  #7  chain/x  -",
+            "fake:t2  #7  chain/x  -  (no longer listed)",
+            "4 tests",
+        ])
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1b", "fake:k1"]})  # k1 untouched
+        self.assertEqual(self.owners_file("7")["tests"], ["fake:t1", "fake:t2"])  # only marked, not rewritten
+        self.assertIn(f"owners: 1 test(s) into {OWNERS}/base.json (no owner); 1 test(s) no longer listed out of "
+                      f"{OWNERS}/base.json; commit it", r.stdout)
+        self.commit("base.fake", "")  # b1b gone too; k1 still listed and stays
+        self.commit("keep.fake", "")  # k1 gone now: base.json's last test is no longer listed
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": []})
+        self.assertIn(f"owners: 2 test(s) no longer listed out of {OWNERS}/base.json; commit it", r.stdout)
+
+    def test_a_failing_adapter_is_not_gone_and_drops_nothing(self):
+        """Discovery that failed is an error: owners does not mark ids gone and base.json stays as it was."""
+        self.seed_owners()
+        self.local(adapters={"broken": "broken:adapter"}, files={"_echo/local/src/broken.py": BROKEN})
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("adapter broken", r.stderr)
+        self.assertNotIn("no longer listed", r.stdout)
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("adapter broken", r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        self.assertEqual(git_status(self.repo), "")
+
+    def test_invalid_adapter_list_output_is_refused_before_writing(self):
+        """Bad JSON shape, a non-list and a row without a nonblank id are errors, never an empty or bogus listing."""
+        self.seed_owners()
+        for listing in ("json.dumps({})", 'json.dumps("")', 'json.dumps([{"id": None, "file": "base.fake"}])',
+                        'json.dumps([{"id": "d"}])', 'json.dumps({"tests": []})',
+                        'json.dumps({"tests": [{"id": "d", "file": "base.fake"}], "incomplete": False})'):
+            with self.subTest(listing=listing):
+                self.local(adapters={"broken": "broken:adapter"},
+                           files={"_echo/local/src/broken.py": adapter_source(listing)})
+                r = self.run_tests("owners")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("bad list output", r.stderr)
+                self.assertNotIn("no longer listed", r.stdout)
+                r = self.run_tests("owners", "base")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("bad list output", r.stderr)
+                self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        self.assertEqual(git_status(self.repo), "")
+
+    def test_owners_accepts_a_genuinely_empty_listing(self):
+        """An adapter with no tests is a complete listing: its ids are gone, not an error."""
+        self.seed_owners()
+        self.local(adapters={"fake": "contract:adapter"},
+                   files={"_echo/local/src/contract.py": adapter_source("json.dumps([])")})
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("fake:b1  base  (no longer listed)", r.stdout)
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": []})
+
+    def test_adapter_list_stdout_must_be_strict_utf8(self):
+        """A CP1252 byte is not decoded with replacement into a different id that looks gone and new."""
+        self.seed_owners()
+        self.local(adapters={"broken": "broken:adapter"}, files={"_echo/local/src/broken.py": BAD_UTF8})
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("stdout is not UTF-8", r.stderr)
+        self.assertNotIn("no longer listed", r.stdout)
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("stdout is not UTF-8", r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        self.assertEqual(git_status(self.repo), "")
+
+    def test_incomplete_discovery_refuses_owners_marking_and_pruning(self):
+        """A module that failed to import is still listed and runnable, but no missing id is known to be gone."""
+        self.seed_owners()
+        listing = ('json.dumps([{"id": "broken", "file": "base.fake", '
+                   '"incomplete": "module did not import"}])')
+        self.local(adapters={"fake": "contract:adapter"},
+                   files={"_echo/local/src/contract.py": adapter_source(listing)})
+        self.assertIn("fake:broken", self.run_tests("list").stdout)  # normal discovery keeps the runnable failure
+        r = self.run_tests("owners")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("incomplete test discovery", r.stderr)
+        self.assertNotIn("no longer listed", r.stdout)
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("incomplete test discovery", r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        r = self.run_tests("owners", "record", "--task", "7")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("incomplete test discovery", r.stderr)
+        self.assertFalse((self.repo / OWNERS / "7.json").exists())
+        self.assertEqual(git_status(self.repo), "")
+        r = self.run_tests("owners", "bind", "--task", "7", "--id", "fake:broken")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.owners_file("7"), {"task": 7, "chain": None, "areas": [], "tests": ["fake:broken"]})
+
+    def test_incomplete_listing_object_refuses_owners_marking_and_pruning(self):
+        """The object form's tests list with an incomplete reason is also incomplete: base.json is left alone."""
+        self.seed_owners()
+        listing = ('json.dumps({"tests": [{"id": "broken", "file": "base.fake"}], '
+                   '"incomplete": "module did not import"})')
+        self.local(adapters={"fake": "contract:adapter"},
+                   files={"_echo/local/src/contract.py": adapter_source(listing)})
+        r = self.run_tests("owners", "base")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("incomplete test discovery", r.stderr)
+        self.assertEqual(self.owners_file("base"), {"tests": ["fake:b1"]})
+        self.assertEqual(git_status(self.repo), "")
 
     def test_a_torn_catalog_file_is_named(self):
         self.seed_owners()

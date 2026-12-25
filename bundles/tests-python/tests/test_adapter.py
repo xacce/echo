@@ -10,7 +10,7 @@ from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
-from echo.testkit import TestCase, module
+from echo.testkit import TestCase, environ, module
 
 python = module("tests-python.adapter")
 machine_load = module("tests.machine_load")
@@ -91,6 +91,19 @@ class Ordered(unittest.TestCase):
 '''
 
 
+HUNG = '''import time
+import unittest
+
+
+class Hung(unittest.TestCase):
+    def test_a(self): pass
+
+    def test_b(self): time.sleep(60)
+
+    def test_c(self): pass
+'''
+
+
 class ParseTests(unittest.TestCase):
     def test_tests_groups_and_tags(self):
         got = python.parse(SOURCE_TEXT, "tests.test_x")
@@ -125,6 +138,56 @@ class FakePsutil:
     def Process(self):  # noqa: N802
         own = namedtuple("pcputimes", "user system children_user children_system")
         return types.SimpleNamespace(cpu_times=lambda: own(0.0, 0.0, 0.0, 0.0))
+
+
+class JobsTests(unittest.TestCase):
+    """The adapter's processes share the cores with the slots a split run borrowed; setting jobs overrides."""
+
+    def jobs(self, cfg: dict | None = None, cores: int | None = 16, slots: int | str | None = None) -> int:
+        env = {python.SLOTS_ENV: None if slots is None else str(slots)}
+        with mock.patch.object(python.os, "cpu_count", return_value=cores), environ(env):
+            return python.size_jobs(cfg or {"jobs": 0})
+
+    def test_jobs_share_the_cores_over_the_slots_and_this_folder(self):
+        for cores, slots, want in ((16, None, 16), (16, 0, 16), (16, 4, 3), (64, None, 16), (64, 4, 12),
+                                   (2, 4, 1), (None, 1, 2), (16, "bad", 16)):
+            with self.subTest(cores=cores, slots=slots):
+                self.assertEqual(self.jobs(cores=cores, slots=slots), want)
+
+    def test_an_explicit_jobs_setting_is_the_override(self):
+        self.assertEqual(self.jobs({"jobs": 7}, cores=16, slots=4), 7)
+        self.assertEqual(self.jobs({"jobs": 0}, cores=16, slots=4), 3)
+
+    def test_the_run_uses_the_sized_jobs(self):
+        seen = []
+
+        class FakePool:
+            def __init__(self, max_workers=0, **kwargs):
+                seen.append(max_workers)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def map(self, fn, items):
+                return [fn(item) for item in items]
+
+        with tempfile.TemporaryDirectory() as d:
+            ids, report = Path(d) / "ids.txt", Path(d) / "report.json"
+            ids.write_text("m.C.test_a\n", encoding="utf-8")
+            for cfg, cores, slots, want in (({"jobs": 0, "isolate": "group"}, 16, None, 16),
+                                            ({"jobs": 0, "isolate": "group"}, 16, 4, 3),
+                                            ({"jobs": 7, "isolate": "group"}, 16, 4, 7),
+                                            ({"jobs": 0, "isolate": "group"}, 2, 4, 1)):
+                seen.clear()
+                env = {python.SLOTS_ENV: None if slots is None else str(slots)}
+                with mock.patch.object(python, "ThreadPoolExecutor", FakePool), \
+                        mock.patch.object(python, "run_part", lambda *a, **k: ({}, "", {})), \
+                        mock.patch.object(python.os, "cpu_count", return_value=cores), environ(env):
+                    rc = python.cmd_run(cfg, str(ids), str(report), "")
+                self.assertEqual((rc, seen), (0, [want]), (cores, slots))
 
 
 class CounterReadsTests(unittest.TestCase):
@@ -174,10 +237,11 @@ class RunTests(TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return json.loads(r.stdout)
 
-    def run_ids(self, ids: list[str]):
+    def run_ids(self, ids: list[str], **env):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "ids.txt").write_text("\n".join(ids), encoding="utf-8")
-            r = self.adapter("run", str(self.p.root), str(Path(d) / "ids.txt"), str(Path(d) / "report.json"))
+            r = self.p.run("tests-python", "adapter", "run", str(self.p.root), str(Path(d) / "ids.txt"),
+                           str(Path(d) / "report.json"), **({"env": env} if env else {}))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             return r, json.loads((Path(d) / "report.json").read_text(encoding="utf-8"))
 
@@ -231,6 +295,14 @@ class RunTests(TestCase):
         self.assertGreaterEqual(group["seconds"], group["setup"] + tests)  # the process holds both and its start
         self.assertTrue(all(set(v) - {"load"} == {"result", "seconds"} for v in report.values()), report)
 
+    def test_a_test_over_the_hang_bound_is_stopped_as_timeout_and_its_group_goes_on(self):
+        self.p.write("pkg/test_hung.py", HUNG)
+        r, report = self.run_ids([f"pkg.test_hung.Hung.test_{x}" for x in "abc"], ECHO_TEST_TIMEOUT="1")
+        self.assertEqual({i.rsplit("_", 1)[1]: v["result"] for i, v in report.items() if not i.startswith("$")},
+                         {"a": "passed", "b": "timeout", "c": "passed"})
+        self.assertGreaterEqual(report["pkg.test_hung.Hung.test_b"]["seconds"], 1)
+        self.assertIn("timeout: pkg.test_hung.Hung.test_b ran over 1s", r.stdout)
+
     def test_a_group_runs_its_tests_in_the_order_given(self):
         self.p.write("pkg/test_order.py", ORDERED)
         _, report = self.run_ids([f"pkg.test_order.Ordered.test_{x}" for x in "cab"])
@@ -251,6 +323,12 @@ class RunTests(TestCase):
         r = self.adapter("list", str(self.p.root))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("isolate", r.stdout + r.stderr)
+
+    def test_list_fails_when_git_ls_files_fails(self):
+        r = self.p.run("tests-python", "adapter", "list", str(self.p.root),
+                       env={"GIT_DIR": str(self.p.tmp / "no-such-git-dir")})
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("[]", r.stdout.strip())
 
 
 if __name__ == "__main__":

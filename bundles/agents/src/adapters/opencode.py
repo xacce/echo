@@ -13,12 +13,20 @@ from . import common
 from .common import events, launch, probe
 
 
-supports_no_tools = False
+# opencode has no flag that turns tools off: a call without tools runs as this agent, every permission denied.
+# opencode then sends the model no tool at all (checked on opencode 2.4.5).
+NO_TOOLS_AGENT = "echo-no-tools"
+NO_TOOLS_CONFIG = json.dumps({"agent": {NO_TOOLS_AGENT: {"mode": "primary", "permission": {"*": "deny"}}}})
+
+# A provider served by another integration's connection: opencode's GET /api/provider names it as integrationID
+# (checked on opencode 2.4.5). A one-shot --standalone server answers that request before its providers are loaded.
+SERVED_BY = {"opencode-go": "opencode"}
 
 
 def env(inst):
     return common.environment(inst, {"XDG_DATA_HOME": inst["home"],
-                                     "OPENCODE_DB": str(Path(inst["home"]) / "opencode/opencode.db")},
+                                     "OPENCODE_DB": str(Path(inst["home"]) / "opencode/opencode.db"),
+                                     "OPENCODE_CONFIG_CONTENT": NO_TOOLS_CONFIG},
                               prefixes=("OPENCODE_", "OPENAI_", "ANTHROPIC_", "CODEX_", "CLAUDE_CODE_"),
                               provider_keys=True)
 
@@ -34,12 +42,29 @@ def health(inst):
             if connection.get("active", True):
                 active.append({"provider": provider["id"], "id": connection.get("id")})
     inst["_connections"] = active
+    inst.pop("_models", None)
     return bool(active)
+
+
+def runnable(inst, name):
+    """opencode's own list of the models it can run (`opencode models`), read once per health check."""
+    if "_models" not in inst:
+        raw = probe(inst, env(inst), "models", "--standalone")
+        inst["_models"] = set(raw.split()) if raw else set()
+    return name in inst["_models"]
 
 
 def model_account(inst, model):
     provider, sep, _ = model["model"].partition("/")
     available = [a for a in inst["_connections"] if not sep or a["provider"] == provider]
+    if not available and provider in SERVED_BY:
+        available = [a for a in inst["_connections"] if a["provider"] == SERVED_BY[provider]]
+    if not available and sep and runnable(inst, model["model"]):
+        # A connection may serve another provider's models: opencode lists the model, and with one connection
+        # it is the one that serves it.
+        if len(inst["_connections"]) != 1:
+            return None, "ambiguous provider connections"
+        available = inst["_connections"]
     if not available:
         return None, "model provider unavailable"
     if len(available) != 1:
@@ -57,7 +82,7 @@ def start(inst, model, call, session=None):
     target = model["model"] + ("#" + model["effort"] if model.get("effort") else "")
     argv = ["opencode", "run", "--standalone", "-m", target, "--session", sid]
     if not call["tools"]:
-        raise ValueError("opencode run cannot disable all tools")
+        argv += ["--agent", NO_TOOLS_AGENT]
     argv += ["--auto", "--format", "json"]
     # A .cmd shim cannot carry a multiline prompt. Never derive the filename from the log.
     text = common.prompt(inst, call, session, include_context=True)
@@ -89,6 +114,11 @@ def opened(inst, session, log):
 
 def reply(inst, log):
     return "".join((e.get("part") or {}).get("text", "") for e in events(log) if e.get("type") == "text").strip()
+
+
+def final_event(inst, log):
+    return any(e.get("type") == "step_finish" and (e.get("part") or {}).get("reason") == "stop"
+               for e in events(log))
 
 
 def safe_point(inst, session):

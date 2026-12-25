@@ -1,4 +1,5 @@
 """The runtime: a set loaded for one worktree. Finds artifacts, exposes units' packages, resolves points."""
+import copy
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -18,14 +19,17 @@ LOCAL_DIR = Path("_echo") / "local"
 class Finder(importlib.abc.MetaPathFinder):
     """`echo_ext.<pkg>` for the units of the set only: nothing else on disk is importable under that name."""
 
-    def __init__(self, pkgdirs: dict[str, Path]):
+    def __init__(self, pkgdirs: dict[str, Path], blocked: set[str] | None = None):
         self.pkgdirs = pkgdirs
+        self.blocked = blocked or set()
 
     def find_spec(self, fullname, path, target=None):
         if fullname == "echo_ext":
             spec = importlib.machinery.ModuleSpec("echo_ext", None, is_package=True)
             spec.submodule_search_locations = []
             return spec
+        if any(fullname == b or fullname.startswith(b + ".") for b in self.blocked):
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
         d = self.pkgdirs.get(fullname)
         if d is None:
             return None
@@ -43,6 +47,45 @@ def deps_of(members) -> list[str]:
 
 def deps_key(deps: list[str]) -> str:
     return build.sha(build.canonical(sorted(deps)))
+
+
+
+def _worktree_paths(root: Path, clone_common: Path) -> tuple[Path, Path]:
+    """(git dir, common dir) of the worktree root at `root`, without starting git for a `.git` directory or file; a
+    subdirectory or a worktree of another clone is refused."""
+    bad = EchoError(f"{root} is not a worktree of this clone ({clone_common})")
+    dot = root / ".git"
+    if dot.is_dir():
+        gd = dot.resolve()
+    elif dot.is_file():
+        try:
+            line = dot.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            raise bad from None
+        if not line.startswith("gitdir:"):
+            raise bad
+        target = Path(line[len("gitdir:"):].strip())
+        gd = (target if target.is_absolute() else root / target).resolve()
+    else:
+        try:
+            top = Path(git(root, "rev-parse", "--show-toplevel")).resolve()
+        except EchoError:
+            raise bad from None
+        if os.path.normcase(str(top)) != os.path.normcase(str(root)):
+            raise bad
+        gd = Path(git_dir(root)).resolve()
+    common = gd
+    marker = gd / "commondir"
+    if marker.is_file():
+        try:
+            line = marker.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            raise bad from None
+        target = Path(line)
+        common = (target if target.is_absolute() else gd / target).resolve()
+    if os.path.normcase(str(common)) != os.path.normcase(str(Path(clone_common).resolve())):
+        raise bad
+    return gd, common
 
 
 class Runtime:
@@ -198,7 +241,7 @@ class Runtime:
         spec = u.data.get("settings", {})
         sch = spec.get("schema", {"type": "object"})
         props = sch.get("properties", {})
-        value = {k: v["default"] for k, v in props.items() if isinstance(v, dict) and "default" in v}
+        value = {k: copy.deepcopy(v["default"]) for k, v in props.items() if isinstance(v, dict) and "default" in v}
         local = self.by.get("local")
         if local is not None:
             value.update(local.data.get("configure", {}).get(name, {}))
@@ -208,6 +251,7 @@ class Runtime:
         if bad:
             raise EchoError(f"{self.home / 'settings.json'}: {name}: {', '.join(bad)} may not be set by a machine")
         value.update(machine)
+        value = copy.deepcopy(value)
         unknown = sorted(set(value) - set(props))
         if unknown:
             raise EchoError(f"settings of {name}: unknown {', '.join(unknown)}")
@@ -258,7 +302,79 @@ class Runtime:
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(self.pyenv), os.environ.get("PYTHONPATH")) if p)
         return env
 
+    def scope(self, root: Path | str) -> "Runtime":
+        """A runtime of this same set for the worktree at `root` (another worktree of this clone): installed units are
+        reused, the worktree's `_echo/local` unit is loaded and validated, its settings cache is fresh and its local
+        modules are isolated while the scope lives. The caller owns it: `close()` restores this runtime's local
+        modules and never touches its active record."""
+        target = Path(root).resolve()
+        git_dir_, common_dir_ = _worktree_paths(target, self.common_dir)
+        scope = copy.copy(self)
+        scope.root, scope.git_dir, scope.common_dir = target, git_dir_, common_dir_
+        scope._settings = {}
+        installed = [u for u in self.members if u.name != "local"]
+        found = {u.name: u for u in installed}
+        local_dir = target / LOCAL_DIR
+        if (local_dir / "unit.json").is_file():
+            local = units.read(local_dir)
+            if local.name != "local":
+                raise EchoError(f"{local_dir / 'unit.json'}: the project's unit is named local")
+            local.origin = f"tree:{local_dir}"
+            local.extra["pkgdir"] = local_dir / "src"
+            local.extra["source"] = True
+            found["local"] = local
+        order = sets.topo(set(found), {n: set(u.requires) for n, u in found.items()})
+        scope.members = [found[n] for n in order]
+        scope.by = {u.name: u for u in scope.members}
+        sets.check(scope.members)
+        scope._check_local()
+        scope.pkgdirs = {u.package: u.extra["pkgdir"] for u in scope.members if u.name != "core"}
+        scope.pyenv = scope._pyenv()
+        saved = {name: mod for name, mod in sys.modules.items()
+                 if name == "echo_ext.local" or name.startswith("echo_ext.local.")}
+        for name in saved:
+            del sys.modules[name]
+        scope._saved_local = saved
+        parent = sys.modules.get("echo_ext")
+        missing = object()
+        scope._saved_local_attr = getattr(parent, "local", missing) if parent is not None else missing
+        if parent is not None and hasattr(parent, "local"):
+            delattr(parent, "local")
+        scope._local_sentinel = missing
+        blocked = set() if "local" in found else {"echo_ext.local"}
+        scope._scoped, scope._closed, scope._pyenv_added = True, False, False
+        scope._finder = Finder(scope.pkgdirs, blocked)
+        sys.meta_path.insert(0, scope._finder)
+        if scope.pyenv and str(scope.pyenv) not in sys.path:
+            sys.path.append(str(scope.pyenv))
+            scope._pyenv_added = True
+        return scope
+
+    def _close_scoped(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._finder in sys.meta_path:
+            sys.meta_path.remove(self._finder)
+        for name in [m for m in sys.modules if m == "echo_ext.local" or m.startswith("echo_ext.local.")]:
+            del sys.modules[name]
+        sys.modules.update(self._saved_local)
+        parent = sys.modules.get("echo_ext")
+        if parent is not None:
+            if self._saved_local_attr is not self._local_sentinel:
+                setattr(parent, "local", self._saved_local_attr)
+            elif hasattr(parent, "local"):
+                delattr(parent, "local")
+        if self._pyenv_added:
+            try:
+                sys.path.remove(str(self.pyenv))
+            except ValueError:
+                pass
+
     def close(self) -> None:
+        if getattr(self, "_scoped", False):
+            self._close_scoped()
+            return
         try:
             self._active.unlink()
         except OSError:

@@ -21,7 +21,7 @@ The only module of core a unit imports. Everything a unit gets from core is here
 | `api.point("owner:name").values()` | data: contributed values in order, as `(id, value)` |
 | `.files()` | data with `dir`: `(id, path)` in order |
 | `.call(payload)` | call: `[(id, result)]` |
-| `.handlers()` | call: `[(id, run)]`, `run(payload)` calls that contribution alone: the owner runs them its own way (in parallel, with a deadline, each failure on its own) |
+| `.handlers()` | call: `[(id, run)]`, `run(payload)` calls that contribution alone: the owner runs them its own way (in parallel, with a deadline, each failure on its own); in-process handlers are loaded by `handlers()` in the caller's thread, so runs in threads never import at once |
 | `.veto(payload, units=None)` | veto: None, or raises `api.Refused` with every `(id, reason)`; `units`: only their contributions |
 | `.provider()` | provide: a callable or None |
 | `raise api.Refuse(reason)` | a veto handler refuses |
@@ -40,8 +40,11 @@ The only module of core a unit imports. Everything a unit gets from core is here
 | `api.run(unit, command, argv, build=None, root=None, **subprocess)` | another unit's command, in a new process on the same set (`ECHO_BUILD` kept), or on `build`; for this worktree, or `root` |
 | `api.command(unit, command, argv, build=None, root=None)` | that command's argv, for a process the unit manages itself (`Popen` with `env(build)`) |
 | `api.python()` | the interpreter and env of the set, for processes the unit starts |
+| `api.python_launcher()` | the Python command a generated launcher runs: `python` on Windows, `python3` elsewhere |
 | `api.env(build=None)` | the environment a child must get to stay on this set, or to run on `build` |
 | `api.detach(argv, cwd=None, log=None)` | a process that outlives the caller and its session (Windows: breakaway, else WMI), on `api.env()`; "" or a warning |
+| `api.scope(root)` | a runtime of this set scoped to the worktree `root` (another worktree of this clone): installed units reused, its `_echo/local`, settings and handlers isolated; the caller owns it and calls `close()` |
+| `api.dispatch(argv, runtime=None)` | a command in this process on `runtime` (default: this runtime) with the client's error mapping; stdout/stderr are the process's, returns the exit code; never closes `runtime` |
 
 `build`: the path of another set (a chain's, recorded when it was released): the child runs that set's core and
 units; a set whose file or core is no longer installed is an `EchoError`, never this set instead.

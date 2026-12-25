@@ -29,9 +29,11 @@ def same_call(item, info):
 
 class Rejected(ValueError):
     """A fixed diagnostic safe for the shared journal."""
-    def __init__(self, reason, free_at=None):
+    def __init__(self, reason, free_at=None, why=None, why_reasons=None):
         super().__init__(reason)
         self.free_at = free_at
+        self.why = why
+        self.why_reasons = why_reasons
 
 
 def same_file(a, b):
@@ -424,7 +426,8 @@ class Machine:
         problems = {}
         if self.poller and registry.version == request["version"]:
             problems = self.poller.for_call(registry, request["facts"], state, when,
-                                            request.get("reservation"), request.get("deadline"), request.get("resume"))
+                                            request.get("reservation"), request.get("deadline"), request.get("resume"),
+                                            ready=lambda found: self.takes(request, registry, found))
         with self.store.lock():
             when = selection.now()
             state = self.load()
@@ -450,6 +453,15 @@ class Machine:
             if changed:
                 self.save(state)
             return answer
+
+    def takes(self, request, registry, problems):
+        """Whether a candidate can take the call now, so the decision need not wait for the other polls."""
+        state = self.snapshot()  # with what the finished polls have published
+        request = dict(request, filters=selection.filters(request["filters"]))
+        token = request.get("reservation")
+        options = selection.choose(list(self.candidates(state, request, registry, problems)), state, request["info"],
+                                   selection.now(), token, request["filters"])[0]
+        return any(not token or state["reservations"].get(name, {}).get("token") == token for name, _ in options)
 
     def candidates(self, state, request, registry, problems):
         info = request["info"]
@@ -478,17 +490,17 @@ class Machine:
                 problem = "session handler changed or cannot be verified"
             if inst["host"] != "local":
                 problem = "remote host unavailable"
-            priority = registry.models[model].get("priority", 100) if model else 0
+            priority = registry.priority(model, filters.get("model_tag")) if model else 0
             inst["_model"] = registry.models[model]["runs_on"][inst["type"]] if model else None
-            c = selection.Candidate(name, model, inst, problem, row["provider"], priority)
+            c = selection.Candidate(name, model, inst, problem, row["provider"], priority,
+                                    session_account_changed=row.get("session_account_changed", False))
             if model and not problem:
                 record = c.current(state)
                 if not selection.matches(record, inst):
                     c.problem = "account changed before launch"
                 else:
                     inst.setdefault("_account", record.get("account"))
-                    if session and inst["_account"] != session.get("account"):
-                        c.problem = "session account changed or unavailable"
+                    c.check_session_account(session)
             yield c
 
     def handoff_due(self, state, request, registry, when):
@@ -531,7 +543,17 @@ class Machine:
             return {"chosen": None, "free_at": None}
         candidates = list(self.candidates(state, request, registry, problems))
         token = request.get("reservation")
-        options, rows, free = selection.choose(candidates, state, info, when, token, request["filters"])
+        unmatched = None
+        if not candidates:
+            session = self.session(info["session"], owner_of(info)) if request.get("resume") else None
+            if session:
+                unmatched = registry.unmatched(request["filters"], only=session["instance"])
+            else:
+                unmatched = registry.unmatched(request["filters"])
+            if unmatched is None:
+                unmatched = ""
+        options, rows, free, why, why_reasons = selection.choose_reasons(
+            candidates, state, info, when, token, request["filters"], unmatched)
         if token:
             options = [pair for pair in options if state["reservations"].get(pair[0], {}).get("token") == token]
         chosen = options[0] if options else None
@@ -546,10 +568,12 @@ class Machine:
         if request.get("deadline") is not None and time.monotonic() >= request["deadline"]:
             return {"error": "call deadline exceeded"}
         if token and request.get("checking"):
-            self.record(state, "recipient_checked", **info, chosen=chosen, candidates=rows)
+            self.record(state, "recipient_checked", **info, chosen=chosen, candidates=rows, why=None if chosen else why,
+                        why_reasons=None if chosen else why_reasons)
             if chosen:
                 return {"chosen": list(chosen)}
-            return {"error": "reservation expired or target unavailable", "free_at": free}
+            return {"error": "reservation expired or target unavailable", "free_at": free, "why": why,
+                    "why_reasons": why_reasons}
         if chosen and not reserve:
             self.check_log(log)
             if any(same_file(log, a.get("log")) or same_file(log, a.get("prompt_file"))
@@ -566,12 +590,18 @@ class Machine:
         if reserve and any(selection.owns(r, info) for r in state["reservations"].values()):
             reason = "session already has a reservation"
         self.record(state, "selection", **info, broker=broker, candidates=rows, chosen=None if reason else chosen,
-                   free_at=None if chosen else free, reason=reason)
+                   free_at=None if chosen else free, reason=reason, why=None if chosen else why,
+                   why_reasons=None if chosen else why_reasons)
         if reason:
-            return {"error": reason, "free_at": free}
+            return {"error": reason, "free_at": free, "why": why, "why_reasons": why_reasons}
         answer = {"chosen": list(chosen) if chosen else None, "free_at": None if chosen else free}
         if not chosen:
+            answer["why"] = why
+            answer["why_reasons"] = why_reasons
             if request.get("resume") and not reserve:
+                if any(c.session_account_changed for c in candidates):
+                    answer["reason"] = "session_account_changed"
+                    return answer
                 answer.update(redirect=key, generation=request["resume"], session=info["session"], call=info["call"])
                 # Only the store owner knows the account for a limits-only adapter.
                 prior = self.session(info["session"], owner_of(info))
@@ -651,17 +681,19 @@ class Machine:
                 candidate.write_exit(state, record)
             else:
                 self.record(state, "stale_exit", **info, instance=name, reason="account changed")
-        free = None
+        free, why, why_reasons = None, None, []
         if kind == "limit":
-            options, _, free = selection.choose((selection.Candidate(**r) for r in active["policy"]),
-                                                state, info, when)
+            options, _, free, _, entries = selection.choose_reasons(
+                (selection.Candidate(**r) for r in active["policy"]), state, info, when)
+            why_reasons = [entry for entry in entries if entry.get("instance") == name]
+            why = selection.format_reasons(why_reasons) or None
             if options:
                 free = when.isoformat()
         self.record(state, "classification", **info, instance=name, kind=kind,
                     resets_at=(observed or {}).get("resets_at"), free_at=free)
         state["active"][key] = active
         limits = selection.effective(candidate.read(state), inst, when)
-        return {"free_at": free, "kind": kind,
+        return {"free_at": free, "kind": kind, "why": why, "why_reasons": why_reasons,
                 "source_free_at": limits.get("resets_at") or limits.get("retry_at")}
 
     def journal(self, project, task, count):

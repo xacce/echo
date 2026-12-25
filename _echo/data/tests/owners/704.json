@@ -1,0 +1,17 @@
+{
+ "task": 704,
+ "chain": "chain/gates-upkeep",
+ "areas": [],
+ "tests": [
+  "echo:upkeep-auto/alone",
+  "echo:upkeep-auto/test_auto.Auto.test_a_call_that_hangs_is_stopped_and_logged",
+  "echo:upkeep-auto/test_auto.Auto.test_a_failed_call_is_logged_and_tried_again_at_the_next_interval",
+  "echo:upkeep-auto/test_auto.Auto.test_a_runner_stopped_in_the_middle_of_a_call_makes_nothing_twice",
+  "echo:upkeep-auto/test_auto.Auto.test_an_unreadable_state_calls_nothing_and_the_service_goes_on",
+  "echo:upkeep-auto/test_auto.Auto.test_at_most_per_day_calls_in_24_hours_and_zero_lifts_the_limit",
+  "echo:upkeep-auto/test_auto.Auto.test_calls_once_an_interval_and_a_restart_or_an_unfinished_scan_makes_nothing_twice",
+  "echo:upkeep-auto/test_auto.Auto.test_contributed_off_by_default_and_off_it_calls_nothing",
+  "echo:upkeep-auto/test_auto.Auto.test_failing_calls_hold_up_neither_the_runner_nor_its_tasks",
+  "echo:upkeep-auto/test_auto.Auto.test_the_service_process_calls_upkeep_and_a_second_one_ends"
+ ]
+}

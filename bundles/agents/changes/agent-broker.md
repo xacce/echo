@@ -3,6 +3,9 @@ Machine-selected calls share admission, reservations and sessions across project
 local quotas every poll_seconds (300), or active_poll_seconds (60) while in use. Reservations last
 reserve_seconds (600). All three settings belong in agents in ECHO_HOME/settings.json. With no service,
 calls use the same files and refresh stale quotas on demand.
-The calls store now uses format 2. On machines with format 1, drain calls and reservations, stop every
-runner and agent client sharing ECHO_HOME, then run agents upgrade --stopped once. Update all sets before
-restarting. Old clients cannot write the new format. The client now keeps default logs in its clone.
+The calls store now uses format 2. For a machine that has used format 1, finish or recover outstanding calls
+with the old set and let reservations expire. Stop all runners and agent clients sharing ECHO_HOME, upgrade
+each project to the new agents bundle and update all sets, then run
+`python _echo/client/echo.py agents upgrade --stopped` once before restarting. Old clients cannot write the
+new format. The operation preserves session files, quotas and the journal; new machines need no migration.
+The client now keeps default logs in its clone.

@@ -38,13 +38,29 @@ def windows_supervisor():
     return [sys.executable, "-I", "-S", str(Path(__file__).with_name("windows_job.py"))]
 
 
+def contained_argv(argv):
+    """On Windows run argv inside a job of its own, so end() takes its whole tree down at once."""
+    return [*windows_supervisor(), *argv] if os.name == "nt" else argv
+
+
+def end(proc):
+    """Stop a tree started through contained_argv. `taskkill /T` alone can take seconds."""
+    if os.name != "nt":
+        return stop(proc)
+    proc.kill()  # its only job handle closes with it
+    proc.wait()
+
+
 def spawn(argv, cwd, out, env, stdin, started=None, *, contained=False, stderr=subprocess.STDOUT):
-    if started and not contained and os.name == "nt":
+    supervised = os.name == "nt" and not contained and bool(started)
+    if supervised:
         argv = [*windows_supervisor(), *argv]
     proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=stderr,
                             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, env=env,
                             encoding="utf-8", errors="replace", start_new_session=not contained and os.name != "nt")
-    if not contained and os.name != "nt":
+    if supervised:
+        proc.echo_windows_job = True
+    elif not contained and os.name != "nt":
         proc.echo_group = proc.pid
     if started:
         try:
@@ -102,6 +118,7 @@ def group(proc):
         return proc.echo_group
     try:
         if os.getpgid(proc.pid) == proc.pid:
+            proc.echo_group = proc.pid
             return proc.pid
     except ProcessLookupError:
         pass
@@ -170,35 +187,52 @@ def stop_descendants(pid):
 
 
 def stop(proc):
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
-    else:
+    pgid = group(proc)
+    if proc.poll() is None:
+        if os.name == "nt" and getattr(proc, "echo_windows_job", False):
+            # The supervisor owns the only kill-on-close job handle. Its exit
+            # also stops descendants, even if the CLI has already exited.
+            proc.kill()
+        elif os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        elif pgid:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            stop_descendants(proc.pid)
+        proc.wait()
+    elif pgid and os.name != "nt":
         try:
-            if os.getpgid(proc.pid) == proc.pid:
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                stop_descendants(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    proc.wait()
 
 
-def guarded_json(api, argv, payload, timeout, deadline):
+def guarded_json(api, argv, payload, timeout, deadline, cancel=None):
     """Run a bounded request and refuse results delivered after the caller's deadline."""
-    end = time.monotonic() + timeout
+    until = time.monotonic() + timeout
     if deadline is not None:
-        end = min(end, deadline)
+        until = min(until, deadline)
     with tempfile.TemporaryFile() as output:
-        if time.monotonic() >= end:
+        if time.monotonic() >= until:
             raise TimeoutError("agent operation expired")
         # Only stdout carries the JSON response. A probe or hook may write
         # private diagnostics to stderr even when it succeeds.
-        proc = spawn(guarded(argv, end), api.project.root, output, api.env(), json.dumps(payload),
+        proc = spawn(guarded(argv, until), api.project.root, output, api.env(), json.dumps(payload),
                      stderr=subprocess.DEVNULL)
+        while cancel and proc.poll() is None:
+            if cancel.wait(.05):
+                # The guard's child has a session of its own on POSIX: stop by descent, not by group.
+                if os.name == "nt":
+                    end(proc)  # the guard is the job's supervisor
+                else:
+                    stop_descendants(proc.pid)
+                    proc.wait()
+                raise TimeoutError("agent operation abandoned")
         code = proc.wait()
-        if code == TIMEOUT_CODE or time.monotonic() >= end:
+        if code == TIMEOUT_CODE or time.monotonic() >= until:
             raise TimeoutError("agent operation timed out")
         if code:
             raise RuntimeError("agent operation failed")

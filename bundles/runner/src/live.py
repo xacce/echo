@@ -20,14 +20,16 @@ def _minutes(since) -> int:
 
 
 def read(runs: Runs, ids: list[int] | None) -> dict:
-    """{alive, runs, waiting, limits}: `ids` the tasks to look at (None: all).
+    """{alive, runs, waiting, limits, pending_finishes}: `ids` the tasks to look at (None: all).
 
-    runs: task -> {agent, model, minutes, finish}, every session and every finish in flight (minutes since it
+    runs: task -> {agent, model, minutes, finish}, every session and every running finish (minutes since it
     started; of two runs of one task, the newest); a session that ended and whose finish runs is reported once, as
     the finish. waiting: task -> the reason the runner last gave for not starting it, only while it is alive, from
-    this runner's start on, and not past a usage limit it named. limits: task -> free_at, the unexpired ones."""
+    this runner's start on, and not past a usage limit it named. limits: task -> free_at, the unexpired ones.
+    pending_finishes: task -> the reason (possibly "") its finish waits to start; not a running process, its task's
+    finish is not concluded whatever the task's status."""
     row = runs.row()
-    out = {"alive": runs.alive(), "runs": {}, "waiting": {}, "limits": runs.waits()}
+    out = {"alive": runs.alive(), "runs": {}, "waiting": {}, "limits": runs.waits(), "pending_finishes": {}}
     if ids is not None and not ids:
         return out
     for r in runs.in_flight(ids):
@@ -35,6 +37,9 @@ def read(runs: Runs, ids: list[int] | None) -> dict:
         since = (r["finish_started"] if finish else r["started"]) or r["started"]
         out["runs"][str(r["task"])] = {"agent": r["backend"], "model": r["model"], "minutes": _minutes(since),
                                        "finish": finish}
+    for r in runs.pending_finishes():
+        if ids is None or r["task"] in ids:
+            out["pending_finishes"][str(r["task"])] = ""
     if not out["alive"]:
         return out
     for tid, (event, data) in runs.latest_events(ids, row["events"]).items():
@@ -51,6 +56,8 @@ def read(runs: Runs, ids: list[int] | None) -> dict:
         if details.get("free_at") and str(tid) not in out["limits"]:
             continue
         out["waiting"][str(tid)] = why
+        if str(tid) in out["pending_finishes"]:
+            out["pending_finishes"][str(tid)] = why
     return out
 
 
@@ -58,7 +65,7 @@ def snapshot(api, payload) -> dict:
     """tasks:live: {ids} -> the runner's live picture."""
     with Store(api, readonly=True, scoped=False) as store:
         if not store.exists:
-            return {"alive": False, "runs": {}, "waiting": {}, "limits": {}}
+            return {"alive": False, "runs": {}, "waiting": {}, "limits": {}, "pending_finishes": {}}
         return read(Runs(store), payload["ids"])
 
 

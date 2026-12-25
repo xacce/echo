@@ -4,16 +4,14 @@ seconds)."""
 import copy
 import json
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
 import types
 from pathlib import Path
 
 from echo.testkit import Project
 
-# The stand-in adapter: tests are lines `ID TAG ...` in *.fake files (own: *.own) of FOLDER; FAKE_FAIL fails ids,
+# The stand-in adapter: tests are lines `ID TAG ...` in *.fake files (own: *.own) of FOLDER; FAKE_SKIP skips ids, FAKE_FAIL fails ids,
 # FAKE_FAIL_SHARED fails ids only in a call with other tests (a test whose result depends on the order), FAKE_DROP
 # leaves one out of the report, FAKE_SECONDS=id=N,... reports those times, FAKE_SLEEP=id=N,... sleeps that long on
 # them, FAKE_LOAD=id=U,... reports that CPU load by others over them, the test using the rest of the cores (else an
@@ -52,6 +50,8 @@ def _adapter(argv, glob):
     ids = Path(argv[2]).read_text().split()
     log = lambda k, line: Path(f"{os.environ[k]}.{time.time_ns():020d}.{os.getpid()}").write_text(line)
     log("FAKE_RUN_LOG", " ".join(ids))
+    if os.environ.get("FAKE_TIMEOUT_LOG"):
+        log("FAKE_TIMEOUT_LOG", f"{os.environ.get('ECHO_TEST_TIMEOUT', '')} {' '.join(ids)}")
     if os.environ.get("FAKE_WHERE_LOG"):
         log("FAKE_WHERE_LOG", folder)
     pairs = lambda k: dict(x.split("=") for x in os.environ.get(k, "").split(",") if x)
@@ -60,10 +60,14 @@ def _adapter(argv, glob):
             time.sleep(float(sec))
     fail, seconds, load = os.environ.get("FAKE_FAIL", "").split(","), pairs("FAKE_SECONDS"), pairs("FAKE_LOAD")
     fail += os.environ.get("FAKE_FAIL_SHARED", "").split(",") if len(ids) > 1 else []
+    skip = os.environ.get("FAKE_SKIP", "").split(",")
+    timed = os.environ.get("FAKE_TIMEOUT", "").split(",")
     group_of = {tid: next((w[6:] for w in words if w.startswith("group=")), None)
                 for _, tid, words in _lines(folder, files)}
     walls = pairs("FAKE_GROUP_SECONDS")
-    report = {i: {"result": "failed" if i in fail else "passed", "seconds": float(seconds.get(i, 0.1)),
+    report = {i: {"result": ("failed" if i in fail else "timeout" if i in timed else "skipped" if i in skip
+                             else "passed"),
+                  "seconds": float(seconds.get(i, 0.1)),
                   **({} if os.environ.get("FAKE_NO_LOAD") else {"load": {"cpu": float(load.get(i, 0)),
                                                                    "own": 1 - float(load.get(i, 0)), "disk": 0.0}})}
               for i in ids if i != os.environ.get("FAKE_DROP")}
@@ -114,11 +118,14 @@ def adapter_printing(text: str) -> str:
 
 
 def local_unit(adapters: dict[str, str], configure: dict | None = None) -> dict:
-    """The local unit: each adapter NAME is the local command NAME running `module:function`."""
+    """The local unit: each adapter NAME is the local command NAME running `module:function`. The speed suites run
+    with test_deep_performance on (its own default is off) unless `configure` sets it."""
+    configure = dict(configure or {})
+    configure["tests"] = {"test_deep_performance": True, **(configure.get("tests") or {})}
     return {"name": "local", "description": "the test project.", "api": 1, "requires": {"tests": ">=1"},
             "commands": dict(adapters),
             "contrib": {"tests:adapters": [{"id": n, "value": {"name": n, "command": n}} for n in adapters]},
-            "configure": configure or {}}
+            "configure": configure}
 
 
 ADAPTERS = {"fake": "fake:fake"}
@@ -152,8 +159,7 @@ class TestsProject:
 
     def setUp(self):
         super().setUp()
-        self.tmp = Path(tempfile.mkdtemp(prefix="echo-tests-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmp = self.temp_root()
         self.origin = self.tmp / "origin.git"
         repo = self.tmp / "project"
         subprocess.run(["git", "clone", "-q", "--bare", str(self.template.root), str(self.origin)], check=True)

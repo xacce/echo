@@ -122,6 +122,9 @@
     },
     "matt-flow": {
       "merge": {}
+    },
+    "tests-repair": {
+      "sweep": true
     }
   }
 }

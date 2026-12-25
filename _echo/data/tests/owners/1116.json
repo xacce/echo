@@ -1,0 +1,8 @@
+{
+ "task": 1116,
+ "chain": "chain/repair-1115",
+ "areas": [],
+ "tests": [
+  "echo:agents/test_client.Broker.test_hung_limits_process_is_stopped_and_healthy_candidate_can_start"
+ ]
+}

@@ -12,7 +12,7 @@ def before(api, payload) -> None:
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out):
-            c = engine.chosen("check", [], [], True, [], False)
+            c = engine.chosen("check", [], [], True, None, False)
             code = engine.cmd_check(c.tests, c.runs, ["--task", "--base", payload["base"]])
     except engine.TestsError as e:
         raise api.Refuse(f"tests: {e}")

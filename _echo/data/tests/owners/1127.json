@@ -1,0 +1,24 @@
+{
+ "task": 1127,
+ "chain": "chain/studio-load",
+ "areas": [],
+ "tests": [
+  "echo:core/test_core.ClientTests.test_a_client_in_no_worktree_either_is_not_in_a_git_worktree",
+  "echo:core/test_core.ClientTests.test_a_cyrillic_project_root_is_read_from_git_as_utf8",
+  "echo:core/test_core.ClientTests.test_a_repository_error_fails_closed_instead_of_falling_back",
+  "echo:core/test_core.ClientTests.test_an_explicit_git_override_without_a_worktree_does_not_fall_back",
+  "echo:core/test_core.ClientTests.test_explicit_repository_errors_do_not_fall_back",
+  "echo:core/test_core.ClientTests.test_inside_a_git_dir_or_bare_repository_takes_the_clients_own_project",
+  "echo:core/test_core.ClientTests.test_inside_a_worktree_the_worktree_is_the_project",
+  "echo:core/test_core.ClientTests.test_missing_git_says_so",
+  "echo:core/test_core.ClientTests.test_only_no_repository_falls_back_to_the_clients_own_project",
+  "echo:core/test_core.ClientTests.test_outside_a_worktree_the_client_takes_the_project_its_file_lies_in",
+  "echo:studio/test_studio.AutostartWindowsTests.test_a_bootstrap_failure_without_git_is_in_the_studio_log",
+  "echo:studio/test_studio.AutostartWindowsTests.test_a_failed_autostart_is_in_the_studio_log",
+  "echo:studio/test_studio.AutostartWindowsTests.test_pythonw_from_system32_serves_the_page_and_the_api",
+  "echo:studio/test_studio.ServeLogTests.test_a_client_bootstrap_failure_without_console_is_in_the_studio_log",
+  "echo:studio/test_studio.ServeLogTests.test_a_missing_pinned_set_without_console_is_in_the_studio_log",
+  "echo:studio/test_studio.ServeLogTests.test_failed_serve_without_console_is_in_the_studio_log",
+  "echo:studio/test_studio.ServeLogTests.test_without_console_serves_and_logs_a_failed_request"
+ ]
+}

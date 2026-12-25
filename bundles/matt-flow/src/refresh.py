@@ -6,7 +6,8 @@ or below REFRESH_AT on dev and no refresh task in draft, open, work or repeat (a
 person's work: it holds nothing back) -> a draft `tests-refresh`; the fast and medium tests whose measured times
 (load-adjusted medians) add up, divided by `release_parallel` (1), over FASTER_SHARE of `budget_release` and no such
 task that is not gone -> a draft "make the tests faster" (model tag medium). A draft a person dropped is not made again
-for `draft_pause_hours` (24). Drafts only: a person releases them.
+for `draft_pause_hours` (24). Drafts only: a person releases them. With the tests setting test_deep_performance off
+(the default) the refresh picks from every classified test and no "make the tests faster" draft is made.
 
 tests-refresh (the runner calls `matt-flow step prepare`; the session is `matt-flow session`, a script agent): prepare reserves a slot on its own branch refresh/<id> at the dev branch's head. The session runs
 `tests run --task --fill` there (nothing of the branch is its own, so only the filler runs: the lowest actuality on
@@ -58,7 +59,8 @@ def merged_dev(api, payload: dict) -> None:
     except ValueError:
         raise flow.FlowError("`tests list --json` failed: " + (r.stdout + r.stderr).strip()[-flow.TAIL:])
     dev, cfg, listed = flow.dev_branch(), flow.settings(), flow.tasks("list") or []
-    pool = [t for t in rows if t["speed"] not in (None, flow.NEVER) and not t["problems"]]
+    on = flow.deep()  # tests setting test_deep_performance: off, speeds pick nothing and no "faster" draft is made
+    pool = [t for t in rows if (not on or t["speed"] not in (None, flow.NEVER)) and not t["problems"]]
     stale = [t for t in pool if t["actuality"] <= REFRESH_AT]
     if stale and not any(t["type"] == REFRESH and t["status"] in OPEN for t in listed) \
             and not paused(listed, lambda t: t["type"] == REFRESH):
@@ -74,7 +76,7 @@ def merged_dev(api, payload: dict) -> None:
     parallel = max(1.0, float(cfg.get("release_parallel", 1)))
     quick = [t for t in rows if t["speed"] in ("fast", "medium") and t.get("median")]
     total = sum(t["median"] for t in quick) / parallel
-    if total > FASTER_SHARE * budget and not any(t["title"] == FASTER_TITLE and t["status"] not in flow.GONE
+    if on and total > FASTER_SHARE * budget and not any(t["title"] == FASTER_TITLE and t["status"] not in flow.GONE
                                                   for t in listed) \
             and not paused(listed, lambda t: t["title"] == FASTER_TITLE):
         worst = sorted(quick, key=lambda t: -t["median"])[:5]

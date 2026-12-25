@@ -1,0 +1,23 @@
+{
+ "task": 1018,
+ "chain": "chain/matt-flow-plan-and-calls",
+ "areas": [],
+ "tests": [
+  "echo:matt-flow/test_mattflow.AfterMergeTests.test_a_late_clean_dev_advance_refreshes_until_the_tree_is_refreshed",
+  "echo:matt-flow/test_mattflow.AfterMergeTests.test_the_required_run_includes_the_tests_owners_base_took_out_of_the_task_selection",
+  "echo:matt-flow/test_mattflow.MergeDevGitTests.test_a_base_json_conflict_without_a_tests_unit_is_left_to_the_agent_as_before",
+  "echo:matt-flow/test_mattflow.MergeDevGitTests.test_a_bom_prefixed_base_record_is_read_and_unioned_without_loss",
+  "echo:matt-flow/test_mattflow.MergeDevGitTests.test_a_conflicting_base_json_unions_both_sides_never_one_side",
+  "echo:matt-flow/test_mattflow.MergeDevGitTests.test_a_failed_first_selection_changes_nothing_and_is_an_error",
+  "echo:matt-flow/test_mattflow.MergeDevGitTests.test_a_failed_second_selection_keeps_the_required_ids_persisted",
+  "echo:matt-flow/test_mattflow.MergeDevGitTests.test_a_fresh_store_with_no_tests_commits_nothing",
+  "echo:matt-flow/test_mattflow.MergeDevGitTests.test_an_agent_commit_before_the_refresh_keeps_merge_head",
+  "echo:matt-flow/test_mattflow.MergeDevGitTests.test_bring_dev_does_not_retry_a_pending_merge_it_did_not_resolve",
+  "echo:matt-flow/test_mattflow.MergeDevGitTests.test_refresh_keeps_the_tests_owners_base_took_out_of_the_required_run",
+  "echo:matt-flow/test_mattflow.MergeDevTests.test_a_finish_that_sends_the_merge_back_does_not_run_owners_base",
+  "echo:matt-flow/test_mattflow.MergeDevTests.test_the_finish_checks_the_merge_and_refreshes_owners_base",
+  "echo:matt-flow/test_mattflow.MergeDevTests.test_the_finish_commits_base_json_with_its_store_stamp_when_owners_base_added_tests",
+  "echo:matt-flow/test_mattflow.MergeDevTests.test_without_a_tests_unit_the_finish_runs_no_owners_base",
+  "echo:tests/test_runs.RunTests.test_named_ids_are_the_tasks_own_for_speed_exclusions_but_measured_slow_stays_out"
+ ]
+}

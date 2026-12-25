@@ -1,17 +1,38 @@
 """tests: runs through the commands on a project with a stand-in adapter: proof per code, selection, speed, load,
 budget, slots, groups, lint, the slower-test task, the PR's check, actuality and the filler."""
+import contextlib
+import io
 import json
+import os
 import re
+import stat
 import subprocess
+import sys
 import time
+import types
 from pathlib import Path
+from unittest import mock
 
-from echo.testkit import TestCase
+from echo.testkit import TestCase, module
 from fixture import (ADAPTERS, GOOD_LIST, GOOD_REPORT, TestsProject, adapter_printing, adapter_source, git,
                      local_unit, logged)
 
+tests_script = module("tests.engine")
+
 
 class RunTests(TestsProject, TestCase):
+    tags = ("cpu-low", "disk-low")
+
+    def slots_and_six_tests(self, reserve: bool = False) -> None:
+        """Two slots initialized and six tests in two groups of three; RESERVE: one slot is taken by a task."""
+        self.local(configure={"slots": {"count": 2}})
+        self.commit("more.fake", "".join(f"t{i} group={'AB'[i // 3]}\n" for i in range(6)))
+        r = self.echo("slots", "init")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        if reserve:
+            r = self.echo("slots", "reserve", "busy")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_runs_once_per_code_exclusive_alone(self):
         self.commit("more.fake", "t1\nt2 exclusive\nt3 exclusive cpu-high\n")
         r = self.run_tests("run")
@@ -103,26 +124,81 @@ class RunTests(TestsProject, TestCase):
         self.assertNotIn("fake:t2", r.stdout)
         self.assertIn("fake:t1: too-slow", self.run_tests("check").stdout)
 
-    def test_the_limit_grows_with_the_load(self):
+    def measured_under_load(self, configure: dict | None = None):
+        """The project with t1 and t2 measured fast, a code commit, and a run under 50% load: (the run, t1's record)."""
+        if configure is not None:
+            self.local(configure=configure)
         self.commit("more.fake", "t1\nt2\n")
         self.assertEqual(self.run_tests("run").returncode, 0)  # measured: fast
         self.commit("code.txt")
         r = self.run_tests("run", FAKE_SECONDS="t1=9.5,t2=10.5", FAKE_LOAD="t1=0.5,t2=0.5")  # too-slow over 5s
+        runs = [json.loads(l) for l in (self.journal() / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
+        t1 = next(x for x in runs if x["test"] == "fake:t1" and x["seconds"] == 9.5)
+        return r, t1
+
+    def null_load_diagnostics(self, configure: dict | None, deep: bool, load_cap: float):
+        """run_selected on a passed test whose adapter reported an explicit null load, under the configured
+        test_deep_performance and load_cap settings (deep and load_cap assert the raw settings; cmd_run counts
+        load_cap only with deep performance on). configure None: the project's defaults, without the fixture's
+        deep override."""
+        if configure is None:
+            unit = local_unit(ADAPTERS)
+            unit["configure"] = {}
+            self.write("_echo/local/unit.json", json.dumps(unit, indent=1))
+            git(self.repo, "add", "-A")
+            git(self.repo, "commit", "-q", "-m", "local")
+        else:
+            self.local(configure=configure)
+        cfg = self.p.api("tests").settings
+        self.assertEqual((bool(cfg["test_deep_performance"]), float(cfg["load_cap"])), (deep, load_cap))
+        cap = load_cap if deep else 1.0
+        test = tests_script.Test("python:t1", "python", "a.py", frozenset(), tests_script.Speed("fast", 0.1, 5))
+        run = tests_script.Run(None, dict(tests_script.LIMITS), cap=cap, deep=deep)
+        results = {test.id: run.judge(test, {"result": "passed", "seconds": 0.1, "load": None})}
+        out = io.StringIO()
+        with mock.patch.multiple(tests_script, execute=lambda *a, **k: (results, {}),
+                                 settle=lambda *a, **k: [], marked_red=lambda: {}), \
+                mock.patch.object(tests_script, "record") as record, contextlib.redirect_stdout(out):
+            rc = tests_script.run_selected([test], types.SimpleNamespace(by_test={}), run, ["wip.txt"],
+                                           verdict=False)
+        return rc, out.getvalue(), record
+
+    def test_the_limit_grows_with_the_load_when_a_project_turns_accounting_on(self):
+        r, t1 = self.measured_under_load({"tests": {"load_cap": 5}})
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("passed only under load: fake:t1 (9.5s <= 5s x2 = 10.0s; load cpu 50%, disk 0%)", r.stdout)
         self.assertIn("too-slow: fake:t2 (10.5s > 5s x2 = 10.0s; load cpu 50%, disk 0%)", r.stdout)
-        runs = [json.loads(l) for l in (self.journal() / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
-        t1 = next(x for x in runs if x["test"] == "fake:t1" and x["seconds"] == 9.5)
         self.assertEqual((t1["result"], t1["load"], t1["multiplier"]),
                          ("passed", {"cpu": 0.5, "own": 0.5, "disk": 0.0}, 2.0))
 
-        self.local(configure={"tests": {"load_cap": 1}})
-        self.commit("more.fake", "t1\nt2\nt3\n")  # new: the very-slow limit
-        r = self.run_tests("run", "--id", "fake:t3", FAKE_SECONDS="t3=160", FAKE_LOAD="t3=0.5")
-        self.assertIn("too-slow: fake:t3 (160.0s > 150s)", r.stdout)  # load_cap 1: no scaling
-
         r = self.run_tests("run", "--force", "--id", "fake:t1", FAKE_NO_LOAD="1")
         self.assertIn("limits unscaled for 1 test(s): adapter fake reports no load per test", r.stdout)
+
+    def test_load_accounting_is_off_by_default(self):
+        r, t1 = self.measured_under_load()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("too-slow: fake:t1 (9.5s > 5s)", r.stdout)  # the load by others does not excuse it
+        self.assertIn("too-slow: fake:t2 (10.5s > 5s)", r.stdout)
+        self.assertNotIn("passed only under load", r.stdout)
+        self.assertEqual(t1["multiplier"], 1.0)
+
+    def test_psutil_missing_is_reported_only_with_load_accounting_on(self):
+        for name, configure, deep, load_cap in (
+                ("default", None, False, 1.0),
+                ("deep off with load_cap 5", {"tests": {"test_deep_performance": False, "load_cap": 5}}, False, 5.0),
+                ("explicit load_cap 1", {"tests": {"load_cap": 1}}, True, 1.0)):
+            with self.subTest(name):
+                rc, out, record = self.null_load_diagnostics(configure, deep, load_cap)
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn("unscaled", out)
+                record.assert_not_called()
+        rc, out, record = self.null_load_diagnostics(
+            {"tests": {"test_deep_performance": True, "load_cap": 5}}, True, 5.0)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("limits unscaled"), 1, out)
+        self.assertIn("limits unscaled for 1 test(s): psutil is missing for", out)
+        record.assert_called_once()
+        self.assertEqual(record.call_args[0][0], tests_script.NO_PSUTIL)
 
     def test_a_bad_setting_is_refused_by_its_schema(self):
         self.local(configure={"tests": {"load_cap": 0.5}})
@@ -136,21 +212,18 @@ class RunTests(TestsProject, TestCase):
         r = self.run_tests("run", "--budget", "2", FAKE_SLEEP="t1=60")
         self.assertLess(time.monotonic() - start, 40)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("over budget: the run spent its 2s of clean time and was killed", r.stdout)
+        self.assertIn("over budget: the run spent its 2s of budget and was killed", r.stdout)
         verdict = re.search(r"^budget: ([\d.]+)s clean of 2s spent in ([\d.]+)s wall; ", r.stdout, re.M)
         self.assertIsNotNone(verdict, r.stdout)
         self.assertGreaterEqual(float(verdict[1]), 2.0)  # spent: killed only then
-        self.assertGreaterEqual(float(verdict[2]), float(verdict[1]))  # a loaded wall second spends less
+        # off by default: a wall second is a clean second
+        self.assertAlmostEqual(float(verdict[2]), float(verdict[1]), delta=0.2)
         self.assertIn("timeout: fake:t1", r.stdout)
         self.assertIn("fake:t1  new (no time yet)  []  never, 0 runs", self.run_tests("list").stdout)  # not a run
         self.assertFalse((self.journal() / "actuality.json").exists())  # killed: actuality untouched
 
     def test_a_long_run_borrows_free_slots(self):
-        self.local(configure={"slots": {"count": 2}})
-        self.commit("more.fake", "".join(f"t{i} group={'AB'[i // 3]}\n" for i in range(6)))
-        self.assertEqual(self.echo("slots", "init").returncode, 0)
-        r = self.echo("slots", "reserve", "busy")  # one slot is taken
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.slots_and_six_tests(reserve=True)
         where = self.tmp / "where.log"
         r = self.run_tests("run", FAKE_WHERE_LOG=str(where))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -163,6 +236,18 @@ class RunTests(TestsProject, TestCase):
         self.assertIn("slot 2: free", status)  # the borrowed slot is free again
         self.assertIn("busy", status)
 
+    def test_a_run_capped_to_no_slots_stays_in_its_folder(self):
+        self.slots_and_six_tests()
+        r = self.run_tests("run", "--parallel", "0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("running in parallel", r.stdout)
+        self.assertEqual(sorted(" ".join(self.ran()).split()), sorted(["b1"] + [f"t{i}" for i in range(6)]))
+        self.assertEqual(self.run_tests("run", "--parallel", "-1").returncode, 2)
+        self.local(configure={"slots": {"count": 2}, "tests": {"parallel": 0}})
+        r = self.run_tests("run", "--force", "--parallel", "4")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("running in parallel", r.stdout)  # the setting still caps: 4 does not raise 0
+
     def test_the_cost_of_a_group_is_printed_and_kept(self):
         self.commit("more.fake", "t1 group=G\nt2 group=G\nt3 group=H\nt4\n")
         self.assertIn("fake:t1  new (no time yet)  []  group G  never, 0 runs", self.run_tests("list").stdout)
@@ -170,18 +255,228 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual([(rows[i]["group"], rows[i]["group_size"]) for i in ("fake:t1", "fake:t3", "fake:t4")],
                          [("fake:G", 2), ("fake:H", 1), ("fake:t4", 1)])  # a test without a group: its own
         self.assertIsNone(rows["fake:t1"]["last"])
+        self.assertEqual(rows["fake:t1"]["setup"], 0.0)  # not prepared yet: unknown
         none = self.run_tests("groups")  # nothing known yet: no numbers, no error
         self.assertEqual((none.returncode, none.stdout), (0, ""))
         r = self.run_tests("run", FAKE_GROUP_SECONDS="G=4,H=0.5", FAKE_SECONDS="t1=0.5,t2=0.5,t3=0.1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead", r.stdout)
         self.assertNotIn("fake:H", r.stdout)  # prepared in under a second: not worth a line
-        last = {t["id"]: t for t in json.loads(self.run_tests("list", "--json").stdout)}["fake:t3"]["last"]
+        rows = {t["id"]: t for t in json.loads(self.run_tests("list", "--json").stdout)}
+        last = rows["fake:t3"]["last"]
         self.assertEqual((last["result"], last["commit"], last["seconds"] is not None, bool(last["at"])),
                          ("passed", git(self.repo, "rev-parse", "HEAD"), True, True))
+        self.assertEqual([rows[i]["setup"] for i in ("fake:t1", "fake:t2", "fake:t4")], [3.0, 3.0, 0.0])  # G's, once
+        r = self.run_tests("run", "--force", "--id", "fake:t1", "--id", "fake:t2", "--budget", "auto",
+                           FAKE_GROUP_SECONDS="G=4", FAKE_SECONDS="t1=0.5,t2=0.5")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # fast: each the medium limit (5), G's 3s once, a minute
+        self.assertIn("budget auto: 73s, the 2 test(s)' too-slow bounds, their groups' preparation and 60s", r.stdout)
+        self.assertIn("a finite number of seconds over 0 or auto", self.run_tests("run", "--budget", "inf").stderr)
         shown = self.run_tests("groups", "--id", "fake:t2", "--id", "fake:t4").stdout  # t4: no group, no time
         self.assertEqual(shown.splitlines(), ["fake:G: 4.0s wall, 1.0s in its 2 tests, 3.0s overhead"])
         self.assertIn("fake:H: 0.5s wall", self.run_tests("groups", "--id", "fake:t3", "--all").stdout)
+
+    def test_a_flaky_test_is_recorded_once_and_shown_by_list(self):
+        """A test found red that passes at a commit is flaky: one journal record (the commit it was red at when the
+        source knew it, the commit it passed at, the source); the runs, so the proof, stay as they were."""
+        self.commit("more.fake", "t1\nt2\n")
+        head, red = git(self.repo, "rev-parse", "HEAD"), git(self.repo, "rev-parse", "HEAD~1")
+        self.assertEqual(self.run_tests("flaky").stdout, "0 flaky tests\n")
+        r = self.run_tests("flaky", "add", "fake:t1", "fake:t2", "--passed", head, "--source", "sweep #1")
+        self.assertEqual((r.returncode, r.stdout), (0, "flaky: 2 of 2 test(s) recorded in the journal\n"), r.stderr)
+        r = self.run_tests("flaky", "add", "fake:t1", "--passed", head, "--red", red, "--source", "sweep #2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        again = self.run_tests("flaky", "add", "fake:t1", "--passed", head, "--red", red, "--source", "sweep #2")
+        self.assertIn("0 of 1 test(s) recorded in the journal, 1 were there", again.stdout)  # a task run twice
+        rows = {t["id"]: t for t in json.loads(self.run_tests("list", "--json").stdout)}
+        got = [(f["red"], f["passed"], f["source"], bool(f["at"])) for f in rows["fake:t1"]["flaky"]]
+        self.assertEqual(got, [(None, head, "sweep #1", True), (red, head, "sweep #2", True)])
+        self.assertEqual(rows["fake:b1"]["flaky"], [])
+        self.assertEqual((rows["fake:t1"]["state"], rows["fake:t1"]["runs"]), ("never", 0))  # no run was made up
+        self.assertIn("never, 0 runs, actuality 0 on main, flaky 2x", self.run_tests("list", "--id", "fake:t1").stdout)
+        listed = json.loads(self.run_tests("flaky", "--json").stdout)
+        self.assertEqual([(row["id"], len(row["records"])) for row in listed], [("fake:t1", 2), ("fake:t2", 1)])
+        self.assertIn(f"fake:t1  2x  last: red at {red[:10]}, passed at {head[:10]}  sweep #2",
+                      self.run_tests("flaky").stdout)
+
+    def test_flaky_add_refuses_what_is_no_test_or_no_commit(self):
+        head = git(self.repo, "rev-parse", "HEAD")
+        r = self.run_tests("flaky", "add", "fake:zz", "--passed", head, "--source", "x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no such tests: fake:zz", r.stderr)
+        r = self.run_tests("flaky", "add", "fake:b1", "--passed", "nope", "--source", "x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--passed: no such commit: nope", r.stderr)
+        r = self.run_tests("flaky", "add", "fake:b1", "--passed", head, "--red", "nope", "--source", "x")
+        self.assertIn("--red: no such commit: nope", r.stderr)
+        self.assertEqual(self.run_tests("flaky", "add", "fake:b1", "--source", "x").returncode, 2)  # --passed missing
+        self.assertEqual(self.run_tests("flaky", "add", "--passed", head, "--source", "x").returncode, 2)  # no ids
+        self.assertEqual(self.run_tests("flaky").stdout, "0 flaky tests\n")
+
+    def test_allow_missing_returns_missing_ids_runs_the_rest_and_writes_the_report(self):
+        """--ids-file keeps a large selection off the command line; --allow-missing returns an unknown id as missing
+        instead of refusing the batch, runs the rest, and --report writes every test\'s own outcome."""
+        self.commit("more.fake", "t1\nt2\n")
+        ids = self.tmp / "ids.txt"
+        ids.write_text("fake:t1\nfake:gone\nfake:t2\n", encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--allow-missing", "--ids-file", str(ids), "--report", str(report),
+                           FAKE_FAIL="t2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("failed: fake:t2", r.stdout)
+        self.assertIn("missing: fake:gone", r.stdout)
+        self.assertEqual(self.ran(), ["t1 t2"])
+        got = {k: v["result"] for k, v in json.loads(report.read_text(encoding="utf-8")).items()}
+        self.assertEqual(got, {"fake:t1": "passed", "fake:gone": "missing", "fake:t2": "failed"})
+        strict = self.run_tests("run", "--ids-file", str(ids))
+        self.assertEqual(strict.returncode, 1)
+        self.assertIn("no such tests: fake:gone", strict.stderr)
+        listed = json.loads(self.run_tests("list", "--json", "--allow-missing", "--ids-file", str(ids)).stdout)
+        self.assertEqual([t["id"] for t in listed], ["fake:t1", "fake:t2"])
+
+    def test_an_all_missing_bound_never_runs_an_adapter_and_reports_each_missing(self):
+        ids = self.tmp / "gone.txt"
+        ids.write_text("fake:gone1\nfake:gone2\n", encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--allow-missing", "--ids-file", str(ids), "--report", str(report))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), [])  # no adapter was called
+        self.assertIn("missing: fake:gone1", r.stdout)
+        self.assertIn("missing: fake:gone2", r.stdout)
+        got = {k: v["result"] for k, v in json.loads(report.read_text(encoding="utf-8")).items()}
+        self.assertEqual(got, {"fake:gone1": "missing", "fake:gone2": "missing"})
+
+    def test_a_large_selection_of_long_ids_travels_in_a_file_and_is_reported_whole(self):
+        names = [f"long_test_name_{i:03d}_" + "x" * 40 for i in range(240)]
+        self.commit("more.fake", "".join(n + "\n" for n in names))
+        ids = self.tmp / "ids.txt"
+        ids.write_text("".join(f"fake:{n}\n" for n in names), encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--allow-missing", "--ids-file", str(ids), "--report", str(report))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(len(got), 240)
+        self.assertTrue(all(v["result"] == "passed" for v in got.values()))
+        listed = json.loads(self.run_tests("list", "--json", "--ids-file", str(ids)).stdout)
+        self.assertEqual(len(listed), 240)
+
+    def test_an_empty_id_selection_selects_nothing_for_list_and_run(self):
+        """An explicit empty selection (an empty --ids-file) is not the absent filter: it selects no test at all."""
+        self.commit("more.fake", "t1\nt2\n")
+        ids = self.tmp / "empty.txt"
+        ids.write_text("", encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--ids-file", str(ids), "--report", str(report))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8")), {})
+        self.assertEqual(json.loads(self.run_tests("list", "--json", "--ids-file", str(ids)).stdout), [])
+
+    def test_a_dropped_adapter_result_is_not_a_discovery_miss_in_the_report(self):
+        self.commit("more.fake", "t1\nt2\n")
+        ids = self.tmp / "ids.txt"
+        ids.write_text("fake:t1\nfake:gone\nfake:t2\n", encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--allow-missing", "--ids-file", str(ids), "--report", str(report),
+                           FAKE_DROP="t2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        got = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(got["fake:t1"]["result"], "passed")
+        self.assertEqual(got["fake:gone"], {"result": "missing", "listed": False})
+        self.assertEqual(got["fake:t2"], {"result": "missing"})  # listed, the adapter omitted it
+
+    def test_the_report_has_the_final_result_after_settle_moves_the_speed(self):
+        self.commit("more.fake", "t1\n")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)  # measured fast
+        self.commit("code.txt")
+        first = self.tmp / "first.json"
+        r = self.run_tests("run", "--id", "fake:t1", "--report", str(first), FAKE_SECONDS="t1=6")
+        self.assertEqual(r.returncode, 1)  # too-slow while it stays fast
+        self.assertEqual(json.loads(first.read_text(encoding="utf-8"))["fake:t1"]["result"], "too-slow")
+        second = self.tmp / "second.json"
+        r = self.run_tests("run", "--id", "fake:t1", "--report", str(second), FAKE_SECONDS="t1=6")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # the median moved it to slow: passed
+        self.assertEqual(json.loads(second.read_text(encoding="utf-8"))["fake:t1"]["result"], "passed")
+        self.assertNotIn("too-slow: fake:t1", r.stdout)
+
+    def test_the_report_represents_cached_tests_explicitly(self):
+        self.commit("more.fake", "t1\n")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--id", "fake:t1", "--report", str(report))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.ran()), 1)  # cached: nothing ran again
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8")),
+                         {"fake:t1": {"result": "passed", "cached": True}})
+
+    def test_report_with_the_filler_is_rejected(self):
+        self.commit("more.fake", "t1\n")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--fill", "--budget", "5", "--report", str(report))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--report cannot be combined with --fill", r.stderr)
+        self.assertFalse(report.exists())
+
+    def test_a_budget_killed_run_report_has_timeout_and_started(self):
+        self.commit("more.fake", "t1\n")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--id", "fake:t1", "--budget", "1", "--report", str(report),
+                           FAKE_SLEEP="t1=30")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8")),
+                         {"fake:t1": {"result": "timeout", "started": True}})
+
+    def test_missing_ids_are_resolved_against_discovery_before_unmeasured(self):
+        self.commit("more.fake", "t1\n")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)  # measured
+        ids = self.tmp / "ids.txt"
+        ids.write_text("fake:t1\nfake:gone\n", encoding="utf-8")
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--unmeasured", "--allow-missing", "--ids-file", str(ids), "--report", str(report))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        got = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(got, {"fake:gone": {"result": "missing", "listed": False}})  # t1 was found, not missing
+
+    def test_a_journal_write_failure_leaves_no_report(self):
+        self.commit("more.fake", "t1\n")
+        self.assertEqual(self.run_tests("run", "--id", "fake:t1").returncode, 0)
+        runs = self.journal() / "runs.jsonl"
+        report = self.tmp / "report.json"
+        os.chmod(runs, stat.S_IREAD)
+        try:
+            r = self.run_tests("run", "--force", "--id", "fake:t1", "--report", str(report))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertFalse(report.exists())
+        finally:
+            os.chmod(runs, stat.S_IWRITE | stat.S_IREAD)
+
+    def test_a_cached_and_a_fresh_skip_are_not_passes(self):
+        """A skipped run counts as proven (not red), so a second run without --force skips it; --force runs it fresh
+        and --report says skipped, never passing it off as passed."""
+        self.commit("more.fake", "t1\nt2\n")
+        self.assertEqual(self.run_tests("run", FAKE_SKIP="t1").returncode, 0)
+        r = self.run_tests("run")
+        self.assertIn("already passed on this code", r.stdout)
+        self.assertEqual(len(self.ran()), 1)  # cached: nothing ran
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--force", "--id", "fake:t1", "--report", str(report), FAKE_SKIP="t1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.ran()), 2)  # fresh: it ran
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["fake:t1"]["result"], "skipped")
+
+    def test_two_identical_flaky_adds_under_the_journal_lock_make_one_record(self):
+        head = git(self.repo, "rev-parse", "HEAD")
+        cmd = [sys.executable, str(self.repo / "_echo" / "client" / "echo.py"), "tests", "flaky", "add", "fake:b1",
+               "--passed", head, "--source", "sweep #1"]
+        procs = [subprocess.Popen(cmd, cwd=self.repo, env=self.p.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True) for _ in range(2)]
+        outs = [p.communicate(timeout=60) for p in procs]
+        self.assertEqual([p.returncode for p in procs], [0, 0])
+        lines = (self.journal() / "flaky.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        said = sorted(o[0].strip() for o in outs)
+        self.assertIn("flaky: 1 of 1 test(s) recorded in the journal", said)
+        self.assertIn("flaky: 0 of 1 test(s) recorded in the journal, 1 were there", said)
 
     def test_unclassified_tests_block_commit_and_run(self):
         r = self.commit("bad.fake", "t1 fast cpu-high cpu-low\n", hook=True)
@@ -249,6 +544,20 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(listed("--task"), ["fake:n1"])  # the task's own tests: every speed
         self.assertEqual(listed(ECHO_TESTS_NOT="very-slow"), [])  # every other run skips it (b1: still new)
         self.assertEqual(listed("--not", "slow", "--not", "very-slow"), [])
+
+    def test_named_ids_are_the_tasks_own_for_speed_exclusions_but_measured_slow_stays_out(self):
+        """Ordinary named filters are unchanged; --own gives the preserved merge selection the task test's first
+        run (unmeasured is not hidden by very-slow) while a measured slow test is still excluded."""
+        self.commit("more.fake", "t1\nt2\n")
+        r = self.run_tests("run", "--id", "fake:t2", FAKE_SECONDS="t2=20")  # measured very-slow
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        listed = lambda *a, **env: [l.split()[0] for l in self.run_tests("list", *a, **env).stdout.splitlines()[:-1]]  # noqa: E731
+        self.assertEqual(listed("--id", "fake:t1", ECHO_TESTS_NOT="slow,very-slow"), [])  # ordinary: hidden
+        self.assertEqual(listed("--id", "fake:t1", "--tag", "very-slow"), ["fake:t1"])  # ordinary: still very-slow
+        self.assertEqual(listed("--id", "fake:t1", "--own", ECHO_TESTS_NOT="slow,very-slow"), ["fake:t1"])  # first run
+        self.assertEqual(listed("--id", "fake:t2", "--own", ECHO_TESTS_NOT="slow,very-slow"), [])  # measured slow out
+        self.assertEqual(listed("--id", "fake:t1", "--own", ECHO_TESTS_NOT="very-slow"), ["fake:t1"])
+        self.assertEqual(listed("--id", "fake:t2", "--own", ECHO_TESTS_NOT="very-slow"), [])
 
     def test_unmeasured_tests_a_selection_hides_are_said_and_measured_on_demand(self):
         self.commit("more.fake", "t1\n")  # a fresh clone: no runs, every test new
@@ -327,6 +636,35 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("refs/heads/task/t1", git(self.origin, "ls-remote", "--heads", "."))
 
+    def test_pr_lets_tests_excused_at_this_head_and_fork_point_only(self):
+        git(self.repo, "switch", "-q", "-c", "task/t1")
+        self.commit("task.fake", "n1\nn2\n")
+        self.assertEqual(self.run_tests("run", "--task", FAKE_FAIL="n2").returncode, 1)
+        head, start = git(self.repo, "rev-parse", "HEAD"), git(self.repo, "merge-base", "origin/main", "HEAD")
+
+        def excusal(head: str, start: str) -> str:
+            return json.dumps({"head": head, "start": start, "tests": {"fake:n2": "failed at the start too"}})
+
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal("0" * 40, start))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("fake:n2: failed", r.stderr)
+        self.assertIn("ECHO_TESTS_EXCUSED ignored", r.stderr)
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal(head, head))  # another fork point
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("fake:n2: failed", r.stderr)
+
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal(head, start))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tests red before this branch's change, not its own (excused):\n"
+                      "  fake:n2: failed; failed at the start too", r.stdout)
+        self.assertIn("refs/heads/task/t1", git(self.origin, "ls-remote", "--heads", "."))
+
+        self.commit("more.txt")  # a later HEAD: the excusal holds no more
+        r = self.echo("pr", "open", "--title", "F", ECHO_TESTS_EXCUSED=excusal(head, start))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("  fake:n2: ", r.stderr)
+        self.assertIn("ECHO_TESTS_EXCUSED ignored", r.stderr)
+
     def actuality(self, values: dict[str, float], branch: str = "main") -> None:
         path = self.journal() / "actuality.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -362,6 +700,24 @@ class RunTests(TestsProject, TestCase):
         self.assertEqual(sorted(section[1:]), ["  failed: fake:t3",
                                                "  order-dependent: fake:t2 (failed in the shuffled order, passed alone)"])
         self.assertEqual(self.actual(), {"b1": 1.0, "t1": 1.0, "t2": 1.0, "t3": 1.0, "t4": 0.9, "t5": 1.0})
+
+    def test_skip_id_leaves_a_test_out_of_the_selection_and_the_filler(self):
+        """A caller that judged a test already (matt-flow: a sibling's test red before the work's change) runs the
+        rest without it: neither selected nor picked by the filler."""
+        self.commit("more.fake", "t1\nt2\nt3\nt4\nt5\n")
+        measured = {f"t{i}": 4.0 for i in range(2, 6)} | {"b1": 4.0}  # 4s each: in 10s two fit, a third must run
+        self.assertEqual(self.run_tests("run", FAKE_SECONDS=",".join(f"{k}={v}" for k, v in measured.items()))
+                         .returncode, 0)
+        self.commit("code.txt")
+        self.actuality({"b1": 1.0, "t2": 0.2, "t3": 0.1, "t4": 0.9, "t5": 0.3})
+        report = self.tmp / "report.json"
+        r = self.run_tests("run", "--id", "fake:t1", "--id", "fake:t2", "--skip-id", "fake:t2", "--report", str(report))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ran()[-1], "t1")
+        self.assertEqual(list(json.loads(report.read_text(encoding="utf-8"))), ["fake:t1"])
+        r = self.run_tests("run", "--id", "fake:t1", "--budget", "10", "--fill", "--skip-id", "fake:t3")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # t1 passed on this HEAD already: only the filler ran
+        self.assertEqual(sorted(self.ran()[-1].split()), ["t2", "t4", "t5"])  # t3, the lowest, was skipped
 
     def test_a_filler_test_the_window_kills_keeps_its_actuality(self):
         self.commit("more.fake", "t1\nt2\nt3\nt4\n")
@@ -464,6 +820,14 @@ class AdapterTests(TestsProject, TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("adapter bad (local:bad): list 0 test(s): the contract holds", r.stdout)
 
+    def test_adapter_check_accepts_an_incomplete_listing_object_and_names_its_reason(self):
+        listing = ('json.dumps({"tests": [{"id": "d", "file": "base.fake"}], '
+                   '"incomplete": "module did not import"})')
+        r = self.check_of(adapter_source(listing))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("adapter bad (local:bad): list 1 test(s), incomplete: module did not import, run d: "
+                      "the contract holds", r.stdout)
+
     def test_adapter_check_names_a_path_that_is_not_repo_relative(self):
         """`--task` and lint match `file` against `git diff --name-only`: a path that only looks right never does."""
         for bad in ("C:/a/b.py", "tests\\sub\\test_x.py", "./tests/test_x.py", "tests//test_x.py"):
@@ -478,6 +842,7 @@ class AdapterTests(TestsProject, TestCase):
                 ('json.dumps([{"id": "d", "file": "missing.fake"}])', GOOD_REPORT, "list: d: no such file: missing.fake"),
                 ('json.dumps([{"id": "d", "file": "base.fake"}, {"id": "d", "file": "base.fake"}])', GOOD_REPORT,
                  "list: id d is listed 2 times"),
+                ('json.dumps({"tests": []})', GOOD_REPORT, "list: JSON object without an incomplete reason"),
                 (GOOD_LIST, "'not json'", "run d: the report is not JSON"),
                 (GOOD_LIST, "json.dumps({})", "run d: the report has no result for the id it was given"),
                 (GOOD_LIST, 'json.dumps({"d": {"result": "passed"}})', "run d: no seconds (a number)")):

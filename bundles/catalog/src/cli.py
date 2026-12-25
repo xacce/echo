@@ -22,8 +22,11 @@ def _area_tag(ap, many: bool) -> None:
 
 
 def index(api, argv) -> int:
-    _parse("index", argv, lambda ap: None)
-    print(index_mod.render(Catalog(api)), end="")
+    def b(ap):
+        ap.add_argument("--context", action="store_true",
+                        help="print nothing when the set has no areas or tags to pick from (agents:context)")
+    a = _parse("index", argv, b)
+    print(index_mod.text(api, a.context), end="")
     return 0
 
 

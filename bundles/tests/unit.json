@@ -1,12 +1,12 @@
 {
  "name": "tests",
  "description": "Tests by tag and measured speed, run in borrowed slots within a budget; the journal proves the code at HEAD passed them; the owner catalog says whose a test is; a PR needs its task's tests passed.",
- "api": 1,
+ "api": 7,
  "requires": {"catalog": ">=1", "pr": ">=1", "problems": ">=1", "slots": ">=1", "tasks": ">=2", "versions": ">=1"},
  "exports": {"modules": ["machine_load", "engine"]},
  "commands": {"list": "cli:list_", "groups": "cli:groups_", "run": "cli:run_", "check": "cli:check_",
               "lint": "cli:lint_", "merged": "cli:merged_", "adapter": "cli:adapter_", "owners": "cli:owners_",
-              "perma": "cli:perma_"},
+              "perma": "cli:perma_", "red": "cli:red_", "flaky": "cli:flaky_"},
  "points": {
   "adapters": {"mode": "data",
                "description": "A test adapter: NAME starts its tests' ids (NAME:ID); COMMAND is a command of the contributing unit, run as `COMMAND list FOLDER` (prints [{id, file, tags, group}]) and `COMMAND run FOLDER IDS REPORT` (IDS a file of the ids, one a line; REPORT the JSON file it writes, {id: {result, seconds}}). `tests adapter NAME` checks the contract.",
@@ -26,8 +26,13 @@
               "limits": {"type": "object", "default": {}, "propertyNames": {"enum": ["fast", "medium", "slow", "very-slow"]},
                          "additionalProperties": {"type": "number", "exclusiveMinimum": 0},
                          "description": "a speed's limit in seconds (default fast 1.5, medium 5, slow 15, very-slow 150)"},
-              "load_cap": {"type": "number", "minimum": 1, "default": 5, "description": "the most a limit grows under the machine's load (1: off)"},
+              "load_cap": {"type": "number", "minimum": 1, "default": 1, "description": "the most a limit and a budget are scaled by the machine's load (1, the default: load accounting is off; a project that needs it sets e.g. 5)"},
               "parallel": {"type": "integer", "minimum": 0, "default": 4, "description": "slots a long run borrows at most (0: none)"},
+              "test_deep_performance": {"type": "boolean", "default": false, "description": "speeds judge and select tests: too-slow, selection by speed, draft tasks to make a test faster, load accounting (off, the default: a speed is only measured and shown)"},
+              "test_timeout": {"type": "number", "minimum": 0, "default": 300, "description": "seconds one test may run before it is stopped as timeout (0: no bound)"},
+              "test_timeouts": {"type": "object", "default": {}, "additionalProperties": {"type": "number", "minimum": 0},
+                                "propertyNames": {"type": "string", "minLength": 1},
+                                "description": "chosen tests' own hang bound in seconds: {test id or fnmatch glob of ids: seconds}; a test matching none keeps test_timeout; when several match the most specific wins (an exact id over a glob, among globs the longest pattern); 0: no bound for those tests"},
               "ignore": {"type": "array", "items": {"type": "string"}, "default": ["*.md", "_echo/*"],
                          "description": "globs of files whose change keeps a run's proof (the code is the same)"}
              }},
@@ -36,6 +41,7 @@
  "data": {
   "journal": {"scope": "clone", "format": 1},
   "owners": {"scope": "git", "format": 1},
-  "perma": {"scope": "git", "format": 1}
+  "perma": {"scope": "git", "format": 1},
+  "marks": {"scope": "git", "format": 1}
  }
 }

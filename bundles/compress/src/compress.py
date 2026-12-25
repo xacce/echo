@@ -2,7 +2,9 @@
 `compress`; what is done with the result is the caller's (`then`: commands `[unit, command, args...]`, `{text}` the
 compressed text, run in order; a failed one blocks the task). The compressed text is the task's `result` section.
 Knowledge a `catalog set` changed (catalog:changed) is compressed and set back the same way, then a `keys` task
-writes its search keys (catalog's store `keys`).
+writes its search keys (catalog's store `keys`). A later set of the same section in the same checkout drops the
+compression queued for it earlier (never run). No text to compress (the file gone, the section empty) is refused
+before the model; an empty answer block is said as empty, never as missing.
 
 A task that reads or writes files is bound to the checkout the text is in (field `worktree`) and, in a slot, to the
 slot's reservation (field `reservation`), read under the slot's guard (slots' `state`) together with the text; its
@@ -240,6 +242,12 @@ def queue(api, area: str, tag: str | None, rel: str) -> None:
         title = ("compress knowledge: " if kind == "compress" else "search keys: ") + area + (f" / {tag}" if tag else "")
         tid = tasks(api, "add", title, "--type", kind, *_fields(want))
         tasks(api, "release", tid)
+        if kind == "compress":  # the same section set again, in another file: the earlier one is stale
+            section = {k: want[k] for k in ("area", "tag", "worktree")}
+            for t in waiting:
+                if knowledge_task(t) and {k: t["fields"].get(k) for k in section} == section:
+                    tasks(api, "move", str(t["id"]), "dropped", "--reason", f"superseded by #{tid}: the same section "
+                          "was set again")
 
 
 # --- the steps of the types compress and keys ---
@@ -256,14 +264,24 @@ def keys_head() -> str:
     return search.PROMPT.read_text(encoding="utf-8") + SPLIT
 
 
+def no_text(task: dict) -> str:
+    f = task["fields"]
+    if knowledge_task(task):
+        return (f"nothing to compress: {f['file']} is missing or holds no text of {f['area']} / "
+                f"{f['tag'] or 'common'} in {f.get('worktree') or 'this checkout'}; no model was run")
+    return "nothing to compress: the task's description is empty; no model was run"
+
+
 def prepare(api, task: dict) -> dict:
     f = task["fields"]
     # the guard is held only around the reads the task is bound to; the model's work needs no slot
     with held(api, f, writes_files(task)):
-        if knowledge_task(task):
-            prompt = compress_head() + file_text(api, f["file"], f["area"], f["tag"])
-        elif task["type"] == "compress":
-            prompt = compress_head() + next((s["text"] for s in task["sections"] if s["name"] == "description"), "")
+        if task["type"] == "compress":
+            text = (file_text(api, f["file"], f["area"], f["tag"]) if knowledge_task(task) else
+                    next((s["text"] for s in task["sections"] if s["name"] == "description"), ""))
+            if not text.strip():
+                return {"block": no_text(task)}
+            prompt = compress_head() + text
         else:
             cat = Catalog(api.of("catalog"))
             prompt = keys_head() + search.key_message(cat, f["area"], f["tag"], cat.text(f["area"], f["tag"]))
@@ -282,10 +300,12 @@ def finish(api, task: dict, run_: dict) -> None:
     given = _read(log.with_suffix(".prompt.md"))  # the input the model had: the text it worked on is still there?
     try:
         if task["type"] == "compress":
-            m = re.findall(r"<<<TEXT\n(.*?)\nTEXT>>>", answer, re.S)
+            m = re.findall(r"<<<TEXT\n(.*?)\n?TEXT>>>", answer, re.S)
             if not m:
                 raise Failed("the model gave no <<<TEXT block (see the run log)")
             text = m[-1].strip()
+            if not text:
+                raise Failed("the model gave an empty <<<TEXT block (see the run log)")
             then = f.get("then") or []
             with held(api, f, writes_files(task)) as ident:
                 if knowledge_task(task):

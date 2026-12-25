@@ -1,0 +1,9 @@
+{
+ "kinds": [
+  "file-lines"
+ ],
+ "grades": [
+  "B"
+ ],
+ "description": "A source file has at most max_lines lines (file-limits' max_lines and extensions)."
+}

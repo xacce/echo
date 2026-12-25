@@ -77,11 +77,17 @@ def stop(api, argv) -> int:
 
 
 NOT_RUN = {"alive": False, "pid": None, "host": None, "started": None, "heartbeat": None, "threads": None, "runs": [],
-           "finishing": [], "limits": {}, "suspended": {}, "exclusive": [], "syncs": {}}
+           "finishing": [], "limits": {}, "waiting": {}, "suspended": {}, "exclusive": [], "syncs": {}}
 
 
 def show_status(s: dict) -> str:
-    limits = [f"  #{b}: waiting for an agent until {until}" for b, until in s["limits"].items()]
+    waiting = s.get("waiting") or {}
+    limits = []
+    for b, until in s["limits"].items():
+        why = waiting.get(b)
+        limits.append(f"  #{b}: waiting for an agent until {until}" + (f" ({why})" if why else ""))
+    limits += [f"  #{b}: waiting for an agent: {why}" for b, why in waiting.items()
+               if b not in s["limits"]]
     syncs = s["syncs"]
     limits += [f"  chain #{root} suspended: its {len(held)} tasks start nothing " +
                (f"until sync #{syncs[root]} pulled dev into it" if root in syncs else

@@ -164,16 +164,35 @@ class Candidate:
     provider: str | None = None
     model_priority: int = 0
     connection_unavailable: bool = False
+    session_account_changed: bool = False
+
+    def check_session_account(self, session):
+        if not session or self.problem or "_account" not in self.inst:
+            return
+        previous, current = session.get("account"), self.inst["_account"]
+        if previous != current:
+            self.problem = "session account changed or unavailable"
+            if isinstance(previous, dict) or isinstance(current, dict):
+                # Another model's provider can be available while the session's provider is offline.
+                self.session_account_changed = bool(
+                    isinstance(previous, dict) and isinstance(current, dict)
+                    and previous.get("provider") == current.get("provider")
+                    and previous.get("id") and current.get("id") and previous["id"] != current["id"])
+            else:
+                self.session_account_changed = bool(previous and current)
 
     def facts(self):
         """Only client observations travel over the socket. Policy comes from the registry."""
         return {"name": self.name, "model": self.model, "provider": self.provider, "problem": self.problem,
+                "session_account_changed": self.session_account_changed,
                 "identity": {k: self.inst[k] for k in ("_account", "_handler") if k in self.inst}}
 
     def policy(self):
         """Freeze enough of the decision to account for a late exit after settings change."""
         keys = ("type", "home", "host", "adapter", "_account", "_handler", "priority", "handoff_at", "max_parallel")
-        return {**vars(self), "inst": {k: self.inst[k] for k in keys if k in self.inst}}
+        policy = vars(self).copy()
+        policy.pop("session_account_changed")  # Admission only, not part of the stored exit policy.
+        return {**policy, "inst": {k: self.inst[k] for k in keys if k in self.inst}}
 
     def reservation(self, filters):
         return {"instance": self.name, "model": self.model, "provider": self.provider,
@@ -240,10 +259,10 @@ class Selection:
                     inst = dict(inst, _account=account)
                     if session and not account.get("id"):
                         problem = "cannot verify the session's provider connection"
-            if session and not problem and "_account" in inst and session.get("account") != inst["_account"]:
-                problem = "session account changed or unavailable"
-            priority = registry.models[key].get("priority", 100) if key else 0
-            self.candidates[name, key] = Candidate(name, key, inst, problem, provider, priority, unavailable)
+            # the rank needs the call's model_tag: the broker sets it from the registry (machine.candidates)
+            candidate = Candidate(name, key, inst, problem, provider, connection_unavailable=unavailable)
+            candidate.check_session_account(session)
+            self.candidates[name, key] = candidate
 
     def poll_providers(self, previous, updates):
         """Resolve per-model quota outside the store lock, once per provider."""
@@ -306,8 +325,147 @@ def owns(reservation, info):
     return info["task"] is not None
 
 
-def choose(candidates, state, info, when, token=None, filters=None):
-    ranked, rows, times = [], [], []
+def _clock(when):
+    return when.astimezone(timezone.utc).strftime("%H:%M")
+
+
+def _iso(at):
+    if at is None:
+        return None
+    if isinstance(at, str):
+        try:
+            return timestamp(at).isoformat()
+        except (TypeError, ValueError):
+            return at
+    return at.isoformat()
+
+
+def reason_entries(facts):
+    """Structured short reasons from choose facts, for combining and formatting in one place."""
+    entries = []
+    for fact in facts:
+        name, reasons = fact["name"], fact["reasons"]
+        if "health" in reasons:
+            entries.append({"instance": name, "reason": "health"})
+        if "limit" in reasons:
+            entries.append({"instance": name, "reason": "limit", "until": _iso(fact.get("limit_at"))})
+        if "busy" in reasons and fact.get("busy"):
+            entry = {"instance": name, "reason": "busy", "text": fact["busy"]}
+            if reasons == ["busy"]:
+                entry["only"] = True
+            entries.append(entry)
+        if "reserved" in reasons:
+            entries.append({"instance": name, "reason": "reserved", "until": _iso(fact.get("reserved_at"))})
+    return entries
+
+
+def any_moment(entries):
+    """A candidate held back by nothing but running calls may be free any moment: no quota date of another one may
+    put the call to sleep past that."""
+    return any(entry.get("only") for entry in entries)
+
+
+def format_reasons(entries):
+    """Format combined per-instance reasons once: named reasons, deduplicated per instance, quota times kept."""
+    entries = [entry for entry in entries or [] if isinstance(entry, dict)]
+    if not entries:
+        return ""
+    names = list(dict.fromkeys(entry.get("instance") for entry in entries
+                               if isinstance(entry.get("instance"), str)))
+    many = len(names) > 1
+    health, busy = [], []
+    limits, reserved, network = {}, {}, {}
+    for entry in entries:
+        name, reason = entry.get("instance"), entry.get("reason")
+        if not isinstance(name, str) or not name:
+            continue
+        if reason == "health":
+            if name not in health:
+                health.append(name)
+        elif reason == "limit":
+            at = _iso(entry.get("until"))
+            limits.setdefault(name, {})[at] = at
+        elif reason == "busy":
+            text = entry.get("text") or (f"{name} {entry.get('detail')}" if entry.get("detail") else name)
+            if text not in busy:
+                busy.append(text)
+        elif reason == "reserved":
+            at = _iso(entry.get("until"))
+            reserved.setdefault(name, {})[at] = at
+        elif reason == "network":
+            at = _iso(entry.get("until"))
+            network.setdefault(name, {})[at] = at
+
+    def times_text(values):
+        out = []
+        for at in values.values():
+            clock = "unknown"
+            if at:
+                try:
+                    clock = _clock(timestamp(at))
+                except (TypeError, ValueError, AttributeError):
+                    clock = str(at)
+            if clock not in out:
+                out.append(clock)
+        return out
+
+    def named_entries(group):
+        out = []
+        for name, values in group.items():
+            clocks = times_text(values)
+            if not clocks:
+                out.append(name)
+            elif len(clocks) == 1:
+                out.append(f"{name} until {clocks[0]}" if clocks[0] != "unknown" else name)
+            else:
+                out.append(f"{name} until " + ", ".join(clocks))
+        return out
+
+    parts = []
+    if health:
+        parts.append("health: " + ", ".join(health))
+    if limits:
+        if not many:
+            clocks = times_text(next(iter(limits.values())))
+            parts.append("limit until " + ", ".join(clocks) if clocks and clocks != ["unknown"] else "limit")
+        else:
+            parts.append("limit: " + ", ".join(named_entries(limits)))
+    if busy:
+        parts.append("busy: " + ", ".join(busy))
+    if reserved:
+        if not many:
+            clocks = times_text(next(iter(reserved.values())))
+            parts.append("reserved until " + ", ".join(clocks) if clocks and clocks != ["unknown"] else "reserved")
+        else:
+            parts.append("reserved: " + ", ".join(named_entries(reserved)))
+    if network:
+        if not many:
+            clocks = times_text(next(iter(network.values())))
+            parts.append("network until " + ", ".join(clocks) if clocks and clocks != ["unknown"] else "network")
+        else:
+            parts.append("network: " + ", ".join(named_entries(network)))
+    return "; ".join(parts)
+
+
+def explain(facts, filters=None, unmatched=None):
+    """A short why no candidate could take the call, for people reading a task or runner."""
+    entries = reason_entries(facts)
+    if entries:
+        return format_reasons(entries)
+    if unmatched is not None:
+        return unmatched
+    filters = filters or {}
+    tags = filters.get("agent_tags") or []
+    tag = filters.get("model_tag")
+    if tags:
+        return "no instance has tags " + ", ".join(tags)
+    if tag:
+        return f"no instance has model tag {tag}"
+    return "no instance matches the call"
+
+
+def choose_reasons(candidates, state, info, when, token=None, filters=None, unmatched=None):
+    ranked, rows, times, facts = [], [], [], []
     for candidate in candidates:
         name, key = candidate.name, candidate.model
         inst, problem = candidate.inst, candidate.problem
@@ -321,17 +479,31 @@ def choose(candidates, state, info, when, token=None, filters=None):
         blocked = limits.get("exhausted") or low(left, inst["handoff_at"])
         retry = limits.get("retry_at") if blocked else None
         trial = bool(retry and not reset and timestamp(retry) <= when)
+        limit_at = None
         if not trial and (blocked or reset):
             reasons.append("limit")
             if reset or retry:
-                waits.append(timestamp(reset or retry))
-        if (len(active) >= inst["max_parallel"] or any(a["session"] == info["session"] for a in active)
-                or (trial and any(a.get("trial") and a.get("provider") == candidate.provider
-                                  and a.get("account") == inst.get("_account") for a in active))):
+                limit_at = timestamp(reset or retry)
+                waits.append(limit_at)
+        limit = inst["max_parallel"]
+        parallel_full = limit is not None and len(active) >= limit
+        same_session = any(a["session"] == info["session"] for a in active)
+        trial_active = trial and any(a.get("trial") and a.get("provider") == candidate.provider
+                                     and a.get("account") == inst.get("_account") for a in active)
+        busy = None
+        if parallel_full or same_session or trial_active:
             reasons.append("busy")
+            if parallel_full:
+                busy = f"{name} {len(active)}/{limit} (max_parallel)"
+            elif same_session:
+                busy = f"{name} (session already running)"
+            else:
+                busy = f"{name} (trial already running)"
+        reserved_at = None
         if reservation and not candidate.claims(reservation, info, token, filters):
             reasons.append("reserved")
-            waits.append(timestamp(reservation["expires_at"]))
+            reserved_at = timestamp(reservation["expires_at"])
+            waits.append(reserved_at)
         priority = candidate.model_priority
         row = {"instance": name, "model": key, "remaining": left, "account": inst.get("_account"),
                "model_priority": priority, "priority": inst["priority"], "reasons": reasons, "trial": trial}
@@ -342,7 +514,18 @@ def choose(candidates, state, info, when, token=None, filters=None):
             if not problem:
                 times.append(max(waits))
         rows.append(row)
+        facts.append({"name": name, "reasons": reasons, "problem": problem, "limit_at": limit_at,
+                      "busy": busy, "reserved_at": reserved_at})
         if not reasons:
             ranked.append((priority, -left if left is not None else 1, inst["priority"], name, key))
     options = [(name, key) for *_, name, key in sorted(ranked)]
-    return options, rows, min(times).isoformat() if times else None
+    entries = reason_entries(facts)
+    free = min(times).isoformat() if times and not any_moment(entries) else None
+    why = format_reasons(entries) if entries else explain((), filters, unmatched)
+    return options, rows, free, why, entries
+
+
+def choose(candidates, state, info, when, token=None, filters=None, unmatched=None):
+    options, rows, free, why, _ = choose_reasons(candidates, state, info, when, token, filters, unmatched)
+    return options, rows, free, why
+

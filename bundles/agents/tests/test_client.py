@@ -1907,6 +1907,31 @@ def notify(inst, session, command):
         self.assertIn("lingered_after_answer", events)
         self.assertNotIn("note_timeout", events)
 
+    def test_a_stop_that_outlasts_the_note_budget_keeps_the_answer(self):
+        self.configure({"x": {"live": True}, "y": {}}, extra="""
+def final_event(inst, log):
+    return "answer" in Path(log).read_text()
+
+
+def notify(inst, session, command):
+    with Path(inst["_call"]["log"]).open("a") as out:
+        out.write("answer\\n")
+""", note_seconds=30)
+        event = supervision.Supervisor.event
+
+        def stopped_late(supervisor, name, **fields):
+            if name == "lingered_after_answer":  # written right after the stop: it took the rest of the budget
+                supervisor.note.deadline = time.monotonic()
+            event(supervisor, name, **fields)
+
+        with mock.patch.object(supervision, "LINGER_SECONDS", .2), \
+                mock.patch.object(supervision.Supervisor, "event", stopped_late):
+            result = self.invoke(timeout=None)
+        self.assertEqual((result["outcome"], result["hops"]), ("done", ["x"]))
+        events = [e["event"] for e in self.events]
+        self.assertIn("lingered_after_answer", events)
+        self.assertNotIn("note_failed", events)
+
     def test_final_answer_during_reservation_releases_the_grant(self):
         self.configure({"x": {"live": True}, "y": {}}, extra="""
 def final_event(inst, log):
@@ -3829,15 +3854,17 @@ def limits(inst):
         self.gate.touch()  # the agent may answer as soon as it starts
 
         def exchange(address, request):
-            reply = self.machine.dispatch(request, broker=123)
-            if request["op"] == "admit":
-                waiting.append((reply["chosen"], bool(poller.flights)))
-                (self.p.root / "x.release").touch()
+            if request["op"] != "admit":
+                return self.machine.dispatch(request, broker=123)
+            # Only the broker is short of patience: the client's own check before it must offer both instances.
+            with mock.patch.object(client.polling, "PATIENCE_SECONDS", .5):
+                reply = self.machine.dispatch(request, broker=123)
+            waiting.append((reply["chosen"], bool(poller.flights)))
+            (self.p.root / "x.release").touch()
             return reply
 
         with mock.patch.object(transport, "discover", return_value={"version": 2}), \
-                mock.patch.object(transport, "exchange", side_effect=exchange), \
-                mock.patch.object(client.polling, "PATIENCE_SECONDS", .5):
+                mock.patch.object(transport, "exchange", side_effect=exchange):
             answer = client.call(self.job, api=self.api)
         self.assertEqual(waiting, [(["y", "m"], True)])
         self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))

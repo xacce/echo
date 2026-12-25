@@ -93,7 +93,8 @@ class Supervisor:
         isolated = self.uses_hooks()
         if isolated:
             method = "inspect" if code is None else "report"
-            evidence = hooks.run(self.inst, method, *args, deadline=self.probe_deadline())["value"]
+            deadline = self.probe_deadline() if code is None else self.report_deadline()
+            evidence = hooks.run(self.inst, method, *args, deadline=deadline)["value"]
         else:
             evidence = hooks.inspect(adapter, self.inst, *args)
         if code is not None:
@@ -102,6 +103,12 @@ class Supervisor:
 
     def probe_deadline(self):
         return self.deadline_of(self.call.deadline, self.note.deadline)
+
+    def report_deadline(self):
+        """The note's budget is the agent's: work done in time is not lost to a slow stop, the report has its own."""
+        if self.note.deadline is None or self.note.phase == Phase.TIMED_OUT:
+            return self.probe_deadline()
+        return self.deadline_of(self.call.deadline, time.monotonic() + self.registry.note_seconds)
 
     def check_linger(self, proc):
         if self.linger is not None and time.monotonic() >= self.linger:

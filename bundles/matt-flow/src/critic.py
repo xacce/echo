@@ -21,6 +21,7 @@ from echo_ext.tasks.exclusion import keys_of
 from . import flow
 
 PROMPT = Path(__file__).resolve().parent / "prompts" / "critic.md"  # critic-full.md compressed: change that one first
+TYPE = flow.CRITIC_TYPE
 PENDING = ("draft", "open")  # a work task not started: the critic may still change it
 MAX_ROUNDS = 3  # handed in without a plan or a report this often: blocked
 REQUIRED = ("key", "title", "model_tag", "body")
@@ -134,7 +135,7 @@ def of_run(tid: str) -> dict:
     if scope and scope != tid:
         raise flow.FlowError(f"you work on task #{scope}, not #{tid}")
     task = flow.tasks("show", tid)
-    if task["type"] != "critic":
+    if task["type"] != TYPE:
         raise flow.FlowError(f"#{tid} is not a critic task")
     return task
 

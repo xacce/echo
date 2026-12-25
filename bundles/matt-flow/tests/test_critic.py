@@ -68,7 +68,7 @@ class CriticPlanTests(CriticCase):
         made = self.plan(item("a", priority=3), item("b", after=["a"]), request="Thousands of them, every frame.")
         self.assertEqual((made["critic"], made["tasks"]["a"]["work"]), (1, 2))
         t = self.show(1)
-        self.assertEqual((t["type"], t["title"], t["deps"]), ("critic", "Critic: p", []))
+        self.assertEqual((t["type"], t["title"], t["deps"]), ("matt-flow-plan-critic", "Critic: p", []))
         self.assertEqual((t["fields"]["chain"], t["fields"]["chain_end"], t["fields"]["chain_tasks"]),
                          ("chain/p", made["end"], made["tasks"]))
         self.assertEqual((t["fields"]["model_tag"], t["fields"]["priority"]), ("high", 3))  # the chain's highest
@@ -519,7 +519,7 @@ class CriticEndToEnd(base.EndToEnd):
         self.assertEqual(sorted(ids), ["added", "api"])
         calls = [json.loads(l) for l in self.agent_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([(c["type"], c["resume"]) for c in calls[:3]],
-                         [("critic", False), ("critic", True), ("work", False)])  # no report: back to it once
+                         [("matt-flow-plan-critic", False), ("matt-flow-plan-critic", True), ("work", False)])  # no report: back to it once
         self.assertIn("Rewritten by the critic.", calls[2]["prompt"])
         self.assertIn("What was missing.", next(c for c in calls if c["task"] == ids["added"]["work"])["prompt"])
         self.assertNotIn("slot", got[made["critic"]]["fields"])

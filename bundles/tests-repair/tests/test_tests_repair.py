@@ -1005,7 +1005,7 @@ class RepairChainTests(TestCase):
         self.assertEqual((state["kind"], state["planned"]), ("chain", True))
         chain = flow.tasks("list", "--label", f"chain:repair-{tid}")
         works = sorted((t for t in chain if t["type"] == "work"), key=lambda t: t["id"])
-        self.assertNotIn("critic", {t["type"] for t in chain})
+        self.assertNotIn("matt-flow-plan-critic", {t["type"] for t in chain})
         self.assertEqual([(t["fields"]["repair_tests"], t["deps"]) for t in works], [(["py:a", "py:b"], []), (["py:c"], [])])
         self.assertEqual(repair.taken(), {"py:a", "py:b", "py:c"})
 

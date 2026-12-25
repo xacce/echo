@@ -22,7 +22,7 @@ from echo_ext.tasks.store import SCOPE_ENV
 
 from . import critic, flow, refresh
 
-STEPS = {**flow.STEPS, ("critic", "prepare"): critic.prepare_critic, ("critic", "finish"): critic.finish_critic,
+STEPS = {**flow.STEPS, (critic.TYPE, "prepare"): critic.prepare_critic, (critic.TYPE, "finish"): critic.finish_critic,
          (refresh.REFRESH, "prepare"): refresh.prepare_refresh}
 SESSIONS = {**flow.SESSIONS, refresh.REFRESH: refresh.run_refresh}
 

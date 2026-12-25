@@ -160,7 +160,7 @@ if t["type"] == "work":
 elif t["type"] == "owner-check":
     first = t["fields"].get("rounds", 0) == 0 and "Login API" in t["title"]
     tasks("section", tid, "opinion", "CHANGES\\nI'd rather name the handler login." if first else "OK")
-elif t["type"] == "critic":  # the first task's text rewritten, one task added after it; no report the first time
+elif t["type"] == "matt-flow-plan-critic":  # the first task's text rewritten, one task added after it; no report the first time
     plan = os.path.join(os.path.dirname(os.environ["AGENT_LOG"]), "critique.json")
     if not os.environ["ECHO_AGENT_RESUME"]:
         echo("matt-flow", "critique", tid, "--out", plan, check=True)

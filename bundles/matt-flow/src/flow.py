@@ -36,7 +36,7 @@ a `land` task on that (both no model, the field `merge`; merge-dev names them in
 `land` last): land is the chain's root, the one to release. The three hold the key `dev` (`exclusive` of their types), handed
 from one to the next with no gap: merges into dev go one at a time, a release (keys `dev`, `staging`) apart from them.
 With the setting `critic` on (`"critic": true` or `false` of the plan wins over it; a generator whose chains need none
-passes false), the chain's first task is a `critic` task (critic.py) and every work task depends on it: nothing is built before its agent has checked the plan against the user's words and the code and its rewritten plan is
+passes false), the chain's first task is a `matt-flow-plan-critic` task (critic.py) and every work task depends on it: nothing is built before its agent has checked the plan against the user's words and the code and its rewritten plan is
 applied to the tasks. `request` (optional, a text) of the plan: what the user asked for, in their own words; the
 critic's section `request`. The output names it (`critic`); it takes the chain's highest priority.
 Branch: chain/<name>. Owner checks, chain-end and script sessions have independent type defaults.
@@ -52,7 +52,7 @@ tasks, which hand the keys over to each other with no gap (and on to the next pl
 character is refused before any task is made.
 
 Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's JSON on stdin):
-- critic: critic.py. prepare gives a slot on task/<id> from the chain's branch (a place to read, build and measure,
+- matt-flow-plan-critic: critic.py. prepare gives a slot on task/<id> from the chain's branch (a place to read, build and measure,
   thrown away) and prompts/critic.md with the request, the unit and the plan; finish sends it back without a plan or a
   report (blocked after 3), else applies the plan to the chain's tasks and frees the slot.
 - work: prepare reserves a slot on task/<id> from the chain's branch (all slots taken: wait) and gives the agent
@@ -664,6 +664,7 @@ def make_item(t: dict, chain: str, unit: str, prio: int, deps: list[int], token_
     return {"work": w, "check": h, "tests": ts}
 
 
+CRITIC_TYPE = "matt-flow-plan-critic"  # no short name: a project may have a type `critic` of its own
 CRITIC_TASKS_API = 4  # the contract of tasks with `add --key`, which a critic adds tasks with
 
 
@@ -686,7 +687,7 @@ def wants_critic(p: dict) -> bool:
 def make_critic(p: dict, chain: str, unit: str, prio: int, token_args: list[str]) -> int:
     """The chain's first task (critic.py): every work task depends on it."""
     name = chain.split("/", 1)[1]
-    tid = tasks("add", f"Critic: {p.get('title') or name}", "--type", "critic", "--label", f"chain:{name}",
+    tid = tasks("add", f"Critic: {p.get('title') or name}", "--type", CRITIC_TYPE, "--label", f"chain:{name}",
                 "--field", f"chain={chain}", *(["--field", f"priority={prio}"] if prio else []), *token_args,
                 "--body", "Criticise the plan of this chain before any of it is built and rewrite its tasks.")["id"]
     tasks("section", str(tid), "unit", unit)

@@ -195,6 +195,25 @@ class StandingProject(Running):
         for argv in (["explain", "tasks:types"], ["explain", "runner:services"], ["check"]):
             self.assertNotIn("upkeep", self.call(*argv))
 
+    def test_a_type_of_the_projects_own_named_critic_stays_its_own(self):
+        """matt-flow's plan critic is new since the last release; its type takes no name a project may have given."""
+        self.start(contrib={
+            "tests:adapters": [{"id": "fake", "value": {"name": "fake", "command": "fake"}}],
+            "tasks:types": [{"id": "critic", "value": {"type": "critic", "command": "fake", "model_tag": "low"}}]})
+        self.call("tasks", "add", "Before", "--type", "critic")
+
+        def asked():
+            self.call("tasks", "show", "1")
+            self.call("tasks", "status")
+            return [{k: v for k, v in t.items() if k != "times"} for t in json.loads(self.call("tasks", "list", "--json"))]
+        before = asked()
+        self.upgrade()
+        self.assertEqual(before, asked())
+        self.call("tasks", "add", "After", "--type", "critic")
+        self.assertEqual([("Before", "critic"), ("After", "critic")], [(t["title"], t["type"]) for t in self.tasks()])
+        self.call("tasks", "move", "1", "dropped")
+        self.assertIn("critic", self.plan("first", critic=True)[0])  # matt-flow's own beside it
+
     def test_check_answers_as_before(self):
         self.as_before(lambda: self.clean_and_grown("check"))
 
@@ -225,11 +244,11 @@ class StandingProject(Running):
     def test_a_disabled_analysis_gate_stays_disabled(self):
         self.as_before(lambda: self.pull_request(0, DROPS), disable=["analysis:gate"])
 
-    def plan(self, name) -> tuple[dict, list[dict]]:
+    def plan(self, name, **more) -> tuple[dict, list[dict]]:
         """A planned chain: what the plan answers and the drafts it made."""
         known = {t["id"] for t in self.tasks()}
         plan = self.p.tmp / "plan.json"
-        plan.write_text(json.dumps({"name": name, "unit": "u", "tasks": [
+        plan.write_text(json.dumps({"name": name, "unit": "u", **more, "tasks": [
             {"key": "a", "title": name, "model_tag": "medium", "body": "Make it."}]}), encoding="utf-8")
         said = json.loads(self.call("matt-flow", "plan", str(plan)))
         return said, [t for t in self.tasks() if t["id"] not in known]

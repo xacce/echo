@@ -20,7 +20,7 @@
  "contrib": {
   "core:import": [{"id": "import", "run": "echo1:take"}],
   "tasks:types": [
-   {"id": "critic", "value": {"type": "critic", "model_tag": "high", "command": "step", "hand_in": true, "step": "critique"}},
+   {"id": "matt-flow-plan-critic", "value": {"type": "matt-flow-plan-critic", "model_tag": "high", "command": "step", "hand_in": true, "step": "critique"}},
    {"id": "work", "value": {"type": "work", "command": "step", "hand_in": true, "step": "work"}},
    {"id": "tests", "value": {"type": "tests", "command": "step", "agent_tags": ["matt-flow"], "step": "tests"}},
    {"id": "owner-check", "value": {"type": "owner-check", "model_tag": "review", "command": "step", "hand_in": true, "step": "owner check"}},

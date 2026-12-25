@@ -184,6 +184,62 @@ class Upkeep(TestCase):
     def calls(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
 
+    def advance_dev(self, path, text):
+        self.p.git("switch", "-q", "develop")
+        self.p.write(path, text)
+        self.p.git("commit", "-qam", "advance dev after start")
+        self.p.git("switch", "-q", "main")
+        return self.p.git("rev-parse", "develop").strip()
+
+    def test_insert_above_retires_entire_guarded_pick_without_calling_the_gate(self):
+        self.setup_project("first\nsecond\n")
+        pick = {"entries": [{"path": FILE, "ranges": [[2, 2]]}, {"path": "other.txt"}],
+                "validators": ["words"], "expected_commit": self.head}
+        tid = json.loads(self.call("upkeep-tasks", "start", "-", input=json.dumps(pick)))["id"]
+        self.advance_dev(FILE, "inserted\nfirst\nsecond\n")
+        answer = self.drain(tid)
+        self.assertEqual("done", answer["status"])
+        self.assertTrue(answer["stale"])
+        self.assertIsNone(answer["commit"])
+        self.assertEqual(["not checked", "not checked"], [row["outcome"] for row in answer["outcomes"]])
+        self.assertFalse(self.log.exists())
+        self.assertNotIn("work", answer)
+
+    def test_expected_commit_allows_an_unrelated_change(self):
+        self.setup_project("first\nsecond\n")
+        pick = {"entries": [{"path": FILE, "ranges": [[2, 2]]}], "validators": ["words"]}
+        tid = json.loads(self.call("upkeep-tasks", "start", "-", "--expected-commit", self.head,
+                                   input=json.dumps(pick)))["id"]
+        head = self.advance_dev("other.txt", "changed\n")
+        answer = self.drain(tid)
+        self.assertEqual(head, answer["commit"])
+        self.assertEqual("clean", answer["outcomes"][0]["outcome"])
+        self.assertEqual([pick["entries"]], [entries for _, entries, _ in self.calls()])
+
+    def test_removed_case_alias_is_stale_before_gate_resolution(self):
+        self.setup_project("first\nsecond\n")
+        self.p.git("config", "core.ignorecase", "true")
+        pick = {"entries": [{"path": FILE.upper(), "ranges": [[2, 2]]}], "validators": ["words"]}
+        tid = json.loads(self.call("upkeep-tasks", "start", "-", "--expected-commit", self.head,
+                                   input=json.dumps(pick)))["id"]
+        self.p.git("switch", "-q", "develop")
+        self.p.git("mv", FILE, "renamed.txt")
+        self.p.git("commit", "-qm", "rename before scan")
+        self.p.git("switch", "-q", "main")
+        answer = self.drain(tid)
+        self.assertEqual("done", answer["status"])
+        self.assertTrue(answer["stale"])
+        self.assertFalse(self.log.exists())
+
+    def test_unguarded_pick_keeps_requested_coordinates_on_new_dev(self):
+        self.setup_project("first\nsecond\n")
+        tid = self.start()
+        head = self.advance_dev(FILE, "inserted\nfirst\nsecond\n")
+        answer = self.drain(tid)
+        self.assertEqual(head, answer["commit"])
+        self.assertEqual("clean", answer["outcomes"][0]["outcome"])
+        self.assertEqual([[{"path": FILE, "ranges": [[2, 2]]}]], [entries for _, entries, _ in self.calls()])
+
     def test_two_picks_on_dev_clean_and_unchecked_neither_makes_a_pr(self):
         self.setup_project("ERROR\nOK\n", count=3)
         clean, failed = self.start(), self.start(1, "other")

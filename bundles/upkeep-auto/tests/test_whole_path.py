@@ -202,7 +202,7 @@ class WholePath(TestCase):
 
     def said(self) -> str:
         self.out.flush()
-        logs = sorted(self.p.home.rglob("service-upkeep-auto-serve.log")) + [self.p.tmp / "runner.out"]
+        logs = sorted(self.p.root.rglob("service-upkeep-auto-serve.log")) + [self.p.tmp / "runner.out"]
         return "\n".join(f.read_text(encoding="utf-8", errors="replace")[-3000:] for f in logs)
 
     def until(self, what, fact):
@@ -212,7 +212,8 @@ class WholePath(TestCase):
             answer = fact()
             if answer:
                 return answer
-            stuck = [t for t in self.tasks() if t["status"] == "blocked"]
+            stuck = [t for t in self.tasks() if t["status"] == "blocked" or len(t["sections"]) > 9]
+            stuck += [t for t in self.tasks("release") if time.monotonic() > deadline - 210]
             if stuck or self.proc.poll() is not None or time.monotonic() > deadline:
                 self.fail(f"no {what}: {json.dumps(stuck, ensure_ascii=False)[:3000]}\n"
                           + str([(t["id"], t["type"], t["status"]) for t in self.tasks()]) + "\n" + self.said())
@@ -268,7 +269,7 @@ class WholePath(TestCase):
 
     def calls(self) -> list[str]:
         """The calls of upkeep in the service's log."""
-        log, = self.p.home.rglob("service-upkeep-auto-serve.log")
+        log, = self.p.root.rglob("service-upkeep-auto-serve.log")
         return [line for line in log.read_text(encoding="utf-8").splitlines() if line.endswith(": upkeep run")]
 
 

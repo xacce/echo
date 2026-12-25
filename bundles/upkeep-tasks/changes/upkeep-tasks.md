@@ -17,4 +17,6 @@ A picker running as a task can read its own submissions and their repair results
 
 Resuming an incomplete scan at the same commit keeps earlier findings. A validator name shared by multiple handlers makes the scan incomplete. Group findings count against the selected inputs even when reported at another path. Rechecks cover the full files behind additional findings, including reverted files. A different violation on a previously explained line needs its own explanation or fix.
 
+A repair chain never starts with matt-flow's critic, whatever the project's setting `critic`.
+
 The upkeep unit can reconcile a clone's submissions across task scopes with `picker_result(api, id, key)`. This requires the matching picker key and scan id and returns status, coverage and the identity of the installed set used for validation. Ordinary `result` access remains scoped. On case-insensitive repositories the expected-commit guard also checks the previous spelling of deleted and renamed paths.

@@ -1,6 +1,8 @@
 """`python _echo/client/echo.py matt-flow <command>`:
 
   plan FILE.json                the plan as a chain of tasks (its knowledge, area tasks.plan, says how to write one)
+  critique TASK FILE | --out FILE
+                                the critic's rewritten plan handed in | the plan as it is, written into FILE
   pick TASK ID [ID ...]         the tests a work task's agent chose to run after its hand-in
   finish-release TASK           the release's finish again, after a person merged dev into staging by hand
   merged-dev CHAIN COMMIT       the handlers of matt-flow:merged-dev again (after one failed)
@@ -18,9 +20,10 @@ from pathlib import Path
 
 from echo_ext.tasks.store import SCOPE_ENV
 
-from . import flow, refresh
+from . import critic, flow, refresh
 
-STEPS = {**flow.STEPS, (refresh.REFRESH, "prepare"): refresh.prepare_refresh}
+STEPS = {**flow.STEPS, ("critic", "prepare"): critic.prepare_critic, ("critic", "finish"): critic.finish_critic,
+         (refresh.REFRESH, "prepare"): refresh.prepare_refresh}
 SESSIONS = {**flow.SESSIONS, refresh.REFRESH: refresh.run_refresh}
 
 
@@ -101,6 +104,16 @@ def plan_(api, argv) -> int:
     ap.add_argument("file", type=Path)
     a = ap.parse_args(argv)
     return _run(api, lambda: print(json.dumps(flow.plan(a.file), indent=1)))
+
+
+def critique_(api, argv) -> int:
+    ap = _parser("critique")
+    ap.add_argument("task")
+    what = ap.add_mutually_exclusive_group(required=True)
+    what.add_argument("file", type=Path, nargs="?")
+    what.add_argument("--out", type=Path)
+    a = ap.parse_args(argv)
+    return _run(api, lambda: critic.write_plan(a.task, a.out) if a.out else critic.critique(a.task, a.file))
 
 
 def pick_(api, argv) -> int:

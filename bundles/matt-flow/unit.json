@@ -1,11 +1,11 @@
 {
  "name": "matt-flow",
  "description": "Matt's workflow: a plan becomes a chain of tasks (work, owner check, tests, PR), merged into dev one chain at a time with no person; a release task brings dev into staging as a version.",
- "api": 5,
+ "api": 6,
  "requires": {"tasks": ">=2", "slots": ">=4", "mattpocock-skills": ">=1", "catalog": ">=1", "problems": ">=1",
               "pr": ">=1", "versions": ">=1", "agents": ">=4", "tests": ">=6"},
  "exports": {"modules": ["flow"]},
- "commands": {"step": "cli:step_", "session": "cli:session_", "plan": "cli:plan_", "pick": "cli:pick_",
+ "commands": {"step": "cli:step_", "session": "cli:session_", "plan": "cli:plan_", "critique": "cli:critique_", "pick": "cli:pick_",
               "finish-release": "cli:finish_release_", "merged-dev": "cli:merged_dev_", "arc-result": "cli:arc_result_"},
  "points": {
   "arc": {"mode": "provide",
@@ -20,6 +20,7 @@
  "contrib": {
   "core:import": [{"id": "import", "run": "echo1:take"}],
   "tasks:types": [
+   {"id": "critic", "value": {"type": "critic", "model_tag": "high", "command": "step", "hand_in": true, "step": "critique"}},
    {"id": "work", "value": {"type": "work", "command": "step", "hand_in": true, "step": "work"}},
    {"id": "tests", "value": {"type": "tests", "command": "step", "agent_tags": ["matt-flow"], "step": "tests"}},
    {"id": "owner-check", "value": {"type": "owner-check", "model_tag": "review", "command": "step", "hand_in": true, "step": "owner check"}},
@@ -44,6 +45,7 @@
  "settings": {
   "schema": {"type": "object", "additionalProperties": false,
              "properties": {
+              "critic": {"type": "boolean", "default": false, "description": "every chain `matt-flow plan` makes starts with a critic task: before anything is built it checks the plan against the user's words and the code and rewrites its tasks; `critic` (true or false) of a plan file wins over it"},
               "findings_agent_tags": {"type": "array", "default": [], "maxItems": 32, "items": {"type": "string", "pattern": "\\S"}},
               "findings_model_tag": {"type": "string", "pattern": "\\S", "default": "text"},
               "budget_fill": {"type": "number", "exclusiveMinimum": 0, "default": 120, "description": "seconds of the filler after a work's own tests at its tests task (tests setting test_deep_performance off)"},

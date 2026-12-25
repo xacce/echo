@@ -160,6 +160,21 @@ if t["type"] == "work":
 elif t["type"] == "owner-check":
     first = t["fields"].get("rounds", 0) == 0 and "Login API" in t["title"]
     tasks("section", tid, "opinion", "CHANGES\\nI'd rather name the handler login." if first else "OK")
+elif t["type"] == "critic":  # the first task's text rewritten, one task added after it; no report the first time
+    plan = os.path.join(os.path.dirname(os.environ["AGENT_LOG"]), "critique.json")
+    if not os.environ["ECHO_AGENT_RESUME"]:
+        echo("matt-flow", "critique", tid, "--out", plan, check=True)
+        with open(plan, encoding="utf-8") as f:
+            p = json.load(f)
+        p["tasks"][0]["body"] = "Rewritten by the critic."
+        p["tasks"].append({"key": "added", "title": "Added", "model_tag": "low", "body": "What was missing.",
+                           "after": [p["tasks"][0]["key"]]})
+        with open(plan, "w", encoding="utf-8") as f:
+            json.dump(p, f)
+        echo("matt-flow", "critique", tid, plan, check=True)
+        open("scratch.txt", "w", encoding="utf-8").write("a measurement\\n")  # thrown away with its folder
+    else:
+        tasks("section", tid, "result", "one text rewritten, one task added")
 elif t["type"] == "chain-end" and os.environ.get("FAKE_DEV_CONFLICT"):  # meanwhile dev gets its own task1.txt
     clone = os.environ["FAKE_GH_CLONE"]
     def g(*a):
@@ -4911,7 +4926,7 @@ class MattFlowPlanTests(TestCase):
         return 0, "", calls
 
     def test_help_lists_every_command(self):
-        for cmd in ("plan", "pick", "finish-release", "merged-dev"):
+        for cmd in ("plan", "critique", "pick", "finish-release", "merged-dev"):
             r = self.p.run("matt-flow", cmd, "--help")
             self.assertEqual((r.returncode, r.stderr), (0, ""), cmd)
             self.assertIn(f"usage: matt-flow {cmd}", r.stdout)

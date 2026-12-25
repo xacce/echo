@@ -168,7 +168,7 @@ def make_plan(task, doc, commit):
             f"{flow.CLIENT} upkeep-tasks check ID (your work task id). It reruns the same validators including "
             "every changed file. Fix any remaining violations and repeat until clean before handing in.\n"
             + describe(doc["violations"]))
-    plan = {"name": name, "title": title, "token": token, "priority": PRIORITY,
+    plan = {"name": name, "title": title, "token": token, "priority": PRIORITY, "critic": False,
             "unit": "Resolve all findings, verify the changes and account for false positives in the result.",
             "tasks": [{"key": "fix", "title": title, "body": body, "model_tag": "medium"}]}
     path = flow.temp_text(json.dumps(plan))

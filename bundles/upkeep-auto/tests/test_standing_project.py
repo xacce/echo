@@ -139,20 +139,22 @@ class StandingProject(Running):
         p.git("add", "-A")
         p.git("commit", "-q", "-m", "upgrade")
         p.git("push", "-q", "origin", "develop")
-        for argv in (["explain", "tasks:types"], ["explain", "runner:services"], ["agents", "session"], ["check"]):
+        for argv in (["explain", "tasks:types"], ["explain", "runner:services"], ["check"]):
             self.assertNotIn("upkeep", self.call(*argv))
 
     def answers(self, gated) -> dict:
         """name -> (exit code, stdout, stderr) of everything a person and the git hooks ask."""
         p, seen = self.p, {}
 
-        def ask(name, *argv, code=0):
-            r = p.run(*argv, env=self.env)
+        def ask(name, *argv, code=0, input=""):
+            r = p.run(*argv, env=self.env, input=input)
             self.assertEqual(code, r.returncode, (name, r.stdout, r.stderr))
             seen[name] = r.returncode, RUN_TIME.sub("TIME", r.stdout), RUN_TIME.sub("TIME", r.stderr)
 
         ask("check", "check")
         ask("commit", "git-hook", "pre-commit")
+        ask("session", "agents", "session", input='{"source": "startup"}')
+        self.assertIn("catalog prompt", seen["session"][1])
         for path, lines in GROWN.items():
             p.write(path, "x\n" * lines)
         p.git("add", *GROWN)
@@ -191,6 +193,7 @@ class StandingProject(Running):
         self.assertEqual(list(before), list(after))
         for name in before:
             self.assertEqual(before[name], after[name], name)
+            self.assertNotIn("upkeep", str(after[name]), name)
 
     def plan(self, name) -> list[dict]:
         """The drafts of a planned chain."""

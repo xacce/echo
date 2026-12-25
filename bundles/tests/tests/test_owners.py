@@ -271,6 +271,7 @@ class OwnersCatalogTests(TestsProject, TestCase):
         """A file written before roots and created: its chain's branch stands for the roots, its tests have no maker,
         and no root filter finds it - nothing is guessed."""
         self.seed_owners()
+        self.commit("old.fake", "t1\n")  # the test is still there: its row carries no mark
         self.write(f"{OWNERS}/14.json", json.dumps({"task": 14, "chain": "chain/old", "areas": ["ui"],
                                                     "tests": ["fake:t1"]}, indent=1) + "\n")
         out = self.run_tests("owners", "--task", "14").stdout.splitlines()

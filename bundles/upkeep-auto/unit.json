@@ -1,0 +1,22 @@
+{
+ "name": "upkeep-auto",
+ "description": "The runner calls `upkeep run` by itself at an interval: a runner service that is off by default.",
+ "api": 1,
+ "requires": {"upkeep": ">=1", "runner": ">=3", "agents": ">=5"},
+ "commands": {"serve": "cli:serve"},
+ "contrib": {
+  "runner:services": [{"id": "serve", "value": {"command": "serve"}}]
+ },
+ "data": {"runs": {"scope": "clone", "format": 1}},
+ "settings": {
+  "schema": {"type": "object", "additionalProperties": false,
+             "properties": {
+              "enabled": {"type": "boolean", "default": false,
+                          "description": "the runner calls `upkeep run` by itself (off by default: upkeep spends tokens)"},
+              "interval": {"type": "integer", "minimum": 1, "default": 3600,
+                           "description": "seconds from one call's start to the next one's"},
+              "per_day": {"type": "integer", "minimum": 0, "default": 4,
+                          "description": "calls started in any 24 hours at most, failed ones included (0: no limit)"}
+             }}
+ }
+}

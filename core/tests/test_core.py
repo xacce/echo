@@ -1,7 +1,10 @@
 """Core: schema, builder, sets, runtime, points, settings, stores, local, client — through real projects."""
+import importlib.util
+import io
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
@@ -12,6 +15,11 @@ from echo import build, schema, sets, testkit, units
 from echo.errors import Busy, EchoError
 from echo.host import remove_tree
 from echo.testkit import TestCase
+
+
+def tags(*names):
+    """Tags of the tests adapter (`@tags` as tests-python reads it), as a decorator on a class or method."""
+    return lambda item: item
 
 
 def unit_dir(root: Path, data: dict, files: dict | None = None) -> Path:
@@ -478,6 +486,139 @@ class ProjectTests(Tmp):
         self.assertIn("not a unit this one requires", r.stderr)
 
 
+@tags("cpu-low")
+class ClientTests(TestCase):
+    """The client's project: the current git worktree inside one, else the project its own file lies in."""
+
+    WHERE = "def where(api, argv):\n    print(api.project.root)\n"
+
+    def where(self, p, cwd: Path):
+        return p.run("local", "where", cwd=cwd)
+
+    def somewhere(self) -> Path:
+        return self.temp_root()  # not inside any git worktree
+
+    def where_project(self):
+        p = self.project(units=[], local={"commands": {"where": "where:where"}})
+        p.write("_echo/local/src/where.py", self.WHERE)
+        p.git("add", "-A")
+        p.git("commit", "-qm", "where")
+        return p
+
+    def load_client(self, p):
+        spec = importlib.util.spec_from_file_location("echo_client_under_test", p.root / "_echo/client/echo.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_outside_a_worktree_the_client_takes_the_project_its_file_lies_in(self):
+        p = self.where_project()
+        r = self.where(p, self.somewhere())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(r.stdout.strip()).resolve(), p.root.resolve())
+
+    def test_inside_a_worktree_the_worktree_is_the_project(self):
+        p = self.where_project()
+        other = p.tmp / "other-tree"
+        p.git("worktree", "add", "-q", "--detach", str(other))
+        r = self.where(p, other)  # the first worktree's client, run inside the second one
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(r.stdout.strip()).resolve(), other.resolve())
+        r = subprocess.run([sys.executable, str(other / "_echo/client/echo.py"), "local", "where"],
+                           cwd=self.somewhere(), env=p.env(), capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(r.stdout.strip()).resolve(), other.resolve())
+
+    def test_a_client_in_no_worktree_either_is_not_in_a_git_worktree(self):
+        p = self.project(units=[])
+        somewhere = self.somewhere()
+        loose = somewhere / "echo.py"
+        shutil.copyfile(p.root / "_echo/client/echo.py", loose)
+        fake = somewhere / "fake"
+        (fake / "_echo/client").mkdir(parents=True)
+        shutil.copyfile(p.root / "_echo/client/echo.py", fake / "_echo/client/echo.py")
+        for script in (loose, fake / "_echo/client/echo.py"):
+            r = subprocess.run([sys.executable, str(script), "context"], cwd=somewhere, env=p.env(),
+                               capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn("echo: not in a git worktree", r.stderr)
+
+    def test_missing_git_says_so(self):
+        p = self.project(units=[])
+        empty = self.temp_root()  # a PATH with no git in it
+        r = p.run("context", cwd=empty, env={"PATH": str(empty)})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(r.stderr.strip(), "echo: git not found")
+
+    def test_only_no_repository_falls_back_to_the_clients_own_project(self):
+        p = self.where_project()
+        client = self.load_client(p)
+        root = p.root.resolve()
+        not_repo = subprocess.CompletedProcess(["git"], 128, stdout="",
+                                               stderr="fatal: not a git repository (or any of the parent directories): .git\n")
+
+        def fake(*args):
+            if args[:1] == ("-C",):
+                return subprocess.CompletedProcess(args, 0, stdout=str(root) + "\n", stderr="")
+            return not_repo
+
+        with mock.patch.object(client, "git", side_effect=fake):
+            self.assertEqual(client.toplevel().resolve(), root)
+
+    def test_a_repository_error_fails_closed_instead_of_falling_back(self):
+        p = self.where_project()
+        client = self.load_client(p)
+        dubious = subprocess.CompletedProcess(
+            ["git"], 128, stdout="", stderr="fatal: detected dubious ownership in repository at '/other'\n")
+        err = io.StringIO()
+        with mock.patch.object(client, "git", return_value=dubious), mock.patch.object(sys, "stderr", err):
+            with self.assertRaises(SystemExit) as e:
+                client.toplevel()
+        self.assertEqual(e.exception.code, 3)
+        self.assertIn("dubious ownership", err.getvalue())
+
+    def test_explicit_repository_errors_do_not_fall_back(self):
+        p = self.where_project()
+        sub = p.root / "sub"
+        sub.mkdir()
+        r = p.run("local", "where", cwd=sub, env={"GIT_DIR": ".git"})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("not a git repository: '.git'", r.stderr)
+        broken = p.root / "broken"
+        broken.mkdir()
+        (broken / ".git").write_text("gitdir: /nonexistent/echo-git-dir\n", encoding="utf-8")
+        r = p.run("local", "where", cwd=broken)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("not a git repository:", r.stderr)
+
+    def test_inside_a_git_dir_or_bare_repository_takes_the_clients_own_project(self):
+        p = self.where_project()
+        bare = p.tmp / "bare.git"
+        p.git("init", "--bare", "-q", str(bare))
+        for cwd in (p.root / ".git", bare):
+            with self.subTest(cwd=cwd.name):
+                r = self.where(p, cwd)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(Path(r.stdout.strip()).resolve(), p.root.resolve())
+
+    def test_an_explicit_git_override_without_a_worktree_does_not_fall_back(self):
+        p = self.where_project()
+        bare = p.tmp / "bare.git"
+        p.git("init", "--bare", "-q", str(bare))
+        r = p.run("local", "where", cwd=self.somewhere(), env={"GIT_DIR": str(bare)})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("not in a git worktree", r.stderr)
+
+    def test_a_cyrillic_project_root_is_read_from_git_as_utf8(self):
+        p = self.where_project()
+        cyr = p.tmp / "тест"
+        p.root.rename(cyr)
+        p.root = cyr
+        r = p.run("local", "where", cwd=self.somewhere(), env={"PYTHONUTF8": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(r.stdout.strip()).resolve(), cyr.resolve())
+
+
 class ProjectTemplateTests(TestCase):
     """One project template per process and bundle combination, never committed, copied and committed per Project."""
 
@@ -686,6 +827,39 @@ class SyncTests(TestCase):
         status = p.git("status", "--porcelain")
         self.assertIn("AGENTS.md", status)  # the team's file: its echo block shows
         self.assertNotIn("local.json", status)  # echo's fragment in an untracked file: excluded
+
+    def test_agent_files_off_leaves_only_what_agents_or_an_older_core_wrote(self):
+        """`by` in the registry says whose a record is; a record of an older core has none."""
+        contrib = {"core:sync": [{"id": "own", "run": "own:files"}]}
+        p = self.project(units=[], local={"contrib": contrib, "configure": {"core": {"agent_files": False}}})
+        code = "def files(api, payload):\n    return {'files': [{'path': n, 'text': 'x'} for n in %r]}\n"
+        p.write("_echo/local/src/own.py", code % (["a.txt", "b.txt", "c.txt"],))
+        self.assertEqual(p.run("sync").returncode, 0)
+        reg = p.root / ".git" / "echo" / "sync.json"
+        doc = json.loads(reg.read_text(encoding="utf-8"))
+        self.assertEqual(doc["a.txt"]["by"], "local:own")
+        doc["a.txt"]["by"] = "agents:agent-files"
+        del doc["b.txt"]["by"]
+        reg.write_text(json.dumps(doc), encoding="utf-8")
+        p.write("_echo/local/src/own.py", code % ([],))
+        r = p.run("sync")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("left as they are: a.txt, b.txt", r.stdout)
+        self.assertEqual([(p.root / n).exists() for n in ("a.txt", "b.txt", "c.txt")], [True, True, False])
+        self.assertEqual(sorted(json.loads(reg.read_text(encoding="utf-8"))), ["a.txt", "b.txt"])
+
+
+class GitHookTests(TestCase):
+    def test_git_hook_runs_nothing_in_a_project_that_turned_git_hooks_off(self):
+        """The hooks folder is the clone's: the dispatcher another worktree installed calls this project's client."""
+        for configure, code in (({}, 1), ({"core": {"git_hooks": False}}, 0)):
+            with self.subTest(configure=configure):
+                p = self.project(units=[], local={
+                    "contrib": {"core:git-pre-commit": [{"id": "no", "run": "no:veto"}]}, "configure": configure})
+                p.write("_echo/local/src/no.py", "def veto(api, payload):\n    raise api.Refuse('not today')\n")
+                r = p.run("git-hook", "pre-commit")
+                self.assertEqual((r.returncode != 0, "not today" in r.stdout + r.stderr), (bool(code), bool(code)),
+                                 r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

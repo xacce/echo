@@ -189,7 +189,7 @@ class Calls(TestCase):
         jobs = [dict(self.config, id=i, message=name) for i, name in enumerate(("first", "second"))]
         with mock.patch.object(client, "call", overlap):
             results, _ = client.batch(api, jobs, parallel=2)
-        self.assertEqual(deadlines, [tomorrow])
+        self.assertEqual(deadlines, [None])  # the busy peer comes back long before tomorrow
         blocked, = [e for e in client.Machine(api).journal(None, None, 3)
                     if e["event"] == "selection" and not e["chosen"]]
         self.assertEqual({row["instance"]: row["reasons"] for row in blocked["candidates"]},
@@ -332,8 +332,9 @@ class Calls(TestCase):
             self.assertEqual(answer["chosen"], ["a-busy", "base"])
             leases.enter_context(channel.lease(answer["key"]))
             both = client.call(self.config, api=both_api)
-            self.assertEqual((both["outcome"], both["why"]),
-                             ("no_candidate", f"limit: b-limit until {reset.strftime('%H:%M')}; "
+            # the busy one may be free any moment: the other's quota date is not the time to ask again
+            self.assertEqual((both["outcome"], both["free_at"], both["why"]),
+                             ("no_candidate", None, f"limit: b-limit until {reset.strftime('%H:%M')}; "
                                               "busy: a-busy 1/1 (max_parallel)"))
 
     def test_resume_combines_source_and_alternative_reasons_and_dedupes_models(self):
@@ -350,7 +351,7 @@ class Calls(TestCase):
             leases.enter_context(channel.lease(answer["key"]))
             follow = client.call(dict(self.config, session=first["session"]), api=api)
             self.assertEqual((follow["outcome"], follow["free_at"], follow["why"]),
-                             ("no_candidate", reset.isoformat(),
+                             ("no_candidate", None,
                               f"limit: b until {clock}; busy: a 1/1 (max_parallel)"))
 
         # Both full: neither named reason is lost merely because it has no release time.
@@ -3384,7 +3385,8 @@ def start(inst, model, call):
                 other = peer.run("agents", "call", "--config", "-", input=json.dumps(self.job),
                                  env={"ECHO_HOME": str(self.p.home)})
                 blocked = json.loads(other.stdout)
-                self.assertEqual((blocked["outcome"], blocked["free_at"]), ("no_candidate", target["expires_at"]))
+                # x is only busy: it may be free before y's reservation ends
+                self.assertEqual((blocked["outcome"], blocked["free_at"]), ("no_candidate", None))
                 decision, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
                 self.assertEqual(decision["task"], info["task"])
                 self.assertNotEqual(decision["project"], info["project"])
@@ -3780,30 +3782,36 @@ def limits(inst):
         self.hang_first_probe()
         self.gate.touch()
         poller = self.machine.poller = broker.Poller(self.api, self.machine, Event())
-        probes = []
+        chosen = []
 
         def exchange(address, request):
             reply = self.machine.dispatch(request, broker=123)
             if request["op"] == "admit":
-                self.assertEqual(reply["chosen"], ["y", "m"])
-                probe = json.loads(self.probe_marker.read_bytes())
-                self.assert_probe_stopped(probe)
-                probes.append(probe)
-                self.assertFalse(poller.flights)
+                chosen.append(reply["chosen"])
             return reply
 
         with mock.patch.object(transport, "discover", return_value={"version": 2}), \
                 mock.patch.object(transport, "exchange", side_effect=exchange), \
                 mock.patch.object(client.polling, "PROBE_TIMEOUT", 4):
             answer = client.call(self.job, api=self.api)
+            # The decision need not wait for the hung probe. The probe still ends at its own bound.
+            self.until(lambda: not poller.flights)
+        self.assertEqual(chosen, [["y", "m"]])
         self.assertEqual((answer["instance"], answer["outcome"]), ("y", "done"))
-        probe, = probes
-        self.assert_probe_stopped(probe)
-        self.assertFalse(poller.flights)
+        self.assert_probe_stopped(json.loads(self.probe_marker.read_bytes()))
+
+        def failures():
+            return [e for e in self.machine.journal(None, None, 10) if e["event"] == "poll_failed"]
+
+        self.until(failures)  # recorded just after the flight ends
+        failure, = failures()
+        self.assertEqual(failure["instance"], "x")
+        self.assertIn("TimeoutError", failure["reason"])
         selection_event, = [e for e in self.machine.journal(None, None, 1) if e["event"] == "selection"]
         self.assertEqual(selection_event["broker"], 123)
         x, = [r for r in selection_event["candidates"] if r["instance"] == "x"]
-        self.assertIn("TimeoutError", x["detail"])
+        # Refused as still running, or with the probe's own failure when that came first.
+        self.assertRegex(x["detail"], "quota probe timed out|TimeoutError")
 
     def test_a_slow_poll_does_not_hold_back_a_ready_instance_and_publishes_later(self):
         adapter = self.p.write("slow.py", CUSTOM + """

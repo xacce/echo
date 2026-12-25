@@ -1,6 +1,7 @@
 """Studio's server: runners' beats in, the page and its API out. Standard library only, one process per machine.
 Every project's data comes from the project itself: `studio feed <unit> <command>` through its own client, on the set
-it pins, with the python and PATH of its runner's last beat.
+it pins, with the python and PATH of its runner's last beat. Identical reads in flight at once share one process,
+whoever asks; a timeout ends a call's whole process tree (calls.py).
 
 Shared (the machine setting `token` set): it listens on every address and answers another machine's Studio that
 brings the token; this machine's browser and runners need none. Remotes: other machines' Studios this one shows,
@@ -23,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import sharing
+from . import calls, sharing
 from .beacon import client_of
 
 DEAD_AFTER = 30  # seconds without a beat: the runner is gone
@@ -149,33 +150,55 @@ def project_env(r: dict) -> dict:
 
 
 def project_call(r: dict, *args: str, timeout: float = 20) -> subprocess.CompletedProcess:
-    """`python _echo/client/echo.py ...` in the runner's project, with the python of its last beat."""
+    """`python _echo/client/echo.py ...` in the runner's project, with the python of its last beat; TimeoutExpired
+    once nothing of it runs any more."""
     python = r.get("python") if r.get("python") and Path(r["python"]).exists() else sys.executable
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    return subprocess.run([python, str(client_of(r["root"])), *args], cwd=r["root"], capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", env=project_env(r), timeout=timeout,
-                          creationflags=flags, stdin=subprocess.DEVNULL)
+    return calls.run([python, str(client_of(r["root"])), *args], timeout, cwd=r["root"], env=project_env(r))
 
 
+READS = calls.Reads()  # this machine's projects, whichever server of this process is asked
 ABSENT = object()
 
 
 def feed(r: dict, unit: str, command: str, *args: str, timeout: float = 20, absent=None):
     """A unit's `--json` output in the project; {"error"} when it fails; `absent` (None: an error saying so) when
-    the project's set has no `unit`."""
+    the project's set has no `unit`. Its data may be another asker's too: never changed."""
+    asked = ("studio", "feed", unit, command, *args)
+    data = READS.get(r["root"], asked, lambda: read(r, *asked, timeout=timeout))
+    if data == {"absent": unit}:
+        return {"error": f"the project has no {unit} unit"} if absent is None else absent
+    return data
+
+
+def read(r: dict, *args: str, timeout: float):
+    """The JSON a command prints in the project; {"error"} when it fails."""
     try:
-        p = project_call(r, "studio", "feed", unit, command, *args, timeout=timeout)
+        p = project_call(r, *args, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         return {"error": str(e)}
     if p.returncode != 0:
         return {"error": (p.stderr or p.stdout).strip()}
     try:
-        data = json.loads(p.stdout)
+        return json.loads(p.stdout)
     except ValueError:
         return {"error": p.stdout.strip()[:500]}
-    if data == {"absent": unit}:
-        return {"error": f"the project has no {unit} unit"} if absent is None else absent
-    return data
+
+
+def act(db: DB, r: dict, action: str) -> tuple[int, dict]:
+    """start / stop / forget: the answer's status and body. A read asked once it began, or once it is done, never
+    joins one begun before."""
+    READS.renew(r["root"])
+    try:
+        if action == "forget":
+            return 200, {"ok": db.forget(r["root"])}
+        if missing(r):
+            return 409, {"error": "the project folder is gone"}
+        p = project_call(r, "runner", *(("start", "--detach") if action == "start" else ("stop",)))
+        return 200 if p.returncode == 0 else 500, {"ok": p.returncode == 0, "output": (p.stdout + p.stderr).strip()}
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 500, {"error": str(e)}
+    finally:
+        READS.renew(r["root"])
 
 
 def missing(r: dict) -> bool:
@@ -366,8 +389,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except ConnectionError:  # the asker left (the page lets go of reads it no longer shows): nothing failed
+            self.close_connection = True
 
     def guard(self, post: bool, path: str) -> bool:
         """This machine's browser and runners, or another machine's Studio with the token (`access`)."""
@@ -465,18 +491,7 @@ class Handler(BaseHTTPRequestHandler):
             r = self.db.get(str(data.get("root", "")))
             if not r:
                 return self.reply(404, {"error": "unknown runner"})
-            action = path.rsplit("/", 1)[1]
-            if action == "forget":
-                return self.reply(200, {"ok": self.db.forget(r["root"])})
-            if missing(r):
-                return self.reply(409, {"error": "the project folder is gone"})
-            args = ("runner", "start", "--detach") if action == "start" else ("runner", "stop")
-            try:
-                p = project_call(r, *args)
-            except (OSError, subprocess.TimeoutExpired) as e:
-                return self.reply(500, {"error": str(e)})
-            return self.reply(200 if p.returncode == 0 else 500,
-                              {"ok": p.returncode == 0, "output": (p.stdout + p.stderr).strip()})
+            return self.reply(*act(self.db, r, path.rsplit("/", 1)[1]))
         self.reply(404, {"error": "not found"})
 
     def add_remote(self, data: dict) -> None:
@@ -508,12 +523,26 @@ class Server(ThreadingHTTPServer):
         super().server_bind()
 
 
+def log_without_console(api) -> None:
+    """pythonw (autostart) runs Studio with no stdout and stderr: what it prints or fails with goes to Studio's log."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    log = api.store("log").path / "studio.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    stream = open(log, "a", encoding="utf-8", errors="replace", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def serve(api, port: int | None = None) -> int:
     """Serves until /api/exit. The port must bind (else another Studio runs: exit 1); on every address when the
     machine shares Studio (its machine token set, sharing.bind_host), else on 127.0.0.1 and answering no token; the
     token cleared meanwhile, it goes on on 127.0.0.1 within a second (and refuses it at once). Port 80, for
     http://echo.localhost without a port, only with the default port and only on 127.0.0.1; taken (also by a Studio
     being replaced): tried again every 10 s."""
+    log_without_console(api)
     port = port or api.settings["port"]
     live = sharing.Live(api)
     shared = sharing.bind_host(port, live()) == sharing.EVERY

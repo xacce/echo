@@ -1259,7 +1259,8 @@ class Runner:
             self.runs.end_run(rid, "ended", code, **cols)
             self.start_finish(task, rid, code)
 
-    def restore_wait(self, run: dict, prepared: dict | None = None, why: str | None = None) -> None:
+    def restore_wait(self, run: dict, prepared: dict | None = None, why: str | None = None,
+                     recovering: bool = False) -> None:
         tid = run["task"]
         wait = self.runs.wait_info(run)
         request = self.runs.request(run)
@@ -1283,7 +1284,10 @@ class Runner:
                 saved = read_client(Path(run["log"]).with_suffix(".client.jsonl"))
             why = saved.get("why")
             why = why.strip() if isinstance(why, str) and why.strip() else None
-        self.defer(tid, run["state"], wait.free_at, wait.message, why)
+        until = wait.free_at
+        if recovering and why and "busy: " in why:
+            until = None  # the busy agent may be free by now; older versions stored another agent's quota date here
+        self.defer(tid, run["state"], until, wait.message, why)
 
     # --- finish: in the background, the loop goes on ---
 
@@ -1471,7 +1475,7 @@ class Runner:
                 continue
             last = self.runs.last_run(t["id"])
             if last and last["state"] in CLIENT_WAITS:
-                self.restore_wait(last)
+                self.restore_wait(last, recovering=True)
             elif last and last["state"] in ("interrupted", "unfinished", "stuck"):
                 saved = self.runs.request(last).get("stuck_message") if last["state"] == "stuck" else None
                 key = "unfinished" if last["state"] == "unfinished" else "restarted"

@@ -1235,7 +1235,7 @@ class TestsStepTests(TestCase):
         self.step(1)
         ((changes, failed),) = self.backs
         self.assertEqual(changes, "I'd rather name the handler login.")
-        self.assertIn("The tests of your task fail", failed)
+        self.assertTrue(failed.startswith(self.flow.REVISIT), failed)
         self.backs = []
         self.step(0, 0)  # green, the changes alone: back all the same, no PR
         self.assertEqual(self.backs, [("I'd rather name the handler login.", "")])
@@ -1322,7 +1322,7 @@ class DeepOffTestsStepTests(TestCase):
         self.step(1)
         self.assertEqual(len(self.suites), 1)
         ((_, failed),) = self.backs
-        self.assertIn("The tests of your task fail.", failed)
+        self.assertTrue(failed.startswith(self.flow.REVISIT), failed)
         self.assertNotIn("too-slow", failed)
         self.assertNotIn("faster", failed)
 
@@ -1421,8 +1421,8 @@ class ChainRedTests(TestCase):
         self.there = {self.SIB: "passed"}
         self.run_step(self.red(self.OWN, self.SIB, result="failed"))
         ((_, failed),) = self.backs
-        self.assertTrue(failed.startswith("The tests of your task fail. Tests of other tasks of this chain fail with "
-                                          "your change and pass without it"))
+        self.assertTrue(failed.startswith(self.flow.REVISIT))
+        self.assertIn("Tests of other tasks of this chain fail with your change and pass without it", failed)
         self.assertIn(f"- {self.OWN}: failed\n- {self.SIB}: failed (a test of #73)\n", failed)
         self.assertEqual(self.checked, [("5tart0000000", [self.SIB])])
         self.assertNotIn("leave them", failed)
@@ -1488,7 +1488,7 @@ class ChainRedTests(TestCase):
         self.reports, self.outs = [None], ["the adapter crashed"]
         self.step(1)
         ((_, failed),) = self.backs
-        self.assertIn("The tests of your task fail.", failed)
+        self.assertTrue(failed.startswith(self.flow.REVISIT), failed)
         self.assertIn("the adapter crashed", failed)
         self.assertEqual(self.checked, [])
 
@@ -1513,7 +1513,7 @@ class ChainRedTests(TestCase):
         self.reports = [self.red(self.OWN, result="failed")]
         self.step(1)
         ((_, failed),) = self.backs
-        self.assertTrue(failed.startswith("The tests of your task fail. "))
+        self.assertTrue(failed.startswith(self.flow.REVISIT))
         self.assertIn(f"- {self.OWN}: failed\n", failed)
         self.assertEqual(self.checked, [])
         self.backs, self.there = [], {self.SIB: "passed"}
@@ -1565,7 +1565,7 @@ class ChainRedTests(TestCase):
                         {self.OWN: {"result": "timeout", "started": True}, own_b: {"result": "timeout"}}]
         self.step(self.flow.OVER, self.flow.OVER)
         ((_, failed),) = self.backs
-        self.assertTrue(failed.startswith("The tests of your task took over 300s of budget together"), failed)
+        self.assertIn("The tests of your task took over 300s of budget together", failed)
         self.assertIn(f"- {own_b}: timed out at test_timeout 300s\n", failed)
         self.assertEqual((self.checked, self.prs), ([("5tart0000000", [self.SIB])], []))
         self.assertIn(f"- {self.SIB}: timed out at test_timeout 300s (a test of #73;", failed.split("Not yours")[1])
@@ -1584,7 +1584,7 @@ class ChainRedTests(TestCase):
                         {self.OWN: {"result": "passed"}}, {self.SIB2: {"result": "passed"}}]
         self.step(self.flow.OVER, 0, 0)
         ((_, failed),) = self.backs
-        self.assertTrue(failed.startswith("The tests of your task fail. "), failed)
+        self.assertTrue(failed.startswith(self.flow.REVISIT), failed)
         self.assertIn(f"- {self.OWN}: timed out at test_timeout 300s\n", failed)
         self.assertEqual((self.checked, self.prs), ([], []))
 
@@ -1810,6 +1810,19 @@ class AnswerTests(TestCase):
         text = self.flow.answer("", "red")
         self.assertEqual(text, "The automatic system ran your tests:\nred")  # no word of a check that did not run
 
+    def test_red_tests_ask_for_the_approach_first_then_say_what_failed_the_rules_last(self):
+        text = self.flow.failure("abc", {"t:a": "failed"}, {}, {}, {}, "", "boom")
+        order = [text.index(p) for p in ("superficial implementation", "t:a", "boom", "Never loosen or skip a test")]
+        self.assertEqual(order, sorted(order))
+        self.assertTrue(text.endswith("Commit, then move the task to done again."))
+        self.assertTrue(text.startswith(self.flow.REVISIT + "- t:a: failed"), text)  # nothing before or between
+        self.assertEqual(self.flow.answer("", text), text)
+
+    def test_only_too_slow_tests_say_nothing_of_the_approach(self):
+        text = self.flow.failure("abc", {"t:a": "too-slow"}, {}, {}, {}, "", "slow")
+        self.assertNotIn("superficial", text)
+        self.assertIn("then move the task to done again:\n", text)
+
     def test_back_to_work_sends_one_section_and_opens_the_check_then_the_tests(self):
         work = {"id": 7, "sections": [{"name": "owner notes", "text": "old"}], "fields": {}}
         check = {"id": 9, "fields": {"changes": 1}}
@@ -1955,7 +1968,7 @@ class ArcStepTests(TestCase):
         self.assertEqual(self.gits[0], ("add", "--", "_echo/tests/perma_red.json"))
         self.assertEqual(self.gits[1][:3], ("commit", "-q", "-m"))
         back = [c for c in self.calls if c[:3] == ("section", "7", "answer")]
-        self.assertTrue(back[0][3].startswith("The automatic system ran your tests:"))
+        self.assertTrue(back[0][3].startswith(self.flow.REVISIT))
         self.assertIn("pass without it", back[0][3])
         self.assertIn("fake:b1", back[0][3])
         self.assertNotIn("fake:b2", back[0][3])  # perma red: never the agent's
@@ -2036,7 +2049,7 @@ class ArcStepTests(TestCase):
         self.result(owners={"fake:s1": 73}, bad={"fake:s1": "failed", "fake:own": "failed"},
                     mine={"fake:own": "failed"}, **{"fake:s1": "passed"})
         back = next(c for c in self.calls if c[:3] == ("section", "7", "answer"))[3]
-        self.assertIn("The tests of your task fail. Tests of other tasks of this chain fail with your change", back)
+        self.assertIn("Tests of other tasks of this chain fail with your change", back)
         self.assertIn("- fake:own: failed\n- fake:s1: failed (a test of #73)\n", back)
         self.calls = []
         self.result(owners={"fake:s1": 73}, bad={"fake:s1": "failed", "fake:own": "failed"},
@@ -2263,7 +2276,7 @@ class ChainEndTests(TestCase):
     def test_red_goes_back_as_before_without_filler(self):
         self.answers = [(1, "failed: py:a.T.test_x\n3 passed or skipped, 1 failed or not run\n")]
         self.finish()
-        self.assertIn("The chain's tests fail", self.sent_back())
+        self.assertIn("These are the chain's tests.", self.sent_back())
         self.assertEqual((len(self.runs), self.prs), (1, []))
         self.assertIn(("field", "9", "test_rounds", "1"), self.calls)
 
@@ -2356,7 +2369,7 @@ class ChainEndTests(TestCase):
     def test_a_failure_beside_a_too_slow_runs_nothing_again(self):
         self.answers = [(1, "failed: py:a.T.test_x\n" + self.SLOW.replace("1 failed", "2 failed"))]
         self.finish()
-        self.assertIn("The chain's tests fail", self.sent_back())
+        self.assertIn("These are the chain's tests.", self.sent_back())
         self.assertEqual(len(self.runs), 1)
 
     def test_green_fills_the_time_left_and_makes_draft_tasks(self):

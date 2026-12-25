@@ -236,7 +236,7 @@ class Invocation:
             own = [entry for entry in entries if entry.get("instance") in (name, None)]
             self.rejected_entries[name] = own or entries
 
-    def wait_why(self):
+    def wait_entries(self):
         now = selection.now()
         self.network_until = {name: end for name, end in self.network_until.items()
                               if selection.timestamp(end) > now}
@@ -244,7 +244,18 @@ class Invocation:
                    for name, end in self.network_until.items()]
         rejected = [entry for name, entries in self.rejected_entries.items()
                     if name in self.skipped for entry in entries]
-        text = selection.format_reasons(self.source_entries + self.alternative_entries + rejected + network)
+        return self.source_entries + self.alternative_entries + rejected + network
+
+    def free_at(self):
+        """When to ask again; None (soon, the time unknown) while a candidate is only busy. A network pause keeps its
+        own short time: asking sooner would skip it."""
+        entries = self.wait_entries()
+        if selection.any_moment(entries) and not any(entry.get("reason") == "network" for entry in entries):
+            return None
+        return self.wait_until
+
+    def wait_why(self):
+        text = selection.format_reasons(self.wait_entries())
         raw = []
         for part in [*self.source_raw, *self.alternative_raw]:
             if part not in raw and part != text:
@@ -375,7 +386,7 @@ class Invocation:
         if not self.grant:
             if choice.binding_error:
                 raise Rejected(choice.binding_error)
-            self.result.update(outcome="no_candidate", free_at=self.wait_until)
+            self.result.update(outcome="no_candidate", free_at=self.free_at())
             if self.wait_why():
                 self.result["why"] = self.wait_why()
             return None
@@ -392,7 +403,7 @@ class Invocation:
             self.transfer.capture(inst, adapter, session["native"], None, choice.registry.output_chars)
         item = self.claim(session["instance"], None)
         if not item:
-            self.result.update(outcome="limited_wait", free_at=self.wait_until)
+            self.result.update(outcome="limited_wait", free_at=self.free_at())
             if self.wait_why():
                 self.result["why"] = self.wait_why()
         return item
@@ -449,10 +460,10 @@ class Invocation:
             # from a wait for a busy or quota-limited alternative.
             if all(agent in self.network_until for agent, _ in choice.registry.candidates(self.job)):
                 self.result["reason"] = "network"
-        self.result.update(outcome="limited_wait", free_at=self.wait_until)
+        self.result.update(outcome="limited_wait", free_at=self.free_at())
         if self.wait_why():
             self.result["why"] = self.wait_why()
-        self.channel.event("handoff_wait", instance=name, reason=kind, free_at=self.wait_until)
+        self.channel.event("handoff_wait", instance=name, reason=kind, free_at=self.result["free_at"])
         return None
 
     def run(self):

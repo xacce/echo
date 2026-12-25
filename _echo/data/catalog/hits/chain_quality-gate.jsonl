@@ -1,0 +1,2 @@
+{"time": "2026-12-24T14:06:44.914902+00:00", "sha": "5f9913c186768c34c0c20e6fa95ad6416b9f2f4a", "areas": ["install", "tasks", "bundles"], "tags": ["code", "tests", "merge", "pr"], "served": [["*", "code"], ["*", "tests"], ["*", "merge"], ["*", "pr"], ["install", null], ["install", "code"], ["tasks", null], ["bundles", null], ["bundles", "code"]], "missing": []}
+{"time": "2026-12-24T14:07:24.937172+00:00", "sha": "f8dc3c8cf72aff8ed56c890415fd4ba57ca20a1d", "query": ["build"], "found": [["tasks.plan", null]]}

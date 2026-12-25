@@ -14,7 +14,7 @@ from .registry import Registry
 PROBE_TIMEOUT = 65
 # How long a choice waits for a slow check while another instance is ready to take the call. Instances which
 # answer within it are ranked by priority.
-PATIENCE_SECONDS = 5
+PATIENCE_SECONDS = 20
 
 
 def patiently(flights, ready, timeout=None, deadline=None):

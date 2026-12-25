@@ -102,7 +102,8 @@ Types (tasks:types; the runner calls `matt-flow step prepare|finish`, the step's
   tests: this task opens again and runs on it.
   The answer: the owner check asks for changes (CHANGES, within 3 rounds), the chain's merge left conflicts or the
   tests fail (or ARC found tests the work broke): the work gets one section `answer`: the check's notes, then "the automatic system also ran your
-  tests" and what failed (rework first, then fix the tests against the new code); the work repeats in its session,
+  tests" and what failed (rework first, then fix the tests against the new code); red tests ask first whether the
+  implementation is superficial and its approach has to change, only then for the test (`rework`); the work repeats in its session,
   the tests open again; the check opens again (it reviews the changed work, then the tests run) only when its notes
   went back and its next notes still would (fewer than 3 rounds of CHANGES): a round of red tests alone never runs the
   check again; 99 rounds of failed tests: blocked. Neither: the PR into the chain's branch (`pr open`, the slot kept; refused: back to the work, 5
@@ -1063,6 +1064,20 @@ def fix() -> str:
             "a test)" + (FIX_SLOW if deep() else "") + ". Commit, then move the task to done again:\n")
 
 
+REVISIT = ("The pipeline's checks showed probable deviations. Make sure that the failed test is not evidence of a "
+           "superficial implementation; if it is, reconsider the format and correct the approach, and only after that "
+           "deal with the test.\n")
+
+
+def rework(why: str, out: str) -> str:
+    """Red tests back to who wrote the code: the approach (REVISIT), what failed (`out`), what else is to know (`why`),
+    the rules. Nothing may stand before REVISIT or between it and `out`, "the tests of your task fail" neither:
+    replayed on a real case, with such lines the agent only hid the failure."""
+    return (REVISIT + out.strip() + "\n\n" + (why.strip() + "\n" if why.strip() else "")
+            + "Never loosen or skip a test" + (FIX_SLOW if deep() else "")
+            + ". Commit, then move the task to done again.")
+
+
 
 class Ran(NamedTuple):
     """A `tests run --report`: its exit code, its whole output and each selected test's entry in the run's report
@@ -1351,8 +1366,11 @@ def failure(start: str, mine: dict[str, str], broke: dict[str, str], project: di
         return over + "Commit, then move the task to done again:\n" + apart + "\n" + tail
     why = (over + (OWN_RED if mine else "") + (CHAIN_BROKE.format(start[:10]) if broke else "")
            + (lead if project else ""))
-    return (why + fix() + named({**mine, **broke, **project}, {t: owners[t] for t in broke if t in owners}, notes)
-            + apart + "\n" + tail)
+    red = {**mine, **broke, **project}
+    out = named(red, {t: owners[t] for t in broke if t in owners}, notes) + apart + "\n" + tail
+    if all(r == "too-slow" for r in red.values()):
+        return why + fix() + out
+    return rework(why.replace(OWN_RED, ""), out)  # its own red tests: the list says it
 
 
 def judge(task: dict, work: dict, cwd: Path, base: str, bad: dict[str, str], out: str, own_run: bool,
@@ -1490,7 +1508,7 @@ def tests_failed(task: dict, work: dict, cwd: Path) -> str | Arc:
                 f"`{CLIENT} matt-flow pick {work['id']} ID ID ...`; they must run within "
                 f"{budget_pick:g}s. Then move the task to done again. What ran before the kill:\n" + out)
     if ran.rc and not ran.report:  # the run itself broke
-        return OTHERS_RED + fix() + out
+        return rework(OTHERS_RED, out)
     return ""
 
 
@@ -1499,7 +1517,7 @@ def task_red(task: dict, work: dict, cwd: Path, base: str, ran: Ran, marked: set
     failure its report names no bad test of (the run itself broke) is the work's to answer."""
     bad = bad_of(ran, marked)
     if not bad and not over:
-        return OWN_RED + fix() + ran.out[-TAIL:]
+        return rework("", ran.out[-TAIL:])
     return judge(task, work, cwd, base, bad, ran.out[-TAIL:], own_run=True, lead=OWN_RED, over=over)
 
 
@@ -1585,8 +1603,8 @@ def review_changes(check: dict) -> str:
 
 def answer(changes: str, failed: str) -> str:
     """One answer to the work: the owner check's notes (when they go back), then what the tests said."""
-    if not changes:
-        return "The automatic system ran your tests:\n" + failed
+    if not changes:  # `rework` stands alone: a line above it spoils it
+        return failed if failed.startswith(REVISIT) else "The automatic system ran your tests:\n" + failed
     text = "The owner check of your work (a teammate who will own this code) asks for changes:\n" + changes
     if failed:
         text += ("\n\nThe automatic system also ran your tests:\n" + failed + "\n\nRework what the owner check asks "
@@ -2042,8 +2060,8 @@ def hand_in_tests(task: dict, cwd: Path, fill: bool = True, to: dict | None = No
         if rounds >= MAX_TEST_ROUNDS:
             tasks("move", tid, "blocked", "--reason", f"the tests failed {rounds} times")
         else:
-            give_back(to, "tests", "The chain's tests fail. " + (MARKS_OFF.format(", ".join(off)) if off else "")
-                      + fix() + out[-TAIL:])
+            give_back(to, "tests", rework("These are the chain's tests. " + (MARKS_OFF.format(", ".join(off)) if off
+                                                                                     else ""), out[-TAIL:]))
         return False
     settled(to, "tests")
     if fill:

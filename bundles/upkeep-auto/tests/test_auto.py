@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from contextlib import redirect_stdout
 from datetime import timedelta
@@ -161,6 +162,39 @@ class Auto(TestCase):
             self.assertIn("runs.json", log.read())
         self.assertEqual([100], waits)
         self.assertEqual([], self.scans())
+
+    def test_a_runner_stopped_in_the_middle_of_a_call_makes_nothing_twice(self):
+        self.setup_project(enabled=True, interval=1000)
+        auto, api = self.service()
+        left = []
+
+        class Stopped(subprocess.Popen):
+            def wait(self, timeout=None):
+                left.append(self)
+                raise Stop()  # the service is gone; the call it started goes on
+        auto.subprocess = types.SimpleNamespace(Popen=Stopped, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT)
+        with tempfile.TemporaryFile("w+", encoding="utf-8") as log, redirect_stdout(log):
+            with self.assertRaises(Stop):
+                auto.round_(api)
+            auto, api = self.service()  # the runner is back while that call still runs
+            self.assertGreater(auto.round_(api), 990)
+            self.assertEqual(0, subprocess.Popen.wait(left[0], 120))
+        first, = self.scans()
+        self.later(auto, 1001)
+        self.assertIn("Nothing to check", self.round(auto, api)[1])
+        self.assertEqual([first["id"]], [t["id"] for t in self.scans()])
+
+    def test_failing_calls_hold_up_neither_the_runner_nor_its_tasks(self):
+        self.setup_project(validators=["absent"], enabled=True, interval=1)
+        pick = {"entries": [{"path": "a.txt", "ranges": None}], "validators": ["words"]}
+        r = self.p.run("upkeep-tasks", "start", "-", input=json.dumps(pick))
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        run = subprocess.run([sys.executable, "_echo/client/echo.py", "runner", "start", "--once"], cwd=self.p.root,
+                             env=self.p.env(), capture_output=True, text=True, encoding="utf-8", timeout=240)
+        self.assertEqual(0, run.returncode, run.stdout + run.stderr)
+        self.assertEqual(["done"], [t["status"] for t in self.scans()])
+        log = self.p.run("runner", "log")
+        self.assertIn("upkeep-auto:serve", log.stdout)
 
     def test_the_service_process_calls_upkeep_and_a_second_one_ends(self):
         self.setup_project(enabled=True)

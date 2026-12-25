@@ -1,6 +1,7 @@
 {
  "tests": [
   "echo:agents/test_client.FakeCLI.test_opencode_go_runs_on_the_opencode_connection_beside_another_provider",
+  "echo:agents/test_client.Handoffs.test_a_stop_that_outlasts_the_note_budget_keeps_the_answer",
   "echo:agents/test_echo1.Echo1Test.test_echo_1_agent_files_leave_every_worktree",
   "echo:agents/test_echo1.Echo1Test.test_own_skills_come_over_and_installed_ones_stay",
   "echo:agents/test_echo1.Echo1Test.test_what_echo_1_wrote_into_the_agent_files_leaves_them",
@@ -14,6 +15,7 @@
   "echo:compress/test_compress.CompressTests.test_an_empty_answer_block_is_said_as_empty",
   "echo:compress/test_compress.CompressTests.test_an_empty_text_to_compress_is_refused_before_the_model",
   "echo:core/alone",
+  "echo:core/test_core.ProjectTests.test_a_store_opens_while_another_process_puts_its_stamp_in_place",
   "echo:dotnet-limits/alone",
   "echo:dotnet-limits/test_dotnet_limits.DotnetLimitsTests.test_projects",
   "echo:file-limits/alone",
@@ -55,6 +57,7 @@
   "echo:slots/test_echo1.Echo1Test.test_a_slot_echo_1_holds_refuses",
   "echo:slots/test_echo1.Echo1Test.test_echo_1_leftovers_leave_the_slots",
   "echo:slots/test_echo1.Echo1Test.test_slots_and_branches_come_over",
+  "echo:tasks/test_tasks.TasksTest.test_a_reader_never_sees_a_database_half_made",
   "echo:tests-dotnet/alone",
   "echo:tests-dotnet/test_adapter.DotnetAdapterTests.test_filters_are_chunked",
   "echo:tests-dotnet/test_adapter.DotnetAdapterTests.test_nunit_sources",
@@ -118,6 +121,7 @@
   "echo:tests/test_speed.TestTagsTests.test_speed_tags_are_dropped_and_linted",
   "echo:unity-limits/alone",
   "echo:unity-limits/test_unity_limits.UnityLimitsTests.test_assemblies",
+  "echo:upkeep-auto/test_standing_project.StandingProject.test_a_type_of_the_projects_own_named_critic_stays_its_own",
   "echo:versions/alone",
   "echo:versions/test_echo1.Echo1Test.test_the_scheme_comes_over_and_the_bump_script_is_named"
  ]

@@ -1,4 +1,4 @@
-"""Projects on the v3.3.1 analysis upgrade through echo-install use with no edit: what `analysis` and the gate of
+"""Projects on the v3.3.2 analysis upgrade through echo-install use with no edit: what `analysis` and the gate of
 `pr open` print, write and exit with is byte for byte what it was."""
 import json
 import re
@@ -27,14 +27,14 @@ class UpgradeTest(TestCase):
     def setUpClass(cls):
         tmp = temp_root()
         cls.addClassCleanup(cleanup_temp_root, tmp)
-        cls.tree = trees.archive(REPO, "v3.3.1", tmp / "old")
+        cls.tree = trees.archive(REPO, "v3.3.2", tmp / "old")
         store = tmp / "store"
         units = trees.discover(cls.tree)
         needed = {n: units[n] for n in sets.closure(units, ["analysis", "base"])}
         # Windows can briefly lock a newly written artifact during the atomic rename.
         for attempt in range(3):
             try:
-                trees.build_units(needed, units, store, "release:3.3.1")
+                trees.build_units(needed, units, store, "release:3.3.2")
                 break
             except PermissionError as exc:
                 if getattr(exc, "winerror", None) != 5 or attempt == 2:
@@ -69,7 +69,7 @@ class UpgradeTest(TestCase):
         self.assertEqual(guidance, profile["guidance"])
 
     def upgrade(self, *, local=None, files=None, builtin=True, refuses=True):
-        """A project on v3.3.1 with its own profile and settings: everything it sees, before and after the move."""
+        """A project on v3.3.2 with its own profile and settings: everything it sees, before and after the move."""
         analyses = [{"name": "custom", "profile": "mine", "paths": ["src"], "block": ["A"], "exclude": ["src/gen"],
                      "notes": "own notes"}]
         if builtin:

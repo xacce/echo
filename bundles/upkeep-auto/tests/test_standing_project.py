@@ -1,4 +1,4 @@
-"""A project that stands on the last release this work began from (v3.3.1), with its own analysis profile and
+"""A project that stands on the last release (v3.3.2), with its own analysis profile and
 settings, the limits, tasks, pull requests, matt-flow and the test sweep, moves to this set by echo-install use with
 no edit: what it asks echo is answered as before, its chain and its sweep go on, and nothing of upkeep comes along."""
 import json
@@ -13,7 +13,7 @@ from echo.testkit import cleanup_temp_root, environ, module, temp_root
 from running_project import ADAPTER, Running
 
 REPO = Path(__file__).resolve().parents[3]
-LAST = "v3.3.1"
+LAST = "v3.3.2"
 UNITS = ["analysis", "base", "file-limits", "rust-limits", "dotnet-limits", "unity-limits", "tasks", "pr", "matt-flow",
          "tests-repair", "runner", "tests", "slots"]
 UPKEEP = {"upkeep", "upkeep-tasks", "upkeep-auto", "llm-gates", "defensive-checks"}

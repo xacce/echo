@@ -1,4 +1,4 @@
-"""A project on the last release (v3.3.1) moves to the limit units that are also gates, with no edit by hand."""
+"""A project on the last release (v3.3.2) moves to the limit units that are also gates, with no edit by hand."""
 import json
 import shutil
 import time
@@ -9,7 +9,7 @@ from echo import build, install, sets, trees
 from echo.testkit import TestCase, environ
 
 REPO = Path(__file__).resolve().parents[3]
-LAST = "v3.3.1"
+LAST = "v3.3.2"
 UNITS = ["file-limits", "rust-limits", "dotnet-limits", "unity-limits"]
 DISABLED = "dotnet-limits:max-project-lines-commit"
 # One override in every unit: each pins the shipped check it replaces by that file's hash.
@@ -41,7 +41,7 @@ class LimitsUpgradeTest(TestCase):
         # Windows can briefly lock a newly written artifact during the atomic rename.
         for attempt in range(3):
             try:
-                trees.build_units(needed, units, store, "release:3.3.1")
+                trees.build_units(needed, units, store, "release:3.3.2")
                 break
             except PermissionError:
                 if attempt == 2:
